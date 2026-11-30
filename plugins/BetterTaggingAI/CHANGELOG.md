@@ -4,6 +4,13 @@ Newest first. Versions are what Stash shows under Settings → Plugins. The add-
 (`btt_core.py`) with [Better Organizing Tools](../BetterTaggingTools), so some versions only bring
 that plugin's changes.
 
+## 1.8.4 (2026-11-29)
+
+- **Libraries with more than 32,766 markers work:** Review → Markers, poses, marker pictures, AI markers,
+  AI search and "add a marker's tags to its scene" failed there with "findSceneMarkers … `scene_markers`.`id`
+  IN (?, ?, …)" - Stash loads a marker search with one database query listing every marker, and the
+  database takes at most 32,766 values in one. The add-on now asks for markers 5,000 at a time.
+
 ## 1.8.3 (2026-11-25)
 
 - The file-name step before the AI also reads descriptions when Better Organizing Tools' new

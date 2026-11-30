@@ -93,6 +93,8 @@ class Stash:
         cookie = conn.get("SessionCookie") or {}
         if cookie.get("Name"):
             self.headers["Cookie"] = f"{cookie['Name']}={cookie['Value']}"
+        if conn.get("ApiKey"):  # (run from outside Stash: tests, scripts)
+            self.headers["ApiKey"] = conn["ApiKey"]
 
     def call(self, query, variables=None):
         req = urllib.request.Request(self.base + "/graphql", json.dumps({"query": query, "variables": variables or {}}).encode(),
@@ -776,6 +778,9 @@ DAY = 86400
 KEEP = {"found": 30 * DAY, "linked": 30 * DAY, "maybe": 14 * DAY}  # ("not there yet": 3 days)
 FRESH = {}    # site -> time: answers older than that are looked up again ("Look up again", done in rounds)
 BATCH = {"n": None, "spent": 0}  # new performer / studio lookups allowed this round (None: no limit)
+# The "Refresh saved site answers" task: answers that run out within `ahead` seconds count as run out
+# already, so they're looked up again before anyone waits for them; at most `cap` lookups per site.
+REFRESH = {"ahead": 0, "cap": None, "spent": {}}
 _saved_at = {}  # (site, key) -> when the answer used was looked up
 
 
@@ -792,9 +797,15 @@ def cached(box, key, fetch, max_age=None):
         hit = (_load(CACHE, {}).get(box.endpoint) or {}).get(key)
     lookup = key.startswith(("performer2:", "studio:"))
     fresh = lookup and hit and hit["at"] < FRESH.get(box.endpoint, 0)
-    if hit and not fresh and time.time() - hit["at"] < (max_age(hit["v"]) if max_age else CACHE_DAYS * 86400):
+    keep = (max_age(hit["v"]) if max_age else CACHE_DAYS * 86400) - (REFRESH["ahead"] if lookup and hit else 0) if hit else 0
+    if hit and not fresh and time.time() - hit["at"] < keep:
         _saved_at[(box.endpoint, key)] = hit["at"]
         return hit["v"]
+    if lookup and REFRESH["cap"] is not None:  # (the refresh task's share for this site is used up)
+        with _cache_lock:
+            if REFRESH["spent"].get(box.endpoint, 0) >= REFRESH["cap"]:
+                raise Later()
+            REFRESH["spent"][box.endpoint] = REFRESH["spent"].get(box.endpoint, 0) + 1
     if lookup and BATCH["n"] is not None:  # (this round's share is used up: the next round does it)
         with _cache_lock:
             if BATCH["spent"] >= BATCH["n"]:
@@ -1734,7 +1745,175 @@ def local_item(stash, kind, name, urls, scene_id):
     return None
 
 
+# --- "Refresh saved site answers" (a task; also on a schedule) --------------------------
+# The Performers and Studios sections ask each site about the performers and studios your ready
+# scenes need, and keep the answers (a match a month, a name match two weeks, "not there" three
+# days). When many run out at once, opening the page means waiting while they're asked again -
+# ThePornDB slowly. This task asks again ahead of time: answers that run out within a day, or have,
+# at most "Refresh: lookups per site" (default 100) per site and run, paced as on the page. Being a
+# task, a scheduler plugin can run it; "Refresh: every … hours" runs it here.
+PLUGIN_ID = "StashBoxSubmit"
+REFRESH_TASK = "Refresh saved site answers"
+REFRESH_CAP_DEFAULT = 100
+
+
+def plugin_settings(stash):
+    try:
+        return (stash.call("{ configuration { plugins } }")["configuration"]["plugins"] or {}).get(PLUGIN_ID) or {}
+    except Exception:
+        return {}
+
+
+def _num(v, default):
+    try:
+        return int(float(v)) if v not in (None, "") else default
+    except (TypeError, ValueError):
+        return default
+
+
+def run_refresh(stash, cap=None):
+    """`cap`: this run's lookups per site, instead of the setting (a scheduler can pass "cap")."""
+    if not _load(READY, None):
+        raise RuntimeError('nothing to refresh yet - run "Find scenes ready to submit" first')
+    cap = max(1, _num(cap, 0) or _num(plugin_settings(stash).get("refreshCap"), REFRESH_CAP_DEFAULT))
+    REFRESH.update(ahead=DAY, cap=cap, spent={})
+    Box.LIMIT = max(Box.LIMIT, cap)  # (a paced site may use the whole share, slowly)
+    progress(0.02)
+    perf = performer_suggestions(stash)
+    progress(0.55)
+    studios = studios_all(stash)
+    progress(1)
+    left = defaultdict_int()
+    for x in perf.get("sites") or []:
+        left[x["name"]] += sum(1 for r in x.get("rows") or [] if r.get("status") == "later")
+    for x in studios.get("sites") or []:
+        left[x["name"]] += x.get("remaining") or 0
+    names = {x["endpoint"]: x["name"] for x in (perf.get("sites") or []) + (studios.get("sites") or [])}
+    parts = [f"{names.get(e, e)}: {n} looked up" + (f", {left[names.get(e, e)]} left for next time" if left[names.get(e, e)] else "")
+             for e, n in REFRESH["spent"].items()]
+    msg = "Saved site answers refreshed - " + ("; ".join(parts) if parts else "nothing was due") + "."
+    sys.stderr.write(f"\x01i\x02{msg}\n")
+    return {"spent": REFRESH["spent"], "left": dict(left)}
+
+
+def defaultdict_int():
+    import collections  # noqa: PLC0415
+    return collections.defaultdict(int)
+
+
+# the background runner: only while "Refresh: every … hours" is set; it starts the task as a normal
+# Stash job when it's due, and stops by itself when the setting is cleared or the plugin is updated
+RUNNER_VERSION = 1
+RUNNER_TICK = float(os.environ.get("SBS_RUNNER_TICK") or 300)  # (seconds between looks; shorter only in tests)
+RUNNER_FILES = {k: os.path.join(HERE, f"refresh_runner.{k}") for k in ("json", "pid", "log")}
+RUNNER_LAST = os.path.join(HERE, "refresh_last.json")
+
+
+def _pid_running(pid, marker):
+    """Whether process `pid` is running (and, where it can be read, has `marker` in its command line).
+    Never signals it: on Windows os.kill(pid, 0) would end it."""
+    if not pid or pid <= 0:
+        return False
+    if os.name == "nt":
+        import ctypes  # noqa: PLC0415
+        from ctypes import wintypes  # noqa: PLC0415
+        k32 = ctypes.windll.kernel32
+        k32.OpenProcess.restype = wintypes.HANDLE
+        k32.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+        k32.GetExitCodeProcess.argtypes = (wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD))
+        k32.CloseHandle.argtypes = (wintypes.HANDLE,)
+        h = k32.OpenProcess(0x1000, False, int(pid))
+        if not h:
+            return False
+        try:
+            code = wintypes.DWORD()
+            return bool(k32.GetExitCodeProcess(h, ctypes.byref(code))) and code.value == 259
+        finally:
+            k32.CloseHandle(h)
+    try:
+        os.kill(pid, 0)
+    except PermissionError:
+        pass
+    except OSError:
+        return False
+    try:
+        with open(f"/proc/{pid}/cmdline", "rb") as f:
+            return marker.encode() in f.read()
+    except OSError:
+        return True
+
+
+def ensure_runner(stash, conn):
+    """Called on every run of the plugin (cheap): hands the runner the current schedule and login,
+    and starts it when the schedule is on and it isn't running (or is an older version)."""
+    every = max(0, _num(plugin_settings(stash).get("refreshEveryHours"), 0))
+    tmp = RUNNER_FILES["json"] + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump({"conn": conn, "every": every, "version": RUNNER_VERSION}, f)
+    os.replace(tmp, RUNNER_FILES["json"])
+    if not every:
+        return  # (a running one sees 0 and stops)
+    with contextlib.suppress(OSError, ValueError):
+        with open(RUNNER_FILES["pid"]) as f:
+            pid, ver = (f.read().split() + ["0"])[:2]
+        if int(ver) == RUNNER_VERSION and _pid_running(int(pid), "--refresh-runner"):
+            return
+    extra = {"creationflags": 0x00000200 | 0x08000000} if os.name == "nt" else {"start_new_session": True}
+    import subprocess  # noqa: PLC0415
+    with open(RUNNER_FILES["log"], "a") as logf:
+        proc = subprocess.Popen([sys.executable, os.path.abspath(__file__), "--refresh-runner"], stdin=subprocess.DEVNULL,
+                                stdout=logf, stderr=logf, close_fds=True, **extra)
+    with open(RUNNER_FILES["pid"], "w") as f:
+        f.write(f"{proc.pid} {RUNNER_VERSION}")
+
+
+def runner_main():
+    def say(msg):
+        print(time.strftime("%Y-%m-%d %H:%M:%S"), msg, flush=True)
+    say(f"started (version {RUNNER_VERSION})")
+    started = time.time()
+    while True:
+        try:
+            with open(RUNNER_FILES["json"]) as f:
+                conf = json.load(f)
+        except (OSError, ValueError):
+            say("no settings file - stopping")
+            return
+        if conf.get("version") != RUNNER_VERSION:
+            say("the plugin was updated - stopping (the new one starts next time the plugin runs)")
+            return
+        every = _num(conf.get("every"), 0)
+        if every <= 0:
+            say("the schedule is off - stopping")
+            return
+        try:
+            with open(RUNNER_LAST) as f:
+                last = json.load(f).get("at", 0)
+        except (OSError, ValueError):
+            last = 0
+        due = (last + every * 3600) if last else started + 2 * RUNNER_TICK  # (never run: ten minutes after starting)
+        if time.time() >= due:
+            try:
+                stash = Stash(conf.get("conn") or {})
+                running = [j for j in stash.call("{ jobQueue { description } }").get("jobQueue") or []
+                           if REFRESH_TASK in (j.get("description") or "")]
+                if not running:
+                    job = stash.call("mutation($p: ID!, $t: String!) { runPluginTask(plugin_id: $p, task_name: $t) }",
+                                     {"p": PLUGIN_ID, "t": REFRESH_TASK}).get("runPluginTask")
+                    say(f"started the refresh (job {job})")
+                with open(RUNNER_LAST, "w") as f:
+                    json.dump({"at": time.time()}, f)
+            except Exception as e:  # (e.g. the login ran out: the next run of the plugin hands over a new one)
+                say(f"couldn't start the refresh: {e} - trying again in 15 minutes")
+                time.sleep(3 * RUNNER_TICK)
+                continue
+        time.sleep(min(RUNNER_TICK, max(RUNNER_TICK / 10, due - time.time())))
+
+
 def main():
+    if len(sys.argv) > 1 and sys.argv[1] == "--refresh-runner":
+        runner_main()
+        return
     data = json.loads(sys.stdin.read() or "{}")
     stash = Stash(data.get("server_connection") or {})
     args = data.get("args") or {}
@@ -1745,7 +1924,7 @@ def main():
                           if not args.get("fresh_site") or b["endpoint"] == args["fresh_site"]})
         if args.get("batch"):
             BATCH["n"] = int(args["batch"])
-        if mode not in (None, "task_candidates") and str(args.get("page_version") or "") != str(PAGE_VERSION):
+        if mode not in (None, "task_candidates", "task_refresh") and str(args.get("page_version") or "") != str(PAGE_VERSION):
             raise RuntimeError("The plugin was updated - reload the page (this one is out of date).")
         if mode == "sites":
             out = sites(stash)
@@ -1784,6 +1963,8 @@ def main():
             sys.stderr.write(f"\x01i\x02Found {r['count']} scene(s) with most of what a submission needs - open "
                              "the Ready to submit page (Scenes page button, or /plugins/stashbox-submit).\n")
             out = {"count": r["count"]}
+        elif mode == "task_refresh":
+            out = run_refresh(stash, args.get("cap"))
         elif mode == "studio":
             out = studio_edit(stash, args["endpoint"], str(args.get("studio_id") or ""), args.get("account_url"))
         elif mode == "add_link":
@@ -1795,6 +1976,9 @@ def main():
         print(json.dumps({"output": out}))
     except Exception as e:
         print(json.dumps({"output": {"error": str(e)}}))
+    with contextlib.suppress(Exception):
+        sys.stdout.flush()
+        ensure_runner(stash, data.get("server_connection") or {})
 
 
 if __name__ == "__main__":

@@ -1667,6 +1667,9 @@
   // remembers which you opened). The task rows themselves stay where Stash
   // put them, only hidden or shown.
   const TASK_GROUPS = [
+    ["hierarchy", "Tag hierarchy", "Sort your tags into groups from a list an AI chat (Gemini, ChatGPT...) makes",
+      ["Tag hierarchy: arrange tags from a list",
+       "Tag hierarchy: undo the last arrangement"]],
     ["toptags", "Top tags", "Performers, studios and galleries get their most used tags; a studio's items get its tags",
       ["Top tags: tag performers with their top tags",
        "Top tags: tag studios with their top tags",
@@ -1800,6 +1803,159 @@
       arrangeSettings();
     }, 100);
   }).observe(document.body, { childList: true, subtree: true });
+
+  // ---- Settings → Tasks → "Tag hierarchy: arrange tags from a list" --------------------
+  // A Stash task can't take pasted text, so that task's button opens this window instead:
+  // 1. copy your tags (with a prompt) for an AI chat to sort, 2. paste the outline it gives
+  // back, 3. see what would change, then apply. Undo: the task "...undo the last arrangement".
+  const OUTLINE_TASK = "Tag hierarchy: arrange tags from a list";
+  const ask = (args) => gql("mutation($p: ID!, $a: Map) { runPluginOperation(plugin_id: $p, args: $a) }", { p: PLUGIN_ID, a: args })
+    .then((d) => {
+      const out = d.runPluginOperation || {};
+      if (out.error) throw new Error(out.error);
+      return out;
+    });
+  const OUTLINE_DRAFT = "bt-tag-outline-draft";
+
+  function copyText(text) {
+    // (the clipboard needs a secure page - Stash opened at its LAN address isn't one)
+    if (navigator.clipboard && window.isSecureContext) return navigator.clipboard.writeText(text);
+    return new Promise((resolve, reject) => {
+      const ta = document.createElement("textarea");
+      ta.value = text;
+      ta.style.cssText = "position:fixed;top:-1000px;opacity:0";
+      document.body.appendChild(ta);
+      ta.select();
+      const ok = document.execCommand && document.execCommand("copy");
+      ta.remove();
+      ok ? resolve() : reject(new Error("copying isn't allowed here - use Download instead"));
+    });
+  }
+  function download(text, name) {
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(new Blob([text], { type: "text/plain" }));
+    a.download = name;
+    document.body.appendChild(a);
+    a.click();
+    setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 1000);
+  }
+
+  function TagOutlineWindow({ onClose }) {
+    const { Modal, Button, Form } = api.libraries.Bootstrap;
+    const [exp, setExp] = React.useState(null);        // { text, count }
+    const [note1, setNote1] = React.useState("");
+    const [text, setText] = React.useState(() => { try { return localStorage.getItem(OUTLINE_DRAFT) || ""; } catch (e) { return ""; } });
+    const [pv, setPv] = React.useState(null);           // the preview
+    const [create, setCreate] = React.useState({});    // tags only in the list, ticked to make
+    const [busy, setBusy] = React.useState("");
+    const [err, setErr] = React.useState("");
+    const [done, setDone] = React.useState(null);
+    const plural = (n, w, ws) => `${n} ${n === 1 ? w : ws || w + "s"}`;
+    React.useEffect(() => { ask({ mode: "tag_outline_export" }).then(setExp).catch((e) => setErr(e.message)); }, []);
+    React.useEffect(() => { try { localStorage.setItem(OUTLINE_DRAFT, text); } catch (e) { /* fine */ } }, [text]);
+
+    const copy = () => exp && copyText(exp.text).then(() => setNote1("Copied - paste it into the AI chat."))
+      .catch((e) => setNote1(e.message));
+    const check = () => {
+      setBusy("check"); setErr(""); setDone(null);
+      ask({ mode: "tag_outline_preview", text }).then((p) => { setPv(p); setCreate({}); })
+        .catch((e) => { setPv(null); setErr(e.message); }).finally(() => setBusy(""));
+    };
+    const apply = () => {
+      const names = Object.keys(create).filter((k) => create[k]);
+      if (!window.confirm(`Move ${plural(pv.moves.length, "tag")} and make ${plural(pv.new_groups.length + names.length, "new tag")}? `
+        + "You can undo it with the task \"Tag hierarchy: undo the last arrangement\".")) return;
+      setBusy("apply"); setErr("");
+      ask({ mode: "tag_outline_apply", text, create: names })
+        .then((r) => { setDone(r); setPv(null); })
+        .catch((e) => setErr(e.message)).finally(() => setBusy(""));
+    };
+    const undo = () => {
+      setBusy("undo"); setErr("");
+      ask({ mode: "tag_outline_undo" }).then((r) => setDone({ undone: r }))
+        .catch((e) => setErr(e.message)).finally(() => setBusy(""));
+    };
+    const list = (items, render) => h("ul", { className: "bt-outline-list" }, items.map((x, i) => h("li", { key: i }, render(x))));
+    const section = (title, count, open, body) => count > 0 && h("details", { className: "bt-outline-sec", open },
+      h("summary", null, `${title} (${count})`), body);
+    const where = (names) => names.length ? names.join(", ") : "top level";
+
+    return h(Modal, { show: true, onHide: busy ? () => {} : onClose, size: "lg", className: "bt-outline" },
+      h(Modal.Header, { closeButton: !busy }, h(Modal.Title, null, "Arrange tags from a list")),
+      h(Modal.Body, null,
+        h("p", { className: "bt-outline-intro" },
+          "Sorting hundreds of tags into groups is easier for an AI chat such as Gemini or ChatGPT than by hand. "
+          + "Copy your tags out, ask it to sort them, and paste its answer back here. Nothing changes until you press Apply; "
+          + "tags the list leaves out keep their place, and nothing is deleted or renamed."),
+        h("h6", null, "1. Copy your tags"),
+        h("p", { className: "bt-outline-small" }, exp ? `${plural(exp.count, "tag")}, with a prompt that asks for an outline this window can read.`
+          : "Reading your tags…"),
+        h("div", { className: "bt-outline-btns" },
+          h(Button, { variant: "secondary", disabled: !exp, onClick: copy }, "Copy my tags and the prompt"),
+          h(Button, { variant: "secondary", disabled: !exp, onClick: () => download(exp.text, "stash-tags.txt") }, "Download as a file")),
+        note1 && h("p", { className: "bt-outline-small" }, note1),
+        h("h6", null, "2. Paste the sorted list"),
+        h(Form.Control, { as: "textarea", rows: 8, value: text, placeholder: "Body\n  Hair\n    Blonde\n    Brunette\nSetting\n  Outdoors",
+          onChange: (e) => { setText(e.target.value); setPv(null); setDone(null); } }),
+        h("p", { className: "bt-outline-small" },
+          "Indented lists, Markdown headings and bullets, \"Body > Hair > Blonde\" paths and \"Hair: Blonde, Brunette\" lines all work."),
+        h("div", { className: "bt-outline-btns" },
+          h(Button, { variant: "primary", disabled: !text.trim() || !!busy, onClick: check },
+            busy === "check" ? "Checking…" : "3. Check what would change")),
+        err && h("div", { className: "bt-outline-err text-danger" }, err),
+        pv && h("div", { className: "bt-outline-preview" },
+          h("p", { className: "bt-outline-sum" },
+            `${plural(pv.moves.length, "tag")} would move, ${plural(pv.new_groups.length, "new group")} would be made`
+            + ` · ${plural(pv.same, "tag")} already in place · ${plural(pv.left_out_count, "tag")} not in the list stay as they are.`),
+          section("Would move", pv.moves.length, true,
+            list(pv.moves, (m) => h(React.Fragment, null, h("b", null, m.name), m.listed_as ? ` (listed as ${m.listed_as})` : "",
+              ` - ${where(m.from)} → ${where(m.to)}`))),
+          section("New groups to make", pv.new_groups.length, false,
+            h(React.Fragment, null, h("p", { className: "bt-outline-small" },
+              "Made as new tags with Ignore Auto Tag on, so a group like \"Body\" isn't added to files with that word in their name."),
+              list(pv.new_groups, (n) => n))),
+          section("In the list but not in your Stash", pv.missing.length, true,
+            h(React.Fragment, null, h("p", { className: "bt-outline-small" },
+              "AI chats sometimes rename or invent tags. These are skipped unless you tick them to be made."),
+              list(pv.missing, (n) => h(Form.Check, { type: "checkbox", id: "bt-oc-" + n, label: n, checked: !!create[n],
+                onChange: (e) => setCreate((c) => Object.assign({}, c, { [n]: e.target.checked })) })))),
+          section("Left out (a tag listed above and below itself)", pv.loops.length, true, list(pv.loops, (n) => n)),
+          section("Not in the list - they stay as they are", pv.left_out_count, false,
+            h("p", { className: "bt-outline-small" }, pv.left_out.join(", ") + (pv.left_out_count > pv.left_out.length ? " …" : "")))),
+        done && !done.undone && h("div", { className: "bt-outline-done" },
+          h("p", null, `✓ Done: ${plural(done.moved, "tag")} moved, ${plural(done.created, "new tag")} made.`),
+          h(Button, { variant: "secondary", disabled: !!busy, onClick: undo }, busy === "undo" ? "Undoing…" : "Undo it")),
+        done && done.undone && h("p", { className: "bt-outline-done" },
+          `✓ Undone: ${plural(done.undone.restored, "tag")} back where they were, ${plural(done.undone.removed, "new tag")} removed`
+          + (done.undone.kept.length ? ` (kept, in use now: ${done.undone.kept.join(", ")})` : "") + ".")),
+      h(Modal.Footer, null,
+        h(Button, { variant: "secondary", disabled: !!busy, onClick: onClose }, "Close"),
+        pv && h(Button, { variant: "primary", disabled: !!busy || (!pv.moves.length && !Object.values(create).some(Boolean) && !pv.new_groups.length),
+          onClick: apply }, busy === "apply" ? "Applying…" : `Apply - move ${plural(pv.moves.length, "tag")}`)));
+  }
+
+  function openTagOutline() {
+    let host = document.getElementById("bt-outline-host");
+    if (!host) {
+      host = document.createElement("div");
+      host.id = "bt-outline-host";
+      document.body.appendChild(host);
+    }
+    const close = () => { api.ReactDOM.unmountComponentAtNode(host); host.remove(); };
+    api.ReactDOM.render(h(TagOutlineWindow, { onClose: close }), host);
+  }
+
+  // its Run button opens the window instead of running a task
+  document.addEventListener("click", (e) => {
+    if (!location.pathname.startsWith("/settings")) return;
+    const btn = e.target instanceof Element && e.target.closest(".setting button");
+    const h3 = btn && btn.closest(".setting").querySelector(":scope > div > h3");
+    if (!h3 || h3.textContent.trim() !== OUTLINE_TASK) return;
+    e.preventDefault();
+    e.stopPropagation();
+    e.stopImmediatePropagation();
+    openTagOutline();
+  }, true);
 
   // ---- Settings → Plugins: suggestions under "Top tags: tags to ignore" -------------
   // Big tags that look like housekeeping (their name, or that they group

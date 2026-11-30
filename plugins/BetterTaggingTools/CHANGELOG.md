@@ -4,6 +4,23 @@ Newest first. Versions are what Stash shows under Settings → Plugins. Better O
 [Better Organizing AI Add-on](../BetterTaggingAI) share their code (`btt_core.py`), so some versions
 only bring the other plugin's changes.
 
+## 2.5.0 (2026-11-30)
+
+- **New: Tag hierarchy - arrange tags from a list** (Settings → Tasks → Better Organizing Tools → Tag
+  hierarchy). Sorting hundreds of tags into groups is easier for an AI chat like Gemini or ChatGPT than
+  by hand, but Stash had no way to take the result. The task's button opens a window:
+  1. **Copy your tags** (or download them) with a prompt asking for an outline this window can read.
+  2. **Paste the sorted list** the AI chat gives back - indented lists, Markdown headings and bullets,
+     "Body > Hair > Blonde" paths and "Hair: Blonde, Brunette" lines all work.
+  3. **Check what would change** - the tags that would move, the new group tags it would make, tags
+     the list names that aren't in your Stash (skipped unless you tick them) - then **Apply**.
+
+  Listed tags get exactly the parents the list gives them; tags the list leaves out keep theirs.
+  Nothing is deleted, renamed or merged, and your scenes and images keep their tags. New group tags get
+  Ignore Auto Tag. **Tag hierarchy: undo the last arrangement** puts every tag back. No AI add-on needed.
+- Shared code (with the AI add-on): markers are asked for 5,000 at a time, so libraries with more than
+  32,766 markers no longer fail with "findSceneMarkers … IN (?, ?, …)".
+
 ## 2.4.3 (2026-11-25)
 
 - The update window (shown when one of your OpenSourceLuffy plugins has a new version) follows the

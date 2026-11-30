@@ -2,6 +2,15 @@
 
 Newest first.
 
+## 1.5.2 (2026-11-29)
+
+- **Works with the Refract theme:** on wide screens Refract shows scene and image pages side by side,
+  sized to the window, and the Suggested / Similar rows were squeezed into that layout - the video or
+  photo shrank to a thin strip. With a layout like that, scene pages now get a **Suggested** tab (next
+  to Details, Markers…) holding Suggested, More with… and Similar Performers, and image pages show
+  Similar photos, More with… and Similar Performers at the bottom of the left panel. Stash's own
+  layout, Modern UI, other themes and phones are unchanged.
+
 ## 1.5.1 (2026-11-27)
 
 - Works with light themes and other UI plugins: the Suggested rows' scroll arrows and the studio

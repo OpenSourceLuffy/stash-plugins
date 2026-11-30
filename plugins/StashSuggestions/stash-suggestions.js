@@ -468,9 +468,10 @@
       const existing = document.querySelector(".mlt-related");
       if (!id) {
         existing?.remove();
+        leftScene();
         return;
       }
-      const row = document.querySelector(".scene-player-container")?.parentElement;
+      const row = hostFor("scene");
       if (!row) return;
       if (existing && existing.dataset.scene === id && existing.parentElement === row) return;
       existing?.remove();
@@ -487,6 +488,7 @@
       });
     }).observe(document.body, { childList: true, subtree: true });
     window.addEventListener("popstate", sync);
+    window.addEventListener("resize", () => requestAnimationFrame(sync));  // (the layout can lock or unlock)
     sync();
   }
 
@@ -1078,7 +1080,7 @@
         existing?.remove();
         return;
       }
-      const row = document.querySelector(".image-container")?.parentElement;
+      const row = hostFor("image");
       if (!row) return;
       if (existing && existing.dataset.image === id && existing.parentElement === row &&
           existing.dataset.gallery === (fromGallery() || "")) return;
@@ -1096,6 +1098,7 @@
       });
     }).observe(document.body, { childList: true, subtree: true });
     window.addEventListener("popstate", sync);
+    window.addEventListener("resize", () => requestAnimationFrame(sync));  // (the layout can lock or unlock)
     sync();
   }
 
@@ -1111,8 +1114,8 @@
   function setupSimilarPerformers() {
     const PAGES = [
       { re: /^\/performers\/(\d+)/, kind: "performer", row: () => document.getElementById("performer-page") },
-      { re: /^\/scenes\/(\d+)\/?$/, kind: "scene", row: () => document.querySelector(".scene-player-container")?.parentElement },
-      { re: /^\/images\/(\d+)\/?$/, kind: "image", row: () => document.querySelector(".image-container")?.parentElement },
+      { re: /^\/scenes\/(\d+)\/?$/, kind: "scene", row: () => hostFor("scene") },
+      { re: /^\/images\/(\d+)\/?$/, kind: "image", row: () => hostFor("image") },
       // a gallery's pictures: "Similar galleries" under them
       { re: /^\/galleries\/(\d+)(?:\/images)?\/?$/, kind: "gallery", row: () => document.querySelector(".gallery-container") },
     ];
@@ -1460,10 +1463,90 @@
       });
     }).observe(document.body, { childList: true, subtree: true });
     window.addEventListener("popstate", sync);
+    window.addEventListener("resize", () => requestAnimationFrame(sync));  // (the layout can lock or unlock)
     sync();
   }
 
 
+  // ------------------------------------------------------------------
+  // Side-by-side layouts locked to the window (the Refract theme on wide
+  // screens): the row holding the video or photo is a grid of columns sized
+  // to the screen, so a section added to it became one more cell and took the
+  // video's height. There the sections go in a "Suggested" tab on scene pages
+  // (Stash's own tab extension points, ScenePage.Tabs / .TabContent, which
+  // Refract keeps working in its layout) and at the bottom of the left panel
+  // on image pages (Stash has no tab extension points there). Everywhere else
+  // - Stash's own layout, Modern UI, phones - nothing changes.
+  // ------------------------------------------------------------------
+  function lockedRow(row) {
+    if (!row) return false;
+    const cs = getComputedStyle(row);
+    return cs.display === "grid" && cs.gridTemplateColumns.trim().split(/\s+/).length > 1;
+  }
+  // Where a page's sections go: the row as always, or the side place.
+  // null = not ready yet (the page, or the tab's pane, isn't there yet).
+  function hostFor(kind) {
+    if (kind === "scene") {
+      const row = document.querySelector(".scene-player-container")?.parentElement;
+      if (!row) return null;
+      if (!lockedRow(row)) {
+        if (body.contains("mlt-tab-on")) {
+          body.remove("mlt-tab-on");
+          // (our tab was open and is gone now: open the first one instead)
+          if (document.querySelector(".mlt-tab-item .nav-link.active")) {
+            document.querySelector('.nav-link[data-rb-event-key]:not([data-rb-event-key="mlt-suggested"])')?.click();
+          }
+        }
+        return row;
+      }
+      body.add("mlt-tab-on");
+      return document.querySelector(".mlt-tab-host");
+    }
+    if (kind === "image") {
+      const row = document.querySelector(".image-container")?.parentElement;
+      if (!row) return null;
+      if (!lockedRow(row)) return row;
+      const panel = row.querySelector(":scope > .image-tabs");
+      if (!panel) return null;
+      let side = panel.querySelector(":scope > .mlt-side");
+      if (!side) {
+        side = document.createElement("div");
+        side.className = "mlt-side";
+        panel.appendChild(side);
+      }
+      return side;
+    }
+    return null;
+  }
+  // a scene isn't a page with a locked layout any more: the tab goes too
+  function leftScene() {
+    body.remove("mlt-tab-on");
+  }
+
+  function setupSceneTab() {
+    const api = window.PluginApi;
+    const R = api && api.React;
+    const BS = api && api.libraries && api.libraries.Bootstrap;
+    if (!api || !api.patch || !R || !BS || !BS.Nav || !BS.Nav.Item || !BS.Nav.Link || !BS.Tab || !BS.Tab.Pane) return;
+    // (the tab is always there, and shown only while the layout is locked:
+    // body.mlt-tab-on - so Stash's own layout never sees it)
+    api.patch.before("ScenePage.Tabs", function (props) {
+      return [Object.assign({}, props, {
+        children: R.createElement(R.Fragment, null, props.children,
+          R.createElement(BS.Nav.Item, { className: "mlt-tab-item" },
+            R.createElement(BS.Nav.Link, { eventKey: "mlt-suggested" }, "Suggested"))),
+      })];
+    });
+    api.patch.before("ScenePage.TabContent", function (props) {
+      return [Object.assign({}, props, {
+        children: R.createElement(R.Fragment, null, props.children,
+          R.createElement(BS.Tab.Pane, { eventKey: "mlt-suggested", className: "mlt-tab-pane" },
+            R.createElement("div", { className: "mlt-tab-host" }))),
+      })];
+    });
+  }
+
+  setupSceneTab();
   setupEditingFlag();
   setupSuggested();
   setupSimilarImages();
