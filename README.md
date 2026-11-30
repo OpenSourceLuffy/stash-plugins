@@ -12,17 +12,6 @@ Plugins that make [Stash](https://stashapp.cc) easier to organise and nicer to b
 Each plugin works on its own, so install only the ones you want. They also work with Stash's own
 look, other themes and UI plugins, and on phones.
 
-<table><tr>
-<td><img src="docs/screenshots/Review_Swipe.png" width="190" alt="Review: one suggested tag at a time, Yes / Skip / No"></td>
-<td><img src="docs/screenshots/Stash_Suggestions_Scene.png" width="420" alt="Suggested and More with rows under a scene"><br>
-<img src="docs/screenshots/Tag_Suggestions.png" width="420" alt="Suggested tags under the Tags box while editing"></td>
-<td><img src="docs/screenshots/SBS_Check_Window.png" width="190" alt="Stash-Box Submit's check window"></td>
-</tr></table>
-
-*From left: reviewing AI tag suggestions on a phone, suggestion rows under a scene, tag suggestions while
-editing, and checking a scene before submitting it to FansDB. The screenshots use made-up names and
-blurred or stand-in pictures.*
-
 ## The plugins
 
 ### Organising your library
