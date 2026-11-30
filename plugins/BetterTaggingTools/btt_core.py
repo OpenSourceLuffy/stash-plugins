@@ -2379,8 +2379,7 @@ def _better_marker_pictures(stash, plugin_dir, preview, limit, start):
     import random  # noqa: PLC0415
     gen = stash.call("{ configuration { general { generatedPath videoFileNamingAlgorithm } } }")["configuration"]["general"]
     want = "md5" if gen.get("videoFileNamingAlgorithm") == "MD5" else "oshash"
-    markers = stash.call("{ findSceneMarkers(filter: {per_page: -1}) { scene_markers { id seconds end_seconds "
-                         "scene { id files { path duration width height fingerprints { type value } } } } } }")["findSceneMarkers"]["scene_markers"]
+    markers = all_markers(stash, "id seconds end_seconds scene { id files { path duration width height fingerprints { type value } } }")
     if limit:
         markers = random.sample(markers, min(limit, len(markers)))
     qpath = _marker_picture_quality_file(plugin_dir)
@@ -3739,7 +3738,7 @@ def _search_send_index(stash, cfg, plugin_dir, version):
     # a marker's group is its scene: a scene and its markers show at most twice
     scene_of = {}
     with contextlib.suppress(Exception):
-        for m in stash.call("{ findSceneMarkers(filter: {per_page: -1}) { scene_markers { id scene { id } } } }")["findSceneMarkers"]["scene_markers"]:
+        for m in all_markers(stash, "id scene { id }"):
             scene_of[m["id"]] = m["scene"]["id"]
     with contextlib.suppress(OSError, ValueError):
         with open(os.path.join(plugin_dir, "marker_looks.json")) as f:
@@ -3753,6 +3752,38 @@ def _search_send_index(stash, cfg, plugin_dir, version):
     _search_post(cfg, "/index", {"name": SEARCH_INDEX, "version": version, "keys": keys, "vectors": vectors, "groups": groups})
 
 
+# Stash (0.31) loads the markers a search finds with ONE database query that lists every id, and the
+# database takes at most 32,766 values in one: with more markers than that, asking for all of them
+# failed ("findSceneMarkers: ... `scene_markers`.`id` IN (?, ?, ...)" - too many SQL variables).
+# Scenes, images, tags and the rest are loaded in batches by Stash itself; markers aren't, so the
+# add-on asks for them a page at a time.
+MARKER_PAGE = 5000
+
+
+def all_markers(stash, fields, marker_filter=None):
+    """Every scene marker (or every one matching `marker_filter`), MARKER_PAGE at a time, in id order."""
+    q = (f"query($f: SceneMarkerFilterType, $p: FindFilterType) {{ findSceneMarkers(scene_marker_filter: $f, filter: $p) "
+         f"{{ scene_markers {{ {fields} }} }} }}")
+    out, page = [], 1
+    while True:
+        got = stash.call(q, {"f": marker_filter or {}, "p": {"page": page, "per_page": MARKER_PAGE, "sort": "id", "direction": "ASC"}}
+                         )["findSceneMarkers"]["scene_markers"]
+        out += got
+        if len(got) < MARKER_PAGE:
+            return out
+        page += 1
+
+
+def markers_by_ids(stash, ids, fields):
+    """findSceneMarkers(ids: ...), MARKER_PAGE ids at a time (see all_markers)."""
+    ids = [str(i) for i in ids]
+    q = f"query($ids: [ID!]) {{ findSceneMarkers(ids: $ids) {{ scene_markers {{ {fields} }} }} }}"
+    out = []
+    for at in range(0, len(ids), MARKER_PAGE):
+        out += stash.call(q, {"ids": ids[at:at + MARKER_PAGE]})["findSceneMarkers"]["scene_markers"]
+    return out
+
+
 def find_markers_by_ids(stash, ids, fields):
     """findSceneMarkers (ids: ...) that doesn't fail when some were deleted
     since (Stash refuses the whole lookup then, one missing id at a time):
@@ -3760,15 +3791,14 @@ def find_markers_by_ids(stash, ids, fields):
     ids = [str(i) for i in ids]
     if not ids:
         return []
-    q = f"query($ids: [ID!]) {{ findSceneMarkers(ids: $ids) {{ scene_markers {{ {fields} }} }} }}"
     try:
-        return stash.call(q, {"ids": ids})["findSceneMarkers"]["scene_markers"]
+        return markers_by_ids(stash, ids, fields)
     except RuntimeError as e:
         if not re.search(r"marker with id \d+ not found", str(e)):
             raise
-    have = {m["id"] for m in stash.call("{ findSceneMarkers(filter: {per_page: -1}) { scene_markers { id } } }")["findSceneMarkers"]["scene_markers"]}
+    have = {m["id"] for m in all_markers(stash, "id")}
     ids = [i for i in ids if i in have]
-    return stash.call(q, {"ids": ids})["findSceneMarkers"]["scene_markers"] if ids else []
+    return markers_by_ids(stash, ids, fields) if ids else []
 
 
 def run_ai_search(stash, plugin_dir, text, kinds=None, limit=60, min_aesthetic=None):
@@ -10858,8 +10888,7 @@ def run_face_scan(stash, plugin_dir, kinds=("scene", "image")):
     if "scene" in kinds:
         # markers' pictures: a clear frame of every part of a scene
         by_scene = defaultdict(list)
-        for m in stash.call("{ findSceneMarkers(filter: {per_page: -1}) { scene_markers { id seconds screenshot scene { id } } } }")[
-                "findSceneMarkers"]["scene_markers"]:
+        for m in all_markers(stash, "id seconds screenshot scene { id }"):
             by_scene[m["scene"]["id"]].append(m)
         scenes = {i["id"]: i for k, i in todo if k == "scene" and i["id"] in by_scene}
         looked = 0
@@ -14032,8 +14061,7 @@ def run_video_markers_redo(stash, plugin_dir, only=None):
     if not tag_id:
         log("info", f"No markers tagged {tag_name}: nothing to redo.")
         return
-    got = stash.call("query($t: [ID!]) { findSceneMarkers(scene_marker_filter: {tags: {value: $t, modifier: INCLUDES}}, "
-                     "filter: {per_page: -1}) { scene_markers { scene { id } } } }", {"t": [tag_id]})["findSceneMarkers"]["scene_markers"]
+    got = all_markers(stash, "scene { id }", {"tags": {"value": [tag_id], "modifier": "INCLUDES"}})
     scenes = sorted({m["scene"]["id"] for m in got}, key=int)
     if only:
         scenes = [x for x in scenes if x in {str(o) for o in only}]
@@ -14209,11 +14237,9 @@ def marker_tags_to_scene(stash, plugin_dir, marker_ids=None, preview=False):
     ai_tag = ai_marker_tag(stash, create=False)[0]
     fields = "id primary_tag { id } tags { id } scene { id tags { id } }"
     if marker_ids is None:
-        markers = stash.call(f"{{ findSceneMarkers(filter: {{per_page: -1}}) {{ scene_markers {{ {fields} }} }} }}")[
-            "findSceneMarkers"]["scene_markers"]
+        markers = all_markers(stash, fields)
     else:
-        markers = stash.call(f"query($ids: [ID!]) {{ findSceneMarkers(ids: $ids) {{ scene_markers {{ {fields} }} }} }}",
-                             {"ids": [str(i) for i in marker_ids]})["findSceneMarkers"]["scene_markers"]
+        markers = markers_by_ids(stash, marker_ids, fields)
     want = {}
     for m in markers:
         sid = m["scene"]["id"]
@@ -14341,8 +14367,7 @@ def marker_scene_tags(stash, cfg, plugin_dir, excluded, fresh=False):
     or look-alikes."""
     try:
         ai_tag = ai_marker_tag(stash, create=False)[0]
-        markers = stash.call(f"{{ findSceneMarkers(filter: {{per_page: -1}}) {{ scene_markers {{ {MARKER_REVIEW_FIELDS} screenshot }} }} }}"
-                             )["findSceneMarkers"]["scene_markers"]
+        markers = all_markers(stash, f"{MARKER_REVIEW_FIELDS} screenshot")
         if not markers:
             return {}
         found, _ = _marker_tag_candidates(stash, cfg, plugin_dir, excluded, markers, ai_tag, fresh)
@@ -14446,7 +14471,7 @@ def run_marker_tag_review(stash, plugin_dir, tag=None, limit=40, skip=(), fresh=
     cfg = settings(stash, plugin_dir)
     _, excluded = tag_lookup(stash, cfg, plugin_dir)
     ai_tag = ai_marker_tag(stash, create=False)[0]
-    markers = stash.call(f"{{ findSceneMarkers(filter: {{per_page: -1}}) {{ scene_markers {{ {MARKER_REVIEW_FIELDS} }} }} }}")["findSceneMarkers"]["scene_markers"]
+    markers = all_markers(stash, MARKER_REVIEW_FIELDS)
     if not markers:
         raise NotReady('no markers yet - add some with "AI markers" on a scene, or the AI markers task')
     found, names = _marker_tag_candidates(stash, cfg, plugin_dir, excluded, markers, ai_tag, fresh)
@@ -14629,8 +14654,7 @@ def _pose_targets(stash):
         if len(items) < 1000:
             break
         page += 1
-    markers = stash.call("{ findSceneMarkers(filter: {per_page: -1}) { scene_markers { id seconds screenshot scene { id } } } }")
-    for m in markers["findSceneMarkers"]["scene_markers"]:
+    for m in all_markers(stash, "id seconds screenshot scene { id }"):
         out.append((f"marker:{m['id']}", f"{m['scene']['id']}@{int(float(m['seconds']))}", m["screenshot"]))
     return out
 
@@ -14696,8 +14720,7 @@ def _pose_candidates(stash, cfg, plugin_dir, excluded, fresh=False):
     if not names:
         raise NotReady("no pose tags yet: make tags named " + ", ".join(pose_tag_names(stash)[:5])
                            + "… (or set your own in the add-on's settings, \"Poses: pose tags to suggest\"), then tag a few pictures with each")
-    markers = stash.call(f"{{ findSceneMarkers(filter: {{per_page: -1}}) {{ scene_markers {{ {MARKER_REVIEW_FIELDS} }} }} }}")[
-        "findSceneMarkers"]["scene_markers"]
+    markers = all_markers(stash, MARKER_REVIEW_FIELDS)
     scene_of = {f"marker:{m['id']}": m["scene"]["id"] for m in markers}
     have = {k: v for k, v in all_item_tags(stash).items() if k.startswith("image:")}
     for m in markers:
@@ -14815,8 +14838,7 @@ def run_pose_review(stash, plugin_dir, tag=None, limit=40, skip=(), fresh=False)
         images = {x["id"]: x for x in find_by_ids(stash, "findImages", "images", ids["image"], TAG_REVIEW_FIELDS["image"])} if ids["image"] else {}
         markers = {}
         if ids["marker"]:
-            got = stash.call(f"query($f: SceneMarkerFilterType) {{ findSceneMarkers(scene_marker_filter: $f, filter: {{per_page: -1}}) "
-                             f"{{ scene_markers {{ {MARKER_REVIEW_FIELDS} }} }} }}", {"f": {}})["findSceneMarkers"]["scene_markers"]
+            got = find_markers_by_ids(stash, ids["marker"], MARKER_REVIEW_FIELDS)  # (some may be deleted since)
             markers = {m["id"]: m for m in got if m["id"] in set(ids["marker"])}
         for key, t, sc, b, lk, n in chunk:
             kind, iid = key.split(":")
@@ -15195,3 +15217,287 @@ def run_gallery_chapters(stash, plugin_dir, gallery_id, read=True):
                     "image": imgs[a]["id"], "count": b - a})
     # (a comic, but the face helper can't read text: say so)
     return {"chapters": out, "have": g["chapters"], "count": n, "images": [i["id"] for i in imgs], **({"no_reader": True} if is_comic and reader is False else {})}
+
+
+# --- Tag hierarchy from a list (Settings → Tasks → Tag hierarchy) ----------------------
+# Sorting hundreds of tags into a hierarchy is easier for a big AI chat (Gemini, ChatGPT...)
+# than by hand, but Stash can't import the outline it gives back. The window copies your tags
+# out with a prompt, reads the outline you paste back (indented lists, Markdown headings and
+# bullets, "A > B > C" paths, "Group: a, b, c" lines), shows what would change, and only then
+# sets each listed tag's parents to exactly the ones the list gives it. Tags the list leaves out
+# keep theirs. Nothing is deleted, renamed or merged, and items keep their tags. One undo.
+OUTLINE_UNDO = "tag_outline_undo.json"
+OUTLINE_PROMPT = (
+    "Sort these Stash tags into a hierarchy of up to three levels (broad groups, then sub-groups, "
+    "then the tags). Rules:\n"
+    "- Use every tag name exactly as written (same spelling and capitals), each once.\n"
+    "- You may add new group names for the first two levels (for example Body, Clothing, Setting).\n"
+    "- Leave out the numbers in brackets (they're how often each tag is used) and the \"under:\" notes "
+    "(where each tag is now).\n"
+    "- Answer with only the outline: one name per line, indented two spaces per level, no numbering, "
+    "no notes and no introduction.\n\nMy tags:\n")
+_OUTLINE_PATH = re.compile(r"\s*(?:>|→|»|›)\s*")
+_OUTLINE_LAYER = re.compile(r"^(?:layer|level|tier|category|group)\s*\d+\s*[:.\-–—]\s*", re.I)
+
+
+def _outline_name(s):
+    """A name from a line of an outline, without list marks, bold, counts or notes."""
+    s = re.sub(r"[*_`]{1,3}(.+?)[*_`]{1,3}", r"\1", s.strip())  # **bold**, `code`
+    s = _OUTLINE_LAYER.sub("", s)
+    s = re.sub(r"\s+[-–—]\s+under:.*$", "", s, flags=re.I)  # (our own export's note, pasted back)
+    s = re.sub(r"\s*\(\s*[\d,.]+\s*(?:uses?|items?)?\s*\)\s*$", "", s)  # "(12)"
+    return s.strip().strip(":").strip()
+
+
+def parse_outline(text, known=()):
+    """The outline as a tree: [{"name", "children": [...]}]. Depth comes from Markdown heading
+    levels first, then indentation and list marks, so mixed formats nest the way they read.
+    `known`: your tag names (normalised) - a line that is one of them is never split at its
+    commas ("…The Bellhop, and Untie Knows Best!")."""
+    known = set(known)
+    is_tag = lambda t: _norm_tag(_outline_name(t)) in known
+    roots, stack = [], []  # stack: (rank, node)
+
+    def add(rank, name, raw=None):
+        node = {"name": name, "children": []}
+        if raw and raw != name:
+            node["raw"] = raw
+        while stack and stack[-1][0] >= rank:
+            stack.pop()
+        (stack[-1][1]["children"] if stack else roots).append(node)
+        stack.append((rank, node))
+        return node
+
+    for raw in (text or "").replace("\r", "").split("\n"):
+        line = raw.replace("\t", "    ").rstrip()
+        if not line.strip() or line.strip().startswith("```") or re.fullmatch(r"\s*[-=*_]{3,}\s*", line):
+            continue
+        m = re.match(r"^\s*(#{1,6})\s+(.*)$", line)
+        if m:
+            rank, body = len(m.group(1)) - 1, m.group(2)
+        else:
+            m = re.match(r"^(\s*)(?:[-*+•●◦▪]|\d+[.)]|[a-zA-Z][.)](?=\s))?\s*(.*)$", line)
+            indent = len(m.group(1))
+            rank, body = 10 + indent, m.group(2)
+            numbered = re.match(r"^\s*(?:[-*+•●◦▪]\s*)?(\d+[.)]\s*.*)$", line)
+        body = _OUTLINE_LAYER.sub("", re.sub(r"^[*_`]{1,3}(.+?)[*_`]{1,3}$", r"\1", body.strip()))  # ("**Layer 1: Body**")
+        body = re.sub(r"\s+[-–—]\s+under:.*$", "", body, flags=re.I)  # (our own export's note, pasted back)
+        # "A > B > C": a path
+        if _OUTLINE_PATH.search(body):
+            names = [n for n in (_outline_name(x) for x in _OUTLINE_PATH.split(body)) if n]
+            for i, n in enumerate(names):
+                add(rank + i * 0.01, n)
+            continue
+        # "Group: a, b, c" - a group and its tags on one line
+        m2 = re.match(r"^([^:,]{1,80}):\s+(.+)$", body)
+        if m2 and not is_tag(body):  # (unless the whole line is one of your tags: "Fortnite: Battle Royale")
+            group = add(rank, _outline_name(m2.group(1)))
+            for n in (_outline_name(x) for x in m2.group(2).split(",")):
+                if n:
+                    group["children"].append({"name": n, "children": []})
+            continue
+        # a line of just "a, b, c" under a group
+        parts = [_outline_name(x) for x in body.split(",")]
+        if len(parts) > 1 and all(0 < len(p) <= 60 for p in parts) and stack and not is_tag(body):
+            parent = next((n for r, n in reversed(stack) if r < rank), None)  # (the nearest group above it)
+            target = parent["children"] if parent else roots
+            for p in parts:
+                target.append({"name": p, "children": []})
+            continue
+        # an AI's own words around the list ("Here is your taxonomy:"), not a group
+        if body.rstrip().endswith(":") and len(body.split()) >= 4:
+            continue
+        name = _outline_name(body)
+        if name:
+            add(rank, name, _outline_name(numbered.group(1)) if not line.lstrip().startswith("#") and numbered else None)
+    return roots
+
+
+def _norm_tag(s):
+    return re.sub(r"\s+", " ", (s or "").strip()).casefold()
+
+
+def _all_tags_for_outline(stash):
+    return stash.call(f"{{ findTags(filter: {{per_page: -1}}) {{ tags {{ id name aliases parents {{ id name }} "
+                      f"child_count {TAG_USES_FIELDS} }} }} }}")["findTags"]["tags"]
+
+
+def run_tag_outline_export(stash):
+    """Every tag with how often it's used and where it is now, after a prompt asking an AI chat for
+    an outline this window can read."""
+    tags = sorted(_all_tags_for_outline(stash), key=lambda t: t["name"].casefold())
+    lines = []
+    for t in tags:
+        under = ", ".join(p["name"] for p in t.get("parents") or [])
+        lines.append(f"{t['name']} ({uses(t)})" + (f" - under: {under}" if under else ""))
+    return {"text": OUTLINE_PROMPT + "\n".join(lines), "count": len(tags)}
+
+
+def tag_outline_plan(stash, text):
+    """What arranging the tags by this outline would do."""
+    tags = _all_tags_for_outline(stash)
+    tree = parse_outline(text, {_norm_tag(n) for t in tags for n in [t["name"]] + (t.get("aliases") or [])})
+    if not tree:
+        raise NotReady("there's no list to read - paste the outline the AI chat gave you")
+    by_key = {}
+    for t in tags:  # (a name beats someone else's alias)
+        for a in t.get("aliases") or []:
+            by_key.setdefault(_norm_tag(a), t)
+    for t in tags:
+        by_key[_norm_tag(t["name"])] = t
+    order, groups, parents_of = [], set(), defaultdict(list)  # (by key, in the list's order)
+    names = {}
+
+    def walk(nodes, parent_key):
+        for n in nodes:
+            k = _norm_tag(n["name"])
+            if n.get("raw") and k not in by_key and _norm_tag(n["raw"]) in by_key:
+                k = _norm_tag(n["raw"])  # (a tag whose name starts with a number: "0. Character Sheets")
+                n = dict(n, name=n["raw"])
+            if not k:
+                continue
+            if k not in names:
+                names[k] = n["name"]
+                order.append(k)
+            if n["children"]:
+                groups.add(k)
+            if parent_key is None:
+                parents_of.setdefault(k, [])
+            elif parent_key != k and parent_key not in parents_of[k]:
+                parents_of[k].append(parent_key)
+            walk(n["children"], k)
+    walk(tree, None)
+
+    # a tag both above and below itself (listed twice): drop the links that would loop
+    loops = []
+
+    def reaches(start, goal, seen=None):
+        seen = seen or set()
+        for p in parents_of.get(start, []):
+            if p == goal or (p not in seen and (seen.add(p) or reaches(p, goal, seen))):
+                return True
+        return False
+    for k in order:
+        for p in list(parents_of.get(k, [])):
+            if p == k or reaches(p, k):
+                parents_of[k].remove(p)
+                loops.append(f"{names[k]} under {names[p]}")
+
+    def tag_of(k):
+        return by_key.get(k)
+    new_groups = [names[k] for k in order if not tag_of(k) and k in groups]
+    missing = [names[k] for k in order if not tag_of(k) and k not in groups]
+    moves, same, listed = [], 0, set()
+    for k in order:
+        t = tag_of(k)
+        if not t:
+            continue
+        if t["id"] in listed:  # (two names in the list are one tag: a name and its alias)
+            continue
+        listed.add(t["id"])
+        want = []
+        for p in parents_of.get(k, []):
+            pt = tag_of(p)
+            want.append(pt["name"] if pt else names[p])
+        have = sorted(p["name"] for p in t.get("parents") or [])
+        if sorted(set(want)) == have:
+            same += 1
+        else:
+            moves.append({"id": t["id"], "name": t["name"], "from": have, "to": sorted(set(want)),
+                          "listed_as": names[k] if names[k] != t["name"] else None})
+    left_out = sorted((t["name"] for t in tags if t["id"] not in listed), key=str.casefold)
+    return {"tree": tree, "order": order, "names": names, "groups": groups, "parents_of": parents_of, "by_key": by_key,
+            "preview": {"moves": moves, "same": same, "new_groups": new_groups, "missing": missing,
+                        "left_out": left_out[:300], "left_out_count": len(left_out), "loops": loops,
+                        "listed": len(listed), "tags": len(tags)}}
+
+
+def run_tag_outline_preview(stash, text):
+    return tag_outline_plan(stash, text)["preview"]
+
+
+def run_tag_outline_apply(stash, plugin_dir, text, create=()):
+    """Sets each listed tag's parents to the list's. New group tags are made (with Ignore Auto Tag
+    on, so a group like "Body" isn't added to files with that word in their name); tags only in the
+    list are made just when ticked (`create`). Saves what it changed for the undo first."""
+    plan = tag_outline_plan(stash, text)
+    want_new = {_norm_tag(n) for n in create or ()}
+    names, by_key = plan["names"], plan["by_key"]
+    made = []
+    undo_path = os.path.join(plugin_dir, OUTLINE_UNDO)
+    record = {"at": time.time(), "before": {}, "created": made}
+
+    def save():
+        with open(undo_path, "w") as fh:
+            json.dump(record, fh)
+    for k in plan["order"]:
+        if by_key.get(k) or (k not in plan["groups"] and k not in want_new):
+            continue
+        t = stash.call("mutation($i: TagCreateInput!) { tagCreate(input: $i) { id name aliases parents { id name } } }",
+                       {"i": {"name": names[k], "ignore_auto_tag": k in plan["groups"]}})["tagCreate"]
+        t["parents"] = []
+        by_key[k] = t
+        made.append(t["id"])
+        save()
+    target = {}  # tag id -> parent ids
+    for k in plan["order"]:
+        t = by_key.get(k)
+        if not t or t["id"] in target:
+            continue
+        ids = sorted({by_key[p]["id"] for p in plan["parents_of"].get(k, []) if by_key.get(p)}, key=int)
+        if sorted((p["id"] for p in t.get("parents") or []), key=int) != ids:
+            target[t["id"]] = ids
+            record["before"].setdefault(t["id"], [p["id"] for p in t.get("parents") or []])
+    save()
+    _set_parents(stash, target)
+    log("info", f"Tag hierarchy: {len(target)} tag(s) moved, {len(made)} new tag(s). Undo: the task "
+                f"\"Tag hierarchy: undo the last arrangement\".")
+    return {"moved": len(target), "created": len(made), "loops": plan["preview"]["loops"]}
+
+
+def _set_parents(stash, target):
+    """Gives each tag exactly these parents. All of them are cleared first: setting them one by one
+    could make a loop for a moment (A under B while B is still under A), which Stash refuses."""
+    if not target:
+        return
+    ids = sorted(target, key=int)
+    for at in range(0, len(ids), 500):
+        stash.call("mutation($i: BulkTagUpdateInput!) { bulkTagUpdate(input: $i) { id } }",
+                   {"i": {"ids": ids[at:at + 500], "parent_ids": {"ids": [], "mode": "SET"}}})
+    same = defaultdict(list)  # (one call per set of parents)
+    for tid, parents in target.items():
+        if parents:
+            same[tuple(parents)].append(tid)
+    for parents, tids in same.items():
+        for at in range(0, len(tids), 500):
+            stash.call("mutation($i: BulkTagUpdateInput!) { bulkTagUpdate(input: $i) { id } }",
+                       {"i": {"ids": tids[at:at + 500], "parent_ids": {"ids": list(parents), "mode": "SET"}}})
+
+
+def run_tag_outline_undo(stash, plugin_dir):
+    """Puts every tag the last arrangement moved back under its old parents, and removes the tags it
+    made if nothing uses them (no items, no tags under them)."""
+    path = os.path.join(plugin_dir, OUTLINE_UNDO)
+    try:
+        with open(path) as fh:
+            record = json.load(fh)
+    except (OSError, ValueError):
+        raise NotReady("there's no arrangement to undo")
+    exist = {t["id"]: t for t in _all_tags_for_outline(stash)}
+    target = {tid: [p for p in parents if p in exist] for tid, parents in record.get("before", {}).items() if tid in exist}
+    _set_parents(stash, target)
+    exist = {t["id"]: t for t in _all_tags_for_outline(stash)}  # (again: with the old parents back, the new groups are empty)
+    removed, kept = 0, []
+    for tid in sorted(record.get("created") or [], key=int, reverse=True):  # (the deepest first)
+        t = exist.get(tid)
+        if not t:
+            continue
+        if uses(t) or t.get("child_count"):
+            kept.append(t["name"])
+            continue
+        stash.call("mutation($id: ID!) { tagDestroy(input: {id: $id}) }", {"id": tid})
+        removed += 1
+    os.replace(path, path + ".undone")
+    log("info", f"Tag hierarchy undone: {len(target)} tag(s) back under their old parents, {removed} new tag(s) removed"
+                + (f"; kept (in use now): {', '.join(kept)}" if kept else "") + ".")
+    return {"restored": len(target), "removed": removed, "kept": kept}

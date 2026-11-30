@@ -131,6 +131,27 @@ Settings (Settings → Plugins → Stash-Box Submit, both off by default):
   with your sources (one is suggested to copy), then Submit Edit. StashDB's guidelines ask new
   contributors not to send 20+ edits at once.
 
+## Keeping the saved answers fresh
+
+The Performers and Studios sections keep each site's answers, so they open quickly:
+
+- a match for a month;
+- a name match for two weeks;
+- "not on the site" for three days.
+
+When many run out at once, the next visit waits while the sites are asked again. The task
+**Refresh saved site answers** (Settings → Tasks) asks again ahead of time. It covers answers that run
+out within a day, or already have, for the performers and studios your ready scenes need. It runs in
+the background with a progress bar, paced like the page, so ThePornDB is asked slowly.
+
+- **Refresh: lookups per site** (Settings → Plugins) is the most it asks each site per run, 100 if
+  empty. The rest wait for the next run, and the log says how many are left.
+- **Refresh: every … hours** runs it by itself, for example every 24 hours. Leave it empty to run it
+  only yourself. After Stash restarts, the schedule picks up again the next time the plugin runs:
+  open its page, or run any of its tasks.
+- **Scheduler plugins** can run it as an ordinary task. One that can pass task arguments can set
+  `cap` for that run.
+
 ## Studios to add (the Studios section)
 
 A scene can't go to FansDB until its studio is there. The **Studios** section lists the studios your ready scenes wait for, the ones that unlock the most scenes first.

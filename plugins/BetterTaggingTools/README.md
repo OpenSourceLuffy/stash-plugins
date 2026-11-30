@@ -328,6 +328,38 @@ titles. Click one to put it in the box, then edit it if you like and press **Sav
 - With the [AI add-on](../BetterTaggingAI), an **AI titles** row below it has an **Ask AI for titles**
   button.
 
+## Tag hierarchy
+
+Sort your tags into groups, such as Body → Hair → Blonde, with an AI chat like Gemini or ChatGPT
+doing the sorting. Open **Settings → Tasks → Better Organizing Tools → Tag hierarchy** and press the
+button for **Tag hierarchy: arrange tags from a list**. A window opens:
+
+1. **Copy your tags**, or download them as a file. You get every tag with how often it's used and
+   where it is now, after a prompt asking for an outline this window can read. Paste it all into
+   the AI chat.
+2. **Paste the sorted list** the chat gives back. Indented lists, Markdown headings and bullets,
+   `Body > Hair > Blonde` paths and `Hair: Blonde, Brunette` lines all work.
+3. **Check what would change.** You see:
+   - the tags that would move, from where to where;
+   - the new group tags it would make;
+   - tags the list names that aren't in your Stash. AI chats sometimes rename or invent tags, so
+     these are skipped unless you tick them;
+   - how many tags the list leaves out.
+
+   Then press **Apply**.
+
+What it does and doesn't change:
+
+- **Moved:** each tag in the list gets exactly the parents the list gives it.
+- **Left alone:** tags the list leaves out keep their parents. Nothing is deleted, renamed or
+  merged, and your scenes, images and galleries keep their tags.
+- **New groups:** group tags it makes get **Ignore Auto Tag**, so a group like "Body" isn't added to
+  files with that word in their name.
+- **Matching:** tags are matched by name and alias, ignoring capitals.
+
+**Tag hierarchy: undo the last arrangement** puts every tag back under its old parents. It also removes
+the tags the arrangement made, if nothing uses them.
+
 ## Tag names
 
 Keeps tag names capitalised the same way: `dating app` becomes `Dating App`, while small words

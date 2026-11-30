@@ -79,6 +79,18 @@ def main():
             ids = [i for i in str(args.get("ids") or "").split(",") if i]
             result = c.run_autotag_items(stash, plugin_dir, args["kind"], ids, bool(args.get("with_images")))
             print(json.dumps({"output": result}))
+        elif mode == "tag_outline_export":  # (the Tag hierarchy window)
+            print(json.dumps({"output": c.run_tag_outline_export(stash)}))
+        elif mode == "tag_outline_preview":
+            print(json.dumps({"output": c.run_tag_outline_preview(stash, args.get("text") or "")}))
+        elif mode == "tag_outline_apply":
+            print(json.dumps({"output": c.run_tag_outline_apply(stash, plugin_dir, args.get("text") or "", args.get("create") or [])}))
+        elif mode == "tag_outline_undo":
+            out = c.run_tag_outline_undo(stash, plugin_dir)
+            print(json.dumps({"output": out}))
+        elif mode == "tag_outline_open":  # (the task run some other way than its button: say where it is)
+            c.log("info", "Tag hierarchy: open Settings → Tasks → Better Organizing Tools → \"Tag hierarchy: arrange tags from a list\" "
+                          "and press its button - the window it opens takes the list you paste in.")
         elif mode == "gallerytagids":
             # Asked by the page (runPluginOperation): tags that are just a
             # gallery's name, so suggestions can leave them out

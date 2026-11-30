@@ -2,6 +2,17 @@
 
 Newest first.
 
+## 0.2 (2026-11-30)
+
+- **New task: Refresh saved site answers.** The Performers and Studios sections keep each site's
+  answers (a match a month, a name match two weeks, "not on the site" three days); when many ran out
+  at once, opening them meant waiting while the sites were asked again - ThePornDB slowly. This task
+  asks again ahead of time - answers that run out within a day, or already have - for the performers
+  and studios your ready scenes need, in the background with a progress bar, paced like the page.
+- **New settings:** **Refresh: lookups per site** (the most per site and run, default 100 - the rest
+  wait for the next run) and **Refresh: every … hours** (runs the task by itself; empty = off). Being
+  a task, a scheduler plugin can run it instead, and can pass `cap` to set that run's limit.
+
 ## 0.1 (2026-11-25)
 
 - First version: **Submit to FansDB / StashDB…** in a scene's ⋮ menu.

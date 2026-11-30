@@ -241,3 +241,18 @@ body > .react-select__menu-portal {
 .plugin-settings.bt-settings-arranged { display: flex; flex-direction: column; }
 .bt-settings-head { margin: 1.4rem 0 .2rem; padding: 0 0 .3rem 35px; border-bottom: 1px solid rgba(128,128,128,.35);
   font-size: .8rem; font-weight: 700; letter-spacing: .06em; text-transform: uppercase; opacity: .85; }
+
+/* ---- Tag hierarchy window (Settings → Tasks) ---- */
+.bt-outline h6 { margin: 18px 0 4px; font-weight: 700; }
+.bt-outline-intro { margin-bottom: 4px; }
+.bt-outline-small { font-size: 0.85rem; opacity: 0.8; margin: 4px 0; }
+.bt-outline-btns { display: flex; flex-wrap: wrap; gap: 8px; margin: 6px 0; }
+.bt-outline textarea { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.85rem; }
+.bt-outline-err { margin-top: 8px; }
+.bt-outline-preview { margin-top: 12px; }
+.bt-outline-sum { font-weight: 600; }
+.bt-outline-sec { margin: 8px 0; padding: 8px 10px; border-radius: 8px; background: color-mix(in srgb, currentColor 6%, transparent); }
+.bt-outline-sec summary { cursor: pointer; font-weight: 600; }
+.bt-outline-list { margin: 6px 0 0; padding-left: 18px; max-height: 260px; overflow-y: auto; font-size: 0.9rem; }
+.bt-outline-list li { margin-bottom: 2px; overflow-wrap: anywhere; }
+.bt-outline-done { margin-top: 12px; font-weight: 600; }

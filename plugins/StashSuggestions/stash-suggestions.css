@@ -505,3 +505,55 @@ a.mlt-perf-card {
     display: none;
   }
 }
+
+/* ===================================================================
+   Side-by-side layouts locked to the window (the Refract theme on wide
+   screens): a "Suggested" tab on scene pages, the bottom of the left panel
+   on image pages. The tab is only shown while that layout is on.
+   =================================================================== */
+.mlt-tab-item {
+  display: none;
+}
+
+body.mlt-tab-on .mlt-tab-item {
+  display: block;
+}
+
+.mlt-tab-host,
+.mlt-side {
+  display: flex;
+  flex-direction: column;
+}
+
+.mlt-side {
+  margin-top: 16px;
+}
+
+/* (a narrow column: no side padding, and smaller cards) */
+:is(.mlt-tab-host, .mlt-side) > :is(.mlt-related, .mlt-similar, .mlt-perf-similar) {
+  padding-left: 0;
+  padding-right: 0;
+}
+
+:is(.mlt-tab-host, .mlt-side) > .mlt-related {
+  order: 1;
+  padding-top: 4px;
+}
+
+:is(.mlt-tab-host, .mlt-side) > .mlt-similar {
+  order: 1;
+}
+
+:is(.mlt-tab-host, .mlt-side) > .mlt-perf-similar {
+  order: 2;
+  padding-top: 12px;
+}
+
+:is(.mlt-tab-host, .mlt-side) a.mlt-rel-card {
+  flex-basis: 220px;
+  width: 220px;
+}
+
+:is(.mlt-tab-host, .mlt-side) .mlt-similar-grid {
+  grid-template-columns: repeat(auto-fill, minmax(120px, 1fr));
+}
