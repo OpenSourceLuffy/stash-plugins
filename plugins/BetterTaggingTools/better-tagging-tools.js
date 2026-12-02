@@ -1696,10 +1696,11 @@
        "Naming: preview (no changes)",
        "Naming: preview tag capitalisation (no changes)",
        "Tag descriptions: preview on 30 tags (no changes)"]],
-    ["tidy", "Gallery images", "Tag gallery images with the gallery's name, tags, performers and studio",
+    ["tidy", "Galleries", "Gallery images get the gallery's name, tags, performers and studio; numbered series become one gallery",
       ["Gallery images: tag them with the gallery's name",
        "Gallery images: add the gallery's tags, performers and studio",
-       "Gallery images: preview the gallery's tags, performers and studio (no changes)"]],
+       "Gallery images: preview the gallery's tags, performers and studio (no changes)",
+       "Galleries: combine numbered series"]],
   ];
   const GROUP_OF = new Map();
   TASK_GROUPS.forEach(([key], g) => TASK_GROUPS[g][3].forEach((name) => GROUP_OF.set(name, key)));
@@ -1945,16 +1946,94 @@
     api.ReactDOM.render(h(TagOutlineWindow, { onClose: close }), host);
   }
 
-  // its Run button opens the window instead of running a task
+  // ---- Settings → Tasks → "Galleries: combine numbered series" ----------------------------
+  // Galleries that are parts of one series ("Family Values 1", "... 2") listed; Combine makes one
+  // gallery with all their pages and a chapter per part, and tags the parts (they stay). Undo per series.
+  const SERIES_TASK = "Galleries: combine numbered series";
+  function SeriesWindow({ onClose }) {
+    const { Modal, Button, Form } = api.libraries.Bootstrap;
+    const [data, setData] = React.useState(null);
+    const [err, setErr] = React.useState("");
+    const [names, setNames] = React.useState({});    // sig -> name typed
+    const [off, setOff] = React.useState({});        // sig -> {gallery id: true} left out
+    const [state, setState] = React.useState({});    // sig -> {busy, done (the undo), error, undone}
+    const plural = (n, w) => `${n} ${w}${n === 1 ? "" : "s"}`;
+    React.useEffect(() => { ask({ mode: "series_list" }).then(setData).catch((e) => setErr(e.message)); }, []);
+    const set1 = (sig, v) => setState((x) => Object.assign({}, x, { [sig]: Object.assign({}, x[sig], v) }));
+    const combine = (sr) => {
+      const name = (names[sr.sig] != null ? names[sr.sig] : sr.name).trim();
+      const ids = sr.parts.filter((p) => !(off[sr.sig] || {})[p.id]).map((p) => p.id);
+      if (!name) return set1(sr.sig, { error: "Give the series a name first." });
+      if (ids.length < 2) return set1(sr.sig, { error: "Keep at least two parts to combine." });
+      if (!window.confirm(`Make the gallery "${name}" from ${plural(ids.length, "part")}, with a chapter for each?\n\n`
+        + "The parts stay as they are, tagged \"Combined into a series\". You can undo it here.")) return;
+      set1(sr.sig, { busy: true, error: "" });
+      ask({ mode: "series_combine", name, gallery_ids: ids, studio: sr.studio && sr.studio.id, performers: (sr.performers || []).map((p) => p.id) })
+        .then((u) => set1(sr.sig, { busy: false, done: u, undone: false }))
+        .catch((e) => set1(sr.sig, { busy: false, error: e.message }));
+    };
+    const undo = (sr) => {
+      set1(sr.sig, { busy: true, error: "" });
+      ask({ mode: "series_undo", undo: state[sr.sig].done }).then(() => set1(sr.sig, { busy: false, done: null, undone: true }))
+        .catch((e) => set1(sr.sig, { busy: false, error: e.message }));
+    };
+    const busy = Object.values(state).some((x) => x.busy);
+    return h(Modal, { show: true, onHide: busy ? () => {} : onClose, size: "lg", className: "bt-outline bt-series" },
+      h(Modal.Header, { closeButton: !busy }, h(Modal.Title, null, "Combine numbered series")),
+      h(Modal.Body, null,
+        h("p", { className: "bt-outline-intro" },
+          "Galleries named alike with a part number (\"Family Values 1\", \"Family Values 2\"...). Combining makes one new gallery with all "
+          + "their pages in order and a chapter at the start of each part - Stash has no sub-galleries, so chapters stand in for them. "
+          + "The parts stay as they are (a gallery made from files would come back anyway), tagged \"Combined into a series\" so you can filter them out."),
+        err && h("div", { className: "text-danger" }, err),
+        !data && !err && h("p", { className: "bt-outline-small" }, "Looking through your galleries…"),
+        data && !data.series.length && h("p", null, `No numbered series among your ${plural(data.galleries, "gallery").replace("gallerys", "galleries")}.`),
+        data && data.series.map((sr) => {
+          const st = state[sr.sig] || {};
+          const left = off[sr.sig] || {};
+          const using = sr.parts.filter((p) => !left[p.id]);
+          return h("div", { key: sr.sig, className: "card bt-series-card" },
+            h("div", { className: "bt-series-covers" }, sr.parts.slice(0, 6).map((p) =>
+              h("img", { key: p.id, src: `/gallery/${p.id}/cover`, alt: "", loading: "lazy", title: p.title, className: left[p.id] ? "bt-series-off" : "" }))),
+            st.done ? h("div", { className: "bt-outline-done" },
+              h("p", null, `✓ Made `, h("a", { href: `/galleries/${st.done.gallery}`, onClick: (e) => { e.preventDefault(); onClose(); window.history.pushState({}, "", `/galleries/${st.done.gallery}`); window.dispatchEvent(new PopStateEvent("popstate")); } },
+                names[sr.sig] || sr.name), ` - ${plural(st.done.pages || 0, "page")}, ${plural(st.done.parts || 0, "chapter")}.`
+                + ((st.done.mixed || []).length ? ` The pages of ${st.done.mixed.join(", ")} don't sort together, so their chapters start at their first page.` : "")),
+              h(Button, { variant: "secondary", size: "sm", disabled: st.busy, onClick: () => undo(sr) }, st.busy ? "Undoing…" : "Undo"))
+            : h(React.Fragment, null,
+              h(Form.Control, { className: "bt-series-name", value: names[sr.sig] != null ? names[sr.sig] : sr.name, disabled: st.busy,
+                onChange: (e) => { const v = e.target.value; setNames((n) => Object.assign({}, n, { [sr.sig]: v })); } }),
+              h("div", { className: "bt-outline-small" }, [sr.studio && `Studio: ${sr.studio.name}`, sr.performers.length && `Performers: ${sr.performers.map((p) => p.name).join(", ")}`]
+                .filter(Boolean).join(" · ") || "No studio or performers to copy"),
+              h("ul", { className: "bt-outline-list bt-series-parts" }, sr.parts.map((p) => h("li", { key: p.id },
+                h(Form.Check, { type: "checkbox", id: "bt-sp-" + p.id, checked: !left[p.id], disabled: st.busy,
+                  label: `Chapter "${p.chapter}" · ${plural(p.count, "page")} (${p.title})`,
+                  onChange: (e) => { const on = e.target.checked; setOff((o) => Object.assign({}, o, { [sr.sig]: Object.assign({}, o[sr.sig], { [p.id]: !on }) })); } })))),
+              st.undone && h("p", { className: "bt-outline-small" }, "Undone - the combined gallery is deleted and the parts untagged."),
+              st.error && h("p", { className: "text-danger" }, st.error),
+              h(Button, { variant: "primary", size: "sm", disabled: st.busy || using.length < 2, onClick: () => combine(sr) },
+                st.busy ? "Combining…" : `Combine ${plural(using.length, "part")}`)));
+        })),
+      h(Modal.Footer, null, h(Button, { variant: "secondary", disabled: busy, onClick: onClose }, "Close")));
+  }
+  function openSeries() {
+    let host = document.getElementById("bt-series-host");
+    if (!host) { host = document.createElement("div"); host.id = "bt-series-host"; document.body.appendChild(host); }
+    const close = () => { api.ReactDOM.unmountComponentAtNode(host); host.remove(); };
+    api.ReactDOM.render(h(SeriesWindow, { onClose: close }), host);
+  }
+
+  // these tasks' Run buttons open their window instead of running a task
   document.addEventListener("click", (e) => {
     if (!location.pathname.startsWith("/settings")) return;
     const btn = e.target instanceof Element && e.target.closest(".setting button");
     const h3 = btn && btn.closest(".setting").querySelector(":scope > div > h3");
-    if (!h3 || h3.textContent.trim() !== OUTLINE_TASK) return;
+    const name = h3 && h3.textContent.trim();
+    if (name !== OUTLINE_TASK && name !== SERIES_TASK) return;
     e.preventDefault();
     e.stopPropagation();
     e.stopImmediatePropagation();
-    openTagOutline();
+    if (name === OUTLINE_TASK) openTagOutline(); else openSeries();
   }, true);
 
   // ---- Settings → Plugins: suggestions under "Top tags: tags to ignore" -------------

@@ -2027,3 +2027,7 @@ body.mui-light .bta-tour-dot { background: rgba(0,0,0,.2); }
 
 /* Review → Faces: "Favourites only" on */
 .bta-fr-chip.on { background: #d9822b; color: #fff; border-color: transparent; }
+
+/* Review → Galleries: a numbered series to combine - the chapters it would make */
+.bta-series-chapters { margin: 4px 0 6px; padding-left: 0; list-style: none; max-height: 9.5em; overflow-y: auto; font-size: .9rem; text-align: left; }
+.bta-series-chapters li { overflow-wrap: anywhere; }

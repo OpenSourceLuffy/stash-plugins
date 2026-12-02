@@ -88,7 +88,9 @@
         const pickOf = (m) => (m.box ? m.box : m.candidates && m.candidates.length === 1 ? null : null);
         setStudio(c.studio && c.studio.box ? c.studio.box : c.studio && c.studio.by_name ? { id: null, name: c.studio.by_name, byName: true } : null);
         setPerfs(Object.fromEntries((c.performers || []).map((p) => [p.local.id, p.box || pickOf(p)])));
-        setTags({}); // (none ticked: the sites ask for tags you can see, not copied ones)
+        // (none ticked: the sites ask for tags you can see, not copied ones - except one a site's rule adds,
+        // e.g. PMV Stash's "Porn Music Video" when no more precise genre fits)
+        setTags(Object.fromEntries((c.tags || []).filter((t) => t.rule && t.box).map((t) => [t.box.id, true])));
         setNotDup(false);
         setStudioAdd(null);
       }).catch((e) => { if (me === run.current) setErr(e.message); });
@@ -337,7 +339,11 @@
                 h("li", null, "Aliases: ", pr.aliases.length ? pr.aliases.join(", ") : "none"),
                 h("li", null, "Links: ", pr.links.length ? pr.links.join(", ") : h("span", { className: "text-danger" }, "none the site knows")),
                 pr.left_out.length ? h("li", { className: "sbs-muted" }, `Left out (not sites ${siteName} lists for performers): ${pr.left_out.join(", ")}`) : null,
-                h("li", null, "Picture: ", pr.picture ? "theirs from Stash" : "none")),
+                (pr.banned || []).length ? h("li", { className: "sbs-muted" }, `Left out (networks ${siteName} doesn't allow): ${pr.banned.join(", ")}`) : null,
+                (pr.unsourced || []).length ? h("li", { className: "sbs-muted" }, `Not sent - your other names for them: ${pr.unsourced.join(", ")}. `
+                  + `${siteName} takes these only with a source, such as a professional credit: add them on the site with the source in the comment. Never social media or Reddit names.`) : null,
+                h("li", null, "Picture: ", pr.picture ? "theirs from Stash" : "none"),
+                (pr.notes || []).map((n, i) => h("li", { key: "n" + i, className: "sbs-muted" }, mark(null), " ", n))),
               pr.needs.length ? h(React.Fragment, null,
                 h("p", { className: "text-danger" }, "First add " + pr.needs.join(" and ") + "."),
                 pr.add_link ? h("button", { type: "button", className: "btn btn-sm btn-secondary", disabled: d && d.busy, onClick: () => addLink(p) },
@@ -371,7 +377,8 @@
         h("p", { className: "sbs-muted" }, `Tick only what you can see in the video - ${siteName} asks for tags not to be copied blindly.`),
         matched.length ? h("div", { className: "sbs-tags" }, matched.map((t) => h("label", { key: t.box.id, className: "sbs-check" },
           h("input", { type: "checkbox", checked: !!tags[t.box.id], onChange: (e) => setTags((x) => ({ ...x, [t.box.id]: e.target.checked })) }),
-          " ", t.box.name, t.box.name !== t.local ? h("span", { className: "sbs-muted" }, ` (yours: ${t.local})`) : null)))
+          " ", t.box.name, t.rule ? h("span", { className: "sbs-muted" }, ` (${siteName}'s rule when no more precise genre fits - untick if one does)`)
+            : t.box.name !== t.local ? h("span", { className: "sbs-muted" }, ` (yours: ${t.local})`) : null)))
           : h("p", { className: "sbs-muted" }, "None of this scene's tags are on the site."),
         unmatched.length ? h("p", { className: "sbs-muted" }, `Not on ${siteName} (left out): ${unmatched.map((t) => t.local).join(", ")}`) : null));
       // cover
@@ -467,7 +474,10 @@
   };
   const extLink = (href, text, cls) => h("a", { className: "btn btn-sm " + (cls || "btn-secondary"), href, target: "_blank", rel: "noopener" }, text);
   // Stash gives the plugin its own address (localhost) in picture links - use the one this browser is on
-  const here = (u) => String(u || "").replace(/^https?:\/\/[^/]+(?=\/(scene|performer|studio)\/)/, "");
+  // Stash's own picture links (…/scene/12/screenshot, …/performer/12/image) carry the server's address as
+  // Stash sees it (e.g. 0.0.0.0): made relative. Only those - a site's links (ThePornDB's are
+  // cdn.theporndb.net/performer/31/2b/…) stay whole.
+  const here = (u) => String(u || "").replace(/^https?:\/\/[^/]+(?=\/(scene|performer|studio|image|gallery|group|tag)\/\d+\/[a-z]+(\?|$))/, "");
 
   const closes = (iso) => { const d = new Date(iso); return isNaN(d) ? "" : d.toLocaleDateString(undefined, { weekday: "short", month: "short", day: "numeric" }); };
   // whether the scene's studio is on the site already (a studio that isn't has to be added first)
@@ -611,7 +621,7 @@
     React.useEffect(() => { const t = setInterval(() => tick((n) => n + 1), 1000); return () => clearInterval(t); }, []);
     const secs = Math.round((Date.now() - since) / 1000);
     return h("div", { className: "sbs-wait" }, h("span", { className: "spinner-border spinner-border-sm" }), ` ${text} ${secs}s`,
-      note && secs >= 10 ? h("p", { className: "sbs-muted" }, note) : null);
+      note && secs >= 6 ? h("p", { className: "sbs-muted" }, note) : null);
   }
 
   function Hub() {
@@ -630,6 +640,25 @@
     const [pending, setPending] = React.useState(null);
     const [perfDone, setPerfDone] = React.useState({});      // performers linked / sent this visit
     const [studioDone, setStudioDone] = React.useState({});  // studios sent this visit
+    // the Performers and Studios lists are also kept for the next visit (this browser only): shown straight
+    // away, marked stale, while the section quietly checks for changes. Dropped when the ready list changes.
+    const KEPT = { perf: "sbs-kept-performers", studios: "sbs-kept-studios" };
+    React.useEffect(() => {
+      if (!data) return;
+      const restore = (k, set) => {
+        try {
+          const x = JSON.parse(localStorage.getItem(KEPT[k]) || "null");
+          if (x && x.at === data.at && x.v) set((cur) => cur || { ...x.v, stale: true });
+        } catch (e) { /* fine: looked up as usual */ }
+      };
+      restore("perf", setPerf); restore("studios", setStudios);
+    }, [data && data.at]);
+    const keep = (k, v) => {
+      if (!data || !v || v.stale) return;
+      try { localStorage.setItem(KEPT[k], JSON.stringify({ at: data.at, v })); } catch (e) { /* full or blocked: fine */ }
+    };
+    React.useEffect(() => keep("perf", perf), [perf]);
+    React.useEffect(() => keep("studios", studios), [studios]);
     React.useEffect(() => {
       gql("{ configuration { plugins } }").then((d) => {
         const c = ((d.configuration || {}).plugins || {}).StashBoxSubmit || {};
@@ -685,6 +714,7 @@
       studios: studios ? studios.sites.filter((x) => shown(x.endpoint)).reduce((n, x) => n + x.site.filter((r) => !r.sent && !studioDone[x.endpoint + ":" + r.name]).length + x.local.length, 0) : null,
       pending: pending ? pending.sites.filter((x) => shown(x.endpoint)).reduce((n, x) => n + x.drafts.length + (x.edits || []).length, 0) : null,
     };
+    const toReview = pending ? pending.sites.filter((x) => shown(x.endpoint)).reduce((n, x) => n + flagged(x).length, 0) : 0;
     const props = { data, setData, only, site, sites, tick, setTick, onlyNew, setOnlyNew, bulkOn };
     return h("div", { className: "sbs-page" },
       h("div", { className: "sbs-page-head" },
@@ -698,7 +728,8 @@
         data ? h("p", { className: "sbs-muted sbs-count" }, `Checked ${new Date(data.at * 1000).toLocaleString()} · ${data.count} scenes have most of what a submission needs`) : null,
         h("div", { className: "sbs-sections", role: "tablist" }, SECTIONS.map(([k, label]) => h("button", {
           key: k, type: "button", role: "tab", "aria-selected": section === k, className: "sbs-section-tab" + (section === k ? " active" : ""), onClick: () => setSection(k),
-        }, label, count[k] != null ? h("span", { className: "sbs-badge" }, count[k]) : null))),
+        }, label, count[k] != null ? h("span", { className: "sbs-badge" }, count[k]) : null,
+          k === "pending" && toReview ? h("span", { className: "sbs-badge sbs-badge-review", title: `${plural(toReview, "edit")} voted no - to review` }, `${toReview} to review`) : null))),
         h("div", { className: "sbs-tabs" },
           h("button", { type: "button", className: "btn btn-sm " + (!only ? "btn-primary" : "btn-secondary"), onClick: () => setSiteName("") }, "All sites"),
           sites.map((s) => h("button", { key: s.endpoint, type: "button", className: "btn btn-sm " + (only === s.endpoint ? "btn-primary" : "btn-secondary"), onClick: () => setSiteName(siteKey(s)) },
@@ -792,16 +823,18 @@
         h("button", { type: "button", className: "btn btn-sm btn-secondary", onClick: () => setOpen(false), disabled: busy }, "Cancel"),
         h("button", { type: "button", className: "btn btn-sm btn-success", onClick: go, disabled: busy || !comment.trim() }, busy ? "Submitting…" : "Submit edit")));
   }
-  const editable = (endpoint) => /fansdb|stashdb/.test(endpoint || "");
+  const editable = (endpoint) => /fansdb|stashdb|pmvstash/.test(endpoint || "");
   const BATCH = 20;  // new lookups per round - each request stays short, even on a big library
   // keeps asking `mode` until nothing's left to look up; data and its "Look up again" time live in the page
   function useRounds(mode, only, data, setData) {
     const run = React.useRef(0);
     const [err, setErr] = React.useState("");
     const [busy, setBusy] = React.useState(false);  // (a round is being looked up)
+    const [again, setAgain] = React.useState(false);  // ("Look up again" - else only checking for changes)
     const left = data ? data.sites.reduce((n, x) => n + (x.remaining || 0), 0) : 0;
     const start = (fresh, keep) => {
       const me = ++run.current;
+      setAgain(!!fresh);
       const since = fresh ? Date.now() / 1000 : (data && data.since) || null;
       setErr(""); setBusy(true);
       if (!keep) setData(null);
@@ -814,18 +847,19 @@
     };
     React.useEffect(() => {
       if (!data) start(false, false);
-      else if (left) start(false, true);  // (carry on where it stopped - e.g. after switching tabs)
+      else if (left || data.stale) start(false, true);  // (carry on where it stopped / check a kept list for changes)
       return () => { run.current += 1; };  // (stop when leaving the section)
     }, []);
     const stop = () => { run.current += 1; setBusy(false); setData((d) => d && ({ ...d, stopped: true })); };
-    return { err, left, start, stop, running: busy };
+    return { err, left, start, stop, running: busy, again };
   }
   function RoundsLine({ r, what }) {
     if (!r.left && !r.running) return null;
     return h("div", { className: "sbs-rounds" },
       r.running ? h("span", { className: "spinner-border spinner-border-sm" }) : null,
       r.left ? ` ${r.left} ${what} still to look up` + (r.running ? ` - looking up ${BATCH} at a time, the list fills in as they come` : " (stopped)")
-        : ` Looking up ${what} - ${BATCH} at a time, the list fills in as they come`,
+        : r.again ? ` Looking up ${what} again - ${BATCH} at a time, the list fills in as they come`
+        : " Checking for changes… (the list below is from your last visit)",
       r.running ? h("button", { type: "button", className: "btn btn-sm btn-link", onClick: r.stop }, "Stop")
         : h("button", { type: "button", className: "btn btn-sm btn-link", onClick: () => r.start(false, true) }, "Carry on"));
   }
@@ -869,7 +903,7 @@
       return null;
     }
     if (err) return h("div", { className: "alert alert-danger" }, err, " ", h("button", { type: "button", className: "btn btn-sm btn-light", onClick: () => load(false) }, "Try again"));
-    if (!perf) return h(Waiting, { text: "Looking up the performers on each site…", note: "The first time takes a minute or two (ThePornDB is asked slowly, a few at a time); answers are kept, so later it's quick." });
+    if (!perf) return h(Waiting, { text: "Loading the performers…", note: "Some need looking up on the sites - the first time takes a minute or two (ThePornDB is asked slowly, a few at a time). Answers are kept, so later it's quick." });
     const groups = perf.sites.filter((x) => !only || x.endpoint === only);
     const sceneList = (r) => h("div", { className: "sbs-muted sbs-scenes-of" }, `In ${plural(r.count, "ready scene")}: `,
       r.scenes.slice(0, 2).map((sc, i) => h(React.Fragment, { key: sc.id }, i ? " · " : "", stashLink(`/scenes/${sc.id}`, sc.title || `scene ${sc.id}`))), r.count > 2 ? " …" : "");
@@ -956,12 +990,16 @@
             h("div", { className: "sbs-person-text" },
               h("b", null, stashLink(`/performers/${r.id}`, r.name)),
               h("span", { className: "sbs-muted" }, [r.proposal.gender && r.proposal.gender.toLowerCase().replace("_", " "), plural(r.proposal.links.length, "link"),
-                r.proposal.aliases.length ? "aka " + r.proposal.aliases.slice(0, 3).join(", ") : null, plural(r.count, "scene")].filter(Boolean).join(" · "))),
+                r.proposal.aliases.length ? "aka " + r.proposal.aliases.slice(0, 3).join(", ") : null, plural(r.count, "scene")].filter(Boolean).join(" · ")),
+              (r.proposal.unsourced || []).length || (r.proposal.banned || []).length ? h("span", { className: "sbs-muted sbs-left-out" },
+                [(r.proposal.unsourced || []).length ? `Not sent: ${r.proposal.unsourced.slice(0, 3).join(", ")}${r.proposal.unsourced.length > 3 ? "…" : ""} (other names need a source - add on the site)` : null,
+                 (r.proposal.banned || []).length ? `${plural(r.proposal.banned.length, "link")} to banned networks left out` : null].filter(Boolean).join(" · ")) : null,
+              r.proposal.check_first ? h("span", { className: "sbs-muted sbs-left-out" }, mark(null), ` ${g.name}: ${r.proposal.check_first}`) : null),
             h("div", { className: "sbs-person-act" },
               h("button", { type: "button", className: "btn btn-sm btn-primary", disabled: !!busy[key(r)],
                 onClick: () => act(key(r), { mode: "performer", endpoint: g.endpoint, performer_id: r.id }, "sent") }, busy[key(r)] ? "Sending…" : "Send draft"),
               editable(g.endpoint) ? h(SubmitNow, { site: g.name, what: r.name,
-                defaultComment: `New performer from their own pages: ${r.proposal.links.slice(0, 3).join(" , ")}. In ${plural(r.count, "scene")} I'm submitting.`,
+                defaultComment: `${r.proposal.comment || "New performer: " + r.proposal.links.slice(0, 3).join(" , ") + "."} In ${plural(r.count, "scene")} I'm submitting.`,
                 onSubmit: async (comment) => {
                   const out = await ask({ mode: "performer_edit", endpoint: g.endpoint, performer_id: r.id, comment });
                   setRes((z) => ({ ...z, [key(r)]: out })); setPerfDone((d) => ({ ...d, [key(r)]: "sent" })); setTick((t) => t + 1);
@@ -1007,7 +1045,7 @@
       : h(React.Fragment, null, mark(null), " Waiting for votes" + (s.yes != null ? ` (${s.yes} yes, ${s.no} no)` : "")
         + (s.expires ? ` until ${closes(s.expires)}` : "") + ". Its scenes can be submitted once it's accepted. ", s.edit_url ? ext(s.edit_url, "Open the edit") : null);
     if (err) return h("div", { className: "alert alert-danger" }, err, " ", h("button", { type: "button", className: "btn btn-sm btn-light", onClick: () => load(false) }, "Try again"));
-    if (!studios) return h(Waiting, { text: "Looking up the studios…" });
+    if (!studios) return h(Waiting, { text: "Loading the studios…", note: "Some need looking up on the sites - answers are kept, so later it's quick." });
     const groups = studios.sites.filter((x) => !only || x.endpoint === only);
     return h("div", null,
       h("p", { className: "sbs-muted sbs-intro" }, "A scene can't go to a site until its studio is there. These are the studios your ready scenes wait for, the ones that unlock the most scenes first. "
@@ -1079,6 +1117,32 @@
 
   // ---- Pending: your drafts (finish them on the site) and edits waiting for votes ----
   const KIND = { scene: "Scene", performer: "Performer", studio: "Studio" };
+  // Cancel an edit / delete a draft on the site - asks first, then reloads Pending
+  function RemoveButton({ label, busyLabel, confirmText, run, onDone }) {
+    const [busy, setBusy] = React.useState(false);
+    const [err, setErr] = React.useState("");
+    const go = async () => {
+      if (!window.confirm(confirmText)) return;
+      setBusy(true); setErr("");
+      try { await run(); onDone(); } catch (e) { setErr(e.message); setBusy(false); }
+    };
+    return h(React.Fragment, null,
+      h("button", { type: "button", className: "btn btn-sm btn-outline-danger sbs-remove", disabled: busy, onClick: go }, busy ? busyLabel : label),
+      err ? h("span", { className: "text-danger" }, " ", err) : null);
+  }
+  const flagged = (x) => (x.edits || []).filter((e) => e.no > 0);
+  // a voter's comment: plain text, with its [text](link) and bare links as links (opened on the site's side)
+  const commentText = (t) => {
+    const out = []; const re = /\[([^\]]+)\]\((https?:\/\/[^)\s]+)\)|(https?:\/\/[^\s)]+)/g;
+    let last = 0, m;
+    while ((m = re.exec(t))) {
+      if (m.index > last) out.push(t.slice(last, m.index));
+      out.push(h("a", { key: m.index, href: m[2] || m[3], target: "_blank", rel: "noopener noreferrer" }, m[1] || m[3]));
+      last = re.lastIndex;
+    }
+    out.push(t.slice(last));
+    return out;
+  };
   function PendingSection({ only, pending, setPending, setTick }) {
     const onChanged = () => setTick((t) => t + 1);  // (reloads Pending: the draft is now an edit)
     const [err, setErr] = React.useState("");
@@ -1087,7 +1151,7 @@
     if (err) return h("div", { className: "alert alert-danger" }, err, " ", h("button", { type: "button", className: "btn btn-sm btn-light", onClick: load }, "Try again"));
     if (!pending) return h(Waiting, { text: "Looking for your drafts and edits…" });
     const groups = pending.sites.filter((x) => (!only || x.endpoint === only) && (only || x.drafts.length || (x.edits || []).length || !x.listed));
-    const card = (key, it) => h("div", { key, className: "sbs-card sbs-pending-card" },
+    const card = (key, it) => h("div", { key, className: "sbs-card sbs-pending-card" + (it.flag ? " sbs-flagged" : "") },
       it.local && it.local.image ? h("a", { href: it.local.path, onClick: (e) => { e.preventDefault(); goTo(it.local.path); } },
         h("img", { src: here(it.local.image), alt: "", loading: "lazy", className: it.kind !== "scene" ? "sbs-thumb-" + it.kind : "" }))
         : h("div", { className: "sbs-noimg" }, KIND[it.kind] || "Item"),
@@ -1096,7 +1160,8 @@
         it.local ? h("a", { className: "sbs-card-title", href: it.local.path, onClick: (e) => { e.preventDefault(); goTo(it.local.path); } }, it.title || "(no title)")
           : h("span", { className: "sbs-card-title" }, it.title || "(no title)"),
         it.status,
-        it.note ? h("div", { className: "sbs-muted" }, it.note) : null),
+        it.note ? h("div", { className: "sbs-muted" }, it.note) : null,
+        it.extra || null),
       h("div", { className: "sbs-card-sites" }, it.action));
     return h("div", null,
       h("p", { className: "sbs-muted sbs-intro" }, "What you've sent. Drafts are finished on the site (check it, add the tags you can see, then on the Confirm tab a comment with "
@@ -1104,6 +1169,12 @@
         + "otherwise it's accepted when voting ends, unless more people voted no than yes."),
       h("div", { className: "sbs-page-tools" }, h("button", { type: "button", className: "btn btn-sm btn-secondary sbs-recheck", disabled: busy, onClick: load }, busy ? "Checking…" : "Refresh")),
       !groups.length ? h("p", { className: "sbs-muted" }, "Nothing waiting.") : null,
+      (() => {
+        const n = groups.reduce((t, x) => t + flagged(x).length, 0);
+        return n ? h("div", { className: "alert alert-warning sbs-review-alert" }, mark(false),
+          ` ${plural(n, "edit")} got a no vote - to review. They're first below, with what the voters said. Fix it on the site `
+          + "(Open the edit → Update, or reply in a comment), or cancel it here.") : null;
+      })(),
       groups.map((x) => h("div", { key: x.endpoint, className: "sbs-site-group" },
         h("div", { className: "sbs-hub-title" }, h("h4", null, x.name),
           h("div", { className: "sbs-review-links" },
@@ -1111,12 +1182,20 @@
             x.edits_page ? extLink(x.edits_page, "Your edits") : null)),
         !x.drafts.length && !(x.edits || []).length ? h("p", { className: "sbs-muted" }, x.listed ? "Nothing waiting." : "No drafts sent from here in the last 24 hours (this site can't list them).") : null,
         h("div", { className: "sbs-cards" },
-          (x.edits || []).map((e) => card(e.edit_url, {
-            kind: e.kind, title: e.name, local: e.local,
+          [...(x.edits || [])].sort((a, b) => (b.no > 0) - (a.no > 0)).map((e) => card(e.edit_url, {
+            kind: e.kind, title: e.name, local: e.local, flag: e.no > 0,
             label: (e.operation === "create" ? "New " : e.operation === "modify" ? "Change to " : (e.operation || "") + " ") + (KIND[e.kind] || e.kind).toLowerCase(),
-            status: h("div", null, mark(null), ` Waiting for votes - ${e.yes} yes, ${e.no} no`),
+            status: e.no > 0 ? h("div", { className: "sbs-flag-line" }, mark(false), ` Voted no - to review (${e.yes} yes, ${e.no} no)`)
+              : h("div", null, mark(null), ` Waiting for votes - ${e.yes} yes, ${e.no} no`),
             note: e.expires ? `Voting ends ${closes(e.expires)} (${until(e.expires)})` + (e.no > e.yes ? " - more no's than yes so far" : " - accepted then if no more no's than yes") : null,
-            action: extLink(e.edit_url, "Open the edit"),
+            extra: (e.comments || []).length ? h("div", { className: "sbs-comments" },
+              e.comments.map((c, i) => h("blockquote", { key: i }, h("b", null, c.user || "Someone"), c.date ? h("span", { className: "sbs-muted" }, ` · ${new Date(c.date).toLocaleDateString()}`) : null,
+                h("div", null, commentText(c.comment))))) : null,
+            action: h("div", { className: "sbs-person-act" },
+              extLink(e.edit_url, "Open the edit", e.no > 0 ? "btn-primary" : undefined),
+              e.id && x.drafts_page ? h(RemoveButton, { label: "Cancel edit…", busyLabel: "Cancelling…",
+                confirmText: `Cancel your edit "${e.name}" on ${x.name}?\n\nIt's withdrawn from voting (on the site, under your account). This can't be undone - you'd send it again instead.`,
+                run: () => ask({ mode: "cancel_edit", endpoint: x.endpoint, edit_id: e.id }), onDone: onChanged }) : null),
           })),
           x.drafts.map((d) => {
             const done = (x.edits || []).some((e) => e.kind === d.kind && d.title && e.name.trim().toLowerCase() === d.title.trim().toLowerCase());
@@ -1124,8 +1203,9 @@
             return card(d.url, done ? {
               kind: d.kind, title: d.title, local: d.local, label: `Extra ${(KIND[d.kind] || "scene").toLowerCase()} draft`,
               status: h("div", null, mark(true), " Already submitted (above) - this draft isn't needed"),
-              note: "Delete it on the site, or leave it: " + (gone || "it's deleted after 24 hours"),
-              action: extLink(d.url, "Open it"),
+              note: "Delete it, or leave it: " + (gone || "it's deleted after 24 hours"),
+              action: h("div", { className: "sbs-person-act" }, extLink(d.url, "Open it"), d.id && x.listed ? h(RemoveButton, { label: "Delete draft…", busyLabel: "Deleting…",
+                confirmText: `Delete the draft "${d.title || "(no title)"}" on ${x.name}?`, run: () => ask({ mode: "delete_draft", endpoint: x.endpoint, draft_id: d.id }), onDone: onChanged }) : null),
             } : {
               kind: d.kind, title: d.title, local: d.local, label: `${KIND[d.kind] || "Scene"} draft`,
               status: h("div", null, mark(null), " Draft - finish it on " + x.name + (d.can_submit ? ", or submit it from here" : "")),
@@ -1134,7 +1214,10 @@
                 extLink(d.url, "Finish on " + x.name, "btn-primary"),
                 d.can_submit ? h(SubmitNow, { site: x.name, what: `"${d.title}"`,
                   defaultComment: (d.urls || []).length ? `Details from ${d.urls.slice(0, 3).join(" , ")}` : "",
-                  onSubmit: async (comment) => { await ask({ mode: "draft_edit", endpoint: x.endpoint, draft_id: d.id, comment }); onChanged(); } }) : null),
+                  onSubmit: async (comment) => { await ask({ mode: "draft_edit", endpoint: x.endpoint, draft_id: d.id, comment }); onChanged(); } }) : null,
+                d.id && x.listed ? h(RemoveButton, { label: "Delete draft…", busyLabel: "Deleting…",
+                  confirmText: `Delete the draft "${d.title || "(no title)"}" on ${x.name}?\n\nIts scene shows as ready to send again.`,
+                  run: () => ask({ mode: "delete_draft", endpoint: x.endpoint, draft_id: d.id }), onDone: onChanged }) : null),
             });
           })))));
   }
@@ -1148,6 +1231,54 @@
   if (api.register && api.register.route) {
     api.register.route(STUDIOS_PAGE, StudiosRedirect);  // (first: the other's path is the start of this one)
     api.register.route(PAGE, Hub);
+  }
+
+  // "Submit" in Stash's top bar, opening this page - made from Stash's own pieces (react-bootstrap's
+  // Nav.Link, its Icon, FontAwesome) like its own items, so themes and UI plugins style it like the rest
+  // and Modern UI's More panel picks it up. The setting "Top bar: hide the Submit tab" turns it off; it's
+  // read at start and again when you leave Settings, so it goes or comes back without a reload.
+  const navState = { hidden: false, asked: 0, wasSettings: location.pathname.startsWith("/settings") };
+  const navListeners = new Set();
+  function loadNavHidden() {
+    navState.asked = Date.now();
+    gql("{ configuration { plugins } }").then((d) => {
+      const hidden = !!((((d.configuration || {}).plugins || {})[PLUGIN_ID] || {}).hideNavTab);
+      if (hidden !== navState.hidden) { navState.hidden = hidden; navListeners.forEach((fn) => fn()); }
+    }).catch(() => { /* keep showing it */ });
+  }
+  loadNavHidden();
+  const RR = api.libraries && api.libraries.ReactRouterDOM;
+  const BS = api.libraries && api.libraries.Bootstrap;
+  const FA = (api.libraries && api.libraries.FontAwesomeSolid) || {};
+  const NativeIcon = api.components && api.components.Icon;
+  const navIcon = FA.faCloudArrowUp || FA.faUpload;
+  if (api.patch && RR && RR.Link && RR.useLocation && BS && BS.Nav && NativeIcon && navIcon) {
+    function SubmitNavItem() {
+      const loc = RR.useLocation();
+      const [, tick] = React.useState(0);
+      React.useEffect(() => {
+        const fn = () => tick((n) => n + 1);
+        navListeners.add(fn);
+        return () => navListeners.delete(fn);
+      }, []);
+      React.useEffect(() => {
+        const onSettings = loc.pathname.startsWith("/settings");
+        if (navState.wasSettings && !onSettings && Date.now() - navState.asked > 500) loadNavHidden();
+        navState.wasSettings = onSettings;
+      }, [loc.pathname]);
+      if (navState.hidden) return null;
+      const active = loc.pathname === PAGE || loc.pathname.startsWith(PAGE + "/");
+      return h(BS.Nav.Link, { as: "div", eventKey: PAGE, className: "col-4 col-sm-3 col-md-2 col-lg-auto" },
+        h(RR.Link, { to: PAGE, title: "Stash-Box Submit: scenes ready to send to FansDB / StashDB, and what's waiting for votes",
+          className: "minimal p-4 p-xl-2 d-flex d-xl-inline-block flex-column justify-content-between align-items-center btn btn-primary" + (active ? " active" : "") },
+          h(NativeIcon, { icon: navIcon, className: "nav-menu-icon d-block d-xl-inline mb-2 mb-xl-0" }),
+          h("span", null, "Submit")));
+    }
+    api.patch.after("MainNavBar.MenuItems", function (...args) {
+      const result = args[args.length - 1];
+      if (!result || !result.props) return result;
+      return React.cloneElement(result, {}, ...React.Children.toArray(result.props.children), h(SubmitNavItem, { key: "sbs-nav" }));
+    });
   }
 
   // links to it: a button on the Scenes page, and under the task in Settings → Tasks

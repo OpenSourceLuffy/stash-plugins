@@ -12,7 +12,57 @@ Only reads from Stash, except "link": with submit, the performers / studio you
 confirmed get that site's id in your Stash (so next time they're linked).
 Standard library only.
 """
-import concurrent.futures, contextlib, json, os, re, sys, threading, time, unicodedata, urllib.error, urllib.parse, urllib.request, uuid
+import concurrent.futures, contextlib, json, os, re, ssl, subprocess, sys, threading, time, unicodedata, urllib.error, urllib.parse, urllib.request, uuid
+
+
+# --- HTTPS on a Mac ------------------------------------------------------------------------
+# Python from python.org on a Mac has no trusted certificates until its "Install Certificates.command"
+# is run, so every download fails with CERTIFICATE_VERIFY_FAILED (forum, 2026-12: the video model).
+# Then - and only then - the certificates come from certifi when it's installed, else macOS's own
+# (its system root keychain). Certificates are still checked; nothing else changes anywhere else.
+CERT_HELP = ("this Python has no trusted certificates - on a Mac, open your Python folder in Applications "
+             "and run \"Install Certificates.command\", then try again")
+
+
+def use_system_certs():
+    if sys.platform != "darwin":
+        return False
+    try:
+        paths = ssl.get_default_verify_paths()
+        if ssl.create_default_context().cert_store_stats().get("x509_ca") or (
+                paths.capath and os.path.isdir(paths.capath) and os.listdir(paths.capath)):
+            return False  # (it has some)
+    except Exception:
+        return False
+    make = None
+    try:
+        import certifi
+        where = certifi.where()
+        make = lambda *a, **k: ssl.create_default_context(cafile=where)
+    except Exception:
+        try:
+            pem = subprocess.run(["/usr/bin/security", "find-certificate", "-a", "-p",
+                                  "/System/Library/Keychains/SystemRootCertificates.keychain"],
+                                 capture_output=True, text=True, timeout=30).stdout
+            if "BEGIN CERTIFICATE" in pem:
+                make = lambda *a, **k: ssl.create_default_context(cadata=pem)
+        except Exception:
+            pass
+    try:
+        if make and make().cert_store_stats().get("x509_ca"):
+            ssl._create_default_https_context = make  # (what urllib uses when no context is given)
+            return True
+    except Exception:
+        pass
+    return False
+
+
+def cert_hint(error):
+    """The way out, when an error is the missing-certificates one."""
+    return f" ({CERT_HELP})" if "CERTIFICATE_VERIFY_FAILED" in str(error) else ""
+
+
+use_system_certs()
 
 # --- the sites' rules (from their own guidelines) -------------------------------
 # FansDB: docs.fansdb.cc (scenes, studios, performers, tags, submitting content)
@@ -26,7 +76,14 @@ SITES = {
             "else the username and date - one line, emojis fine, no decorative Unicode lettering.",
             "Date: the earliest known release, YYYY-MM-DD (or YYYY-MM / YYYY).",
             "Studio: the account, named \"username (Network)\" - one studio per account.",
-            "Performers: everyone credited or mentioned, already on FansDB.",
+            "Performers: everyone credited or mentioned, already on FansDB. A new performer needs gender and at least one "
+            "account on a network FansDB approves (OnlyFans, Fansly, ManyVids, LoyalFans...) - IAFD, Wikidata, social media "
+            "and link pages don't count; the usernames of those accounts as aliases; other aliases only with a source "
+            "(a professional credit) in the comment - never social media or Reddit names.",
+            "Studios: \"username (Network)\" with that one account link. A closed (defunct) account needs proof: "
+            "an archived copy of its page, a screenshot of watermarked content, or the creator's own post promoting it.",
+            "Banned networks (no content, links or age verification from them): Clips4Sale, IWantClips, Pornhub, "
+            "Modelhub, Patreon, FapHouse, xHamster, XVideos, XNXX, RedGIFs and others on docs.fansdb.cc/networks.",
             "Tags: none required; don't copy tags blindly - only ones you can see in the video.",
             "Links: only sites FansDB knows.",
             "Cover: the studio's own, else a screenshot - no third-party watermarks.",
@@ -42,7 +99,12 @@ SITES = {
             "details left blank if the studio has none.",
             "Date: the earliest known release (a month or year alone is fine when that's all that's known).",
             "Studio: must already be on StashDB; an amateur creator is their own studio (not just the platform).",
-            "Performers: everyone named on the linked pages, already on StashDB.",
+            "Performers: everyone named on the linked pages, already on StashDB. A new performer must have worked for a "
+            "professional studio, or have a verified account on an adult platform (Pornhub, ManyVids, OnlyFans...) - "
+            "Twitter, Reddit or TikTok alone aren't enough. Aliases: official adult credits only, no legal names (unless "
+            "also the stage name); a name with accents also needs its plain spelling as an alias; a one-word name needs a "
+            "disambiguation (e.g. career years and something distinctive); no links to personal (non-adult) accounts; "
+            "pictures static, 2:3 portrait preferred (guidelines.stashdb.org).",
             "Tags: start with the important ones; say in the comment where they came from.",
             "Cover: the studio's static cover, else the closest static image.",
             "On the site: a comment with what you did and your sources is required to submit.",
@@ -62,6 +124,47 @@ SITES["theporndb.net"] = {
     ],
     "not_allowed": [],
 }
+# PMV Stash: PMVs (porn music videos) only - its "PMV Stash Editorial Guidelines" (2024-03-30; the site
+# names them as its guidelines). The PMV's artist is its studio; performers include singers and characters.
+SITES["pmvstash.org"] = {
+    "name": "PMV Stash",
+    "required": ["title", "phash"],
+    "rules": [
+        "PMVs only. Adults only, consensual footage only.",
+        "Title: as it appears in the video itself, else the artist's own title in their release post - no genre "
+        "words like \"PMV\" or the artist's name unless they're part of the title.",
+        "Date: the earliest known release; an approximate one is fine (e.g. 2022-02); unknown: 1970-01-01. Link the "
+        "release post, or say in the comment where the date came from.",
+        "Cover: the artist's own, else a still with the title on it, else one that looks good - never animated.",
+        "Links: all relevant ones (tube uploads, Reddit release posts, milovana threads, torrent pages - public "
+        "torrents through btdig.com). No direct links to file-sharing sites. Dead links are kept.",
+        "Description: the artist's own description, and the music used if you know it.",
+        "Tags: precise ones only, not copied by scrapers; Porn Music Video when no more precise genre fits "
+        "(Cock Hero, Hypno Video, Compilation).",
+        "Performers: everyone known - adult performers, singers, fictional characters, anyone who appears; create "
+        "missing ones; tag Missing Performer when someone's unknown.",
+        "Studio: the PMV artist, named as in the videos, else as in their profiles; all their links; their logo if "
+        "they have one (not just a profile picture). Add a new artist on the site.",
+    ],
+    "not_allowed": [],
+}
+PMV_TAG = re.compile(r"^(pmv|porn music videos?|cock ?hero|hmv|hypno ?(video|pmv)?|sissy ?hypno|pmv compilation)$", re.I)
+PMV_GENRES = ("Cock Hero", "Hypno Video", "Compilation", "Porn Music Video")
+PMV_SITES = re.compile(r"pmvhaven\.com|pmvstash\.org|milovana\.com|reddit\.com/r/(pmv|cockhero|hypno)|iwara\.tv/.*pmv", re.I)
+# direct file-sharing links (PMV Stash: "Do not add direct links to file sharing sites")
+FILE_SHARING = re.compile(r"https?://(?:[\w-]+\.)*(mega\.(nz|co\.nz|io)|gofile\.io|pixeldrain\.com|mediafire\.com|"
+                          r"drive\.google\.com|dropbox\.com|1fichier\.com|rapidgator\.net|k2s\.cc|keep2share\.cc|"
+                          r"nitroflare\.com|turbobit\.net|katfile\.com|filefactory\.com|uploaded\.net|krakenfiles\.com|"
+                          r"workupload\.com|send\.cm|catbox\.moe|files\.catbox\.moe|anonfiles\.com|bunkr\.\w+)(/|$)", re.I)
+
+
+def is_pmv(scene):
+    """A PMV: tagged as one (PMV, Porn Music Video, Cock Hero, HMV...), "PMV" in the title, or posted on a PMV site."""
+    tags = [t["name"] for t in scene.get("tags") or []]
+    return (any(PMV_TAG.match(t.strip()) for t in tags) or bool(re.search(r"\bpmv\b|cock ?hero", scene.get("title") or "", re.I))
+            or any(PMV_SITES.search(u or "") for u in scene.get("urls") or []))
+
+
 DEFAULT_SITE = {"name": "", "required": ["title", "studio", "phash"], "rules": [], "not_allowed": []}
 
 # decorative "Unicode lettering" (math bold/italic, fullwidth, small caps, circled,
@@ -116,12 +219,118 @@ class Later(Exception):
     """A lookup left for next time (this run's share of a paced site's lookups is used up)."""
 
 
+def _version():
+    try:
+        with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "StashBoxSubmit.yml"), encoding="utf-8") as f:
+            m = re.search(r'^version:\s*"?([^"\s]+)', f.read(), re.M)
+        return m.group(1) if m else "?"
+    except OSError:
+        return "?"
+
+
+# (the sites' rules ask every app to name itself: name/version and where it comes from)
+USER_AGENT = f"StashBoxSubmit/{_version()} (Stash plugin; +https://github.com/OpenSourceLuffy/stash-plugins)"
+
+
+def _lock_fd(fd):
+    """Waits for an exclusive lock on an open file, shared by every program (True when locked)."""
+    try:
+        if os.name == "nt":
+            import msvcrt
+            os.lseek(fd, 0, 0)
+            while True:
+                try:
+                    msvcrt.locking(fd, msvcrt.LK_LOCK, 1)  # (gives up after 10 s - then try again)
+                    return True
+                except OSError:
+                    continue
+        import fcntl
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        return True
+    except Exception:
+        return False
+
+
+def _unlock_fd(fd):
+    try:
+        if os.name == "nt":
+            import msvcrt
+            os.lseek(fd, 0, 0)
+            msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(fd, fcntl.LOCK_UN)
+    except Exception:
+        pass
+
+
+class SharedLock:
+    """A lock for a file several of this plugin's programs change at the same time (the page's
+    sections, tasks and the background refresh each run as their own program): a thread lock
+    plus a lock file. Without it, two saving at once lost each other's answers - or the file."""
+
+    def __init__(self, path):
+        self.path, self.thread = path, threading.Lock()
+
+    def __enter__(self):
+        self.thread.acquire()
+        try:
+            self.fd = os.open(self.path, os.O_RDWR | os.O_CREAT, 0o644)
+        except OSError:
+            self.fd = None
+        else:
+            if not _lock_fd(self.fd):
+                os.close(self.fd)
+                self.fd = None
+        return self
+
+    def __exit__(self, *exc):
+        if self.fd is not None:
+            _unlock_fd(self.fd)
+            os.close(self.fd)
+        self.thread.release()
+
+
+def _shared_turn(host, gap):
+    """Waits until `gap` seconds after the last request to `host` from ANY of this plugin's programs,
+    then marks now. (A locked file holding that time; if locking isn't possible here, only this
+    program's own requests are spaced - by Box.call.)"""
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "rate_" + re.sub(r"[^\w.-]", "_", host) + ".txt")
+    try:
+        fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o644)
+    except OSError:
+        return
+    try:
+        if not _lock_fd(fd):
+            return
+        os.lseek(fd, 0, 0)
+        try:
+            last = float(os.read(fd, 64).decode() or 0)
+        except ValueError:
+            last = 0
+        pause = last + gap - time.time()
+        if pause > 0:
+            time.sleep(min(pause, gap))
+        os.lseek(fd, 0, 0)
+        os.ftruncate(fd, 0)
+        os.write(fd, repr(time.time()).encode())
+        _unlock_fd(fd)
+    finally:
+        os.close(fd)  # (closing also releases the lock)
+
+
 class Box:
     # ThePornDB turns away bursts ("429 Too Many Requests"): one request at a time there, spaced
     # out; when it still says "too many", everyone waits (5, then 15, then 30 s) - and after
     # that this run stops asking it. New lookups there are also limited per run (the rest are
     # done on later runs, as the answers are kept).
+    #
+    # StashDB's API rules (2026-11): at most 60 requests a minute, and every app names itself in
+    # its User-Agent. FansDB, PMV Stash and JAV Stash run the same software, so they get the same limit. There: one request
+    # at a time, at most one every RATE seconds - shared with the plugin's other programs running
+    # at the same time (the background refresh, a task), through a small timestamp file.
     PACED = {"theporndb.net": 0.7}
+    RATE = {"stashdb.org": 1.05, "fansdb.cc": 1.05, "pmvstash.org": 1.05, "javstash.org": 1.05}
     WAITS = (5, 15, 30)
     LIMIT = 25          # new (not yet saved) lookups per run on a paced site
     _locks, _last, _strikes, _spent = {}, {}, {}, {}
@@ -130,18 +339,22 @@ class Box:
         self.endpoint, self.key = endpoint, key
         self.host = urllib.parse.urlparse(endpoint).netloc
         self.gap = next((v for k, v in self.PACED.items() if self.host.endswith(k)), 0)
+        self.rate = next((v for k, v in self.RATE.items() if self.host.endswith(k)), 0)
 
     def call(self, query, variables=None, files=None):
-        if not self.gap:
+        wait = max(self.gap, self.rate)
+        if not wait:
             return self._call(query, variables, files)
         lock = Box._locks.setdefault(self.host, threading.Lock())
         with lock:  # (one at a time: a wait holds the others back too)
             while True:
                 if Box._strikes.get(self.host, 0) > len(self.WAITS):
                     raise RuntimeError(f"{self.host} asked to slow down - try again in a few minutes")
-                pause = Box._last.get(self.host, 0) + self.gap - time.time()
+                pause = Box._last.get(self.host, 0) + wait - time.time()
                 if pause > 0:
                     time.sleep(pause)
+                if self.rate:
+                    _shared_turn(self.host, self.rate)
                 try:
                     return self._call(query, variables, files)
                 except RuntimeError as e:
@@ -156,7 +369,7 @@ class Box:
 
     def _call(self, query, variables=None, files=None):
         """GraphQL, or a multipart upload (the cover) when `files` = {var path: (name, bytes, type)}."""
-        headers = {"ApiKey": self.key, "User-Agent": "Stash-Box Submit (Stash plugin)"}
+        headers = {"ApiKey": self.key, "User-Agent": USER_AGENT}
         if not files:
             body = json.dumps({"query": query, "variables": variables or {}}).encode()
             headers["Content-Type"] = "application/json"
@@ -182,6 +395,10 @@ class Box:
                 d = json.load(r)
         except urllib.error.HTTPError as e:
             raise RuntimeError(f"{self.endpoint} answered {e.code}: {e.read().decode(errors='replace')[:200]}")
+        except urllib.error.URLError as e:
+            if not cert_hint(e):
+                raise
+            raise RuntimeError(f"couldn't reach {self.endpoint}{cert_hint(e)}")
         if d.get("errors") and not d.get("data"):
             raise RuntimeError(d["errors"][0]["message"])
         return d.get("data") or {}
@@ -291,6 +508,8 @@ def studio_proposal(box, studio):
         for site in sites:
             if "STUDIO" not in (site.get("valid_types") or []) or not site.get("regex") or not re.match(site["regex"], u):
                 continue
+            if not approved_network(site["name"]) or FANSDB_BANNED.match(u):  # (FansDB: approved networks only)
+                continue
             base = (site.get("url") or "").rstrip("/")
             m = re.match(re.escape(base) + r"/(?:@)?([A-Za-z0-9_.-]+)/?$", re.sub(r"^https?://(www\.)?", "https://", u.split("?")[0]).rstrip("/")) if base else None
             user = m and m.group(1)
@@ -354,6 +573,12 @@ def studio_edit(stash, endpoint, studio_id, account_url=None):
     have = box.call("query($n: String!) { findStudio(name: $n) { id name } }", {"n": prop["name"]}).get("findStudio")
     if have:
         return {"status": "exists", "studio": have}
+    if account_state(prop["url"]) == "gone":  # (a closed account: FansDB needs proof)
+        copy = archived_copy(prop["url"])
+        if not copy:
+            raise RuntimeError(f"{prop['url']} is closed (the account doesn't exist any more) and archive.org has no copy of it. "
+                               + PROOF_HELP + ".")
+        prop["comment"] += f"\nThe account is closed - archived copy as proof: {copy}"
     r = box.call("""mutation($i: StudioEditInput!) { studioEdit(input: $i) { id status applied
         target { ... on Studio { id name } } } }""",
                  {"i": {"edit": {"operation": "CREATE", "comment": prop["comment"]},
@@ -394,11 +619,11 @@ def my_pending_edits(box):
     try:
         if supported(box, "queryEdits", lambda: True) is None:
             return []
-        me = box.call("{ me { id } }")["me"]["id"]
-        r = supported(box, "queryEdits", lambda: box.call("""query($u: ID!) { queryEdits(input: {user_id: $u, status: PENDING, page: 1, per_page: 100, sort: CREATED_AT, direction: DESC}) {
-            edits { id operation target_type created expires votes { vote }
+        me = short_lived(box, "me_id", lambda: box.call("{ me { id } }"))["me"]["id"]
+        r = supported(box, "queryEdits", lambda: short_lived(box, "edits2", lambda: box.call("""query($u: ID!) { queryEdits(input: {user_id: $u, status: PENDING, page: 1, per_page: 100, sort: CREATED_AT, direction: DESC}) {
+            edits { id operation target_type created expires votes { vote } user { name } comments { user { name } date comment }
               details { ... on StudioEdit { name added_urls { url } } ... on PerformerEdit { name } ... on SceneEdit { title } }
-              target { ... on Studio { name } ... on Performer { name } ... on Scene { title } } } } }""", {"u": me}))
+              target { ... on Studio { name } ... on Performer { name } ... on Scene { title } } } } }""", {"u": me})))
     except Exception:
         return []
     if r is None:
@@ -410,7 +635,12 @@ def my_pending_edits(box):
         out.append({"kind": (e.get("target_type") or "").lower(), "operation": (e.get("operation") or "").lower(),
                     "name": d.get("name") or d.get("title") or t.get("name") or t.get("title") or "",
                     "urls": [u["url"] for u in d.get("added_urls") or []], "created": e.get("created"), "expires": e.get("expires"),
-                    "edit_url": f"{site_base(box.endpoint)}/edits/{e['id']}", "yes": votes.count("ACCEPT"), "no": votes.count("REJECT")})
+                    "edit_url": f"{site_base(box.endpoint)}/edits/{e['id']}", "yes": votes.count("ACCEPT"), "no": votes.count("REJECT"),
+                    "id": e["id"],
+                    # (what other users said - a "no" vote usually comes with why)
+                    "comments": [{"user": (c.get("user") or {}).get("name") or "", "date": c.get("date"), "comment": (c.get("comment") or "").strip()}
+                                 for c in e.get("comments") or [] if (c.get("user") or {}).get("name") != (e.get("user") or {}).get("name")
+                                 and (c.get("comment") or "").strip()]})
     return out
 
 
@@ -577,7 +807,7 @@ def performer_suggestions(stash):
             found = list(pool.map(look, people.values()))
         try:  # performer drafts you've sent and edits waiting for votes, by name
             drafts = {(d.get("data") or {}).get("name", "").lower(): f"{site_base(endpoint)}/drafts/{d['id']}"
-                      for d in (supported(box, "findDrafts", lambda: box.call("{ findDrafts { id data { __typename ... on PerformerDraft { name } } } }")) or {}).get("findDrafts") or []
+                      for d in (supported(box, "findDrafts", lambda: short_lived(box, "perf_drafts", lambda: box.call("{ findDrafts { id data { __typename ... on PerformerDraft { name } } } }"))) or {}).get("findDrafts") or []
                       if (d.get("data") or {}).get("__typename") == "PerformerDraft"}
         except Exception:
             drafts = {}
@@ -771,7 +1001,7 @@ def match_performer(box, endpoint, p):
 
 CACHE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "lookups.json")
 CACHE_DAYS = 1
-_cache_lock = threading.Lock()
+_cache_lock = SharedLock(os.path.join(os.path.dirname(os.path.abspath(__file__)), "lookups.lock"))
 
 
 DAY = 86400
@@ -823,6 +1053,32 @@ def cached(box, key, fetch, max_age=None):
         _save(CACHE, data)
     _saved_at[(box.endpoint, key)] = time.time()
     return v
+
+
+# Your own lists on a site (who you are, your drafts, your edits waiting for votes) change whenever
+# you act, so they're never kept long - but the Performers and Studios sections ask for them on every
+# visit, so there they're kept a few minutes. "Look up again" and anything sent from here drop them.
+SHORT = {"on": False, "keep": 300}
+
+
+def short_lived(box, key, fetch):
+    if not SHORT["on"]:
+        return fetch()
+    fresh = box.endpoint in FRESH  # ("Look up again": asked now, and kept for the next visit)
+    return cached(box, "short:" + key, fetch, max_age=lambda v: 0 if fresh else SHORT["keep"])
+
+
+def forget_short():
+    """Drops the kept "your lists" answers (after sending or changing something on a site)."""
+    with _cache_lock:
+        data = _load(CACHE, {})
+        changed = False
+        for v in data.values():
+            for k in [k for k in v if k.startswith("short:")]:
+                del v[k]
+                changed = True
+        if changed:
+            _save(CACHE, data)
 
 
 def supported(box, feature, fetch):
@@ -1005,8 +1261,27 @@ def check(stash, scene_id, endpoint):
     out["details"] = scene.get("details") or ""
     if host == "stashdb.org":
         out["notes"].append("StashDB wants the studio's own title and description, unchanged - check them against the studio's page.")
+    if host == "pmvstash.org":
+        if not is_pmv(scene):
+            issue("warn", "This doesn't look like a PMV (no PMV tag, title or PMV site link) - PMV Stash only takes PMVs.")
+        artist = ((scene.get("studio") or {}).get("name") or "").strip()
+        if re.search(r"\bpmv\b", title, re.I) or (artist and len(artist) > 2 and artist.lower() in title.lower()):
+            issue("warn", "PMV Stash: the title is as it appears in the video - no \"PMV\" or the artist's name unless "
+                  "they're part of the title itself.", "title")
+        if not out["date"]:
+            issue("warn", "No date. PMV Stash: the earliest known release - an approximate one is fine (e.g. 2022-02); "
+                  "1970-01-01 when it's truly unknown. Say where the date came from in the comment.", "date")
+        out["notes"].append("PMV Stash: put the artist's own description in the details, and the music used if you know it.")
+        if not scene.get("studio"):
+            issue("warn", "No studio - on PMV Stash the studio is the PMV's artist (add them on the site if they're missing).", "studio")
     out["code"] = scene.get("code") or ""
     out["urls"] = later["urls"].result()
+    if host == "pmvstash.org":  # (no direct file-sharing links - left out like the site's unknown ones)
+        for u in out["urls"]:
+            if FILE_SHARING.match(u["url"]):
+                u["ok"], u["why"] = False, "a direct file-sharing link (PMV Stash doesn't allow these)"
+        if any(u.get("why") for u in out["urls"]):
+            out["notes"].append("Direct file-sharing links are left out (PMV Stash's rule).")
     if any(not u["ok"] for u in out["urls"]):
         out["notes"].append("Links the site has no matching site for are left out (its rule).")
     if not any(u["ok"] for u in out["urls"]):
@@ -1030,8 +1305,8 @@ def check(stash, scene_id, endpoint):
         issue("warn", f"The studio \"{use_st['name']}\" isn't on ThePornDB - it's sent by name in the draft, for ThePornDB's "
               "team to add when they review it. Check the draft there.", "studio")
     elif out["studio"]["status"] == "missing":
-        issue("block", f"The studio \"{use_st['name']}\" isn't on {out['site']['name']} yet - add it there first "
-              + ("(FansDB names accounts \"username (Network)\")." if host == "fansdb.cc" else "."), "studio")
+        issue("block", f"The studio \"{use_st['name']}\" isn't on {out['site']['name']} yet - add it there first"
+              + (" (FansDB names accounts \"username (Network)\")." if host == "fansdb.cc" else "."), "studio")
     out["performers"] = []
     for p, fut in zip(scene.get("performers") or [], later["performers"]):
         m = fut.result()
@@ -1042,10 +1317,19 @@ def check(stash, scene_id, endpoint):
         if m["status"] == "missing":
             issue("block", f"{p['name']} isn't on {out['site']['name']} yet - send a performer draft first (button below).",
                   "performer:" + p["id"])
+    if not out["performers"] and host == "pmvstash.org":
+        out["notes"].append("No performers: PMV Stash wants everyone who appears (performers, singers, characters) - "
+                            "tag Missing Performer if someone's unknown.")
     if not out["performers"] and "performers" in rules["required"]:
         issue("warn" if host == "fansdb.cc" else "block", "No performers. " + (
             "FansDB: tag \"Missing Performer (Female/Male/Trans)\" when nobody's credited." if host == "fansdb.cc" else ""))
     out["tags"] = later["tags"].result()
+    if host == "pmvstash.org" and not any(t.get("box") and t["box"]["name"] in PMV_GENRES for t in out["tags"]):
+        # (its rule: Porn Music Video when no more precise genre fits - ticked for you, untick if another fits)
+        with contextlib.suppress(Exception):
+            t = match_tags(box, [{"name": "Porn Music Video"}])[0]
+            if t.get("box"):
+                out["tags"].insert(0, dict(t, rule=True))
     pool.shutdown(wait=False)
     out["cover"] = (scene.get("paths") or {}).get("screenshot") or ""
     out["comment"] = comment(out, scene)
@@ -1058,6 +1342,9 @@ def comment(out, scene):
     lines = [f"Scene from {src[0]}." if src else "Scene from the creator's own release."]
     if out["site"]["name"] == "FansDB":
         lines.append("Title adapted from the post text; date and description from the post; studio and performer from the account.")
+    if out["site"]["name"] == "PMV Stash":
+        lines.append("Title as shown in the video; " + (f"release date from the release post ({src[0]})." if src
+                                                       else "release date from: [say where it came from]."))
     lines.append("Tags from watching the video." if any(t.get("box") for t in out["tags"]) else "No tags added.")
     lines.append("Fingerprints and cover from Stash.")
     return " ".join(lines)
@@ -1100,7 +1387,7 @@ def submit(stash, scene_id, endpoint, ch):
 
 # --- submitting straight away (an edit, as the site's "Submit Edit" does) ---------------
 # Stash-box sites only (FansDB, StashDB with edit rights); ThePornDB takes drafts only.
-EDIT_HOSTS = ("fansdb.cc", "stashdb.org")
+EDIT_HOSTS = ("fansdb.cc", "stashdb.org", "pmvstash.org")
 
 
 def can_submit_edits(box, host):
@@ -1230,6 +1517,7 @@ def performer_edit(stash, performer_id, endpoint, comment):
     prop = performer_proposal(box, host, p)
     if prop["needs"]:
         raise RuntimeError("First add " + " and ".join(prop["needs"]))
+    prop["links"], comment = with_proof(prop, host, comment)
     fake = (p.get("fake_tits") or "").lower()
     years = re.findall(r"(?:19|20)\d\d", p.get("career_length") or "")
     details = {k: v for k, v in {
@@ -1337,6 +1625,75 @@ PERFORMER = """query($id: ID!) { findPerformer(id: $id) { id name disambiguation
   stash_ids { endpoint stash_id } } }"""
 
 
+# FansDB's networks (docs.fansdb.cc/networks, 2026-11). It relies on the approved ones for age
+# verification, so a new performer needs an account on one; the banned ones can't be used at all.
+FANSDB_APPROVED = {re.sub(r"[^a-z0-9]", "", n.lower()) for n in """+AddFriends, 4based, 4MyFans, AdmireMe, Alua, APClips,
+  ArouseTV, Arsmate, BestFans, BongaCams, Cam4, Camera Prive, CamSoda, CandFans, Chaturbate, Darkfans, dirtyFans, ePlay,
+  F2F, friends2follow, Fancentro, FanFever, FansyMe, Fanplace, fanseven, Fansly, Fansoda, Fanspicy, Fantia, Fanvue, FC2,
+  FikFap, Findrow, Frisk, Glamino, Hidden, HoneyDrip, Just for Fans, JustForFans, JVID, keendom, KinkyClips, Loverfans,
+  LoyalFans, ManyVids, MFC Share, ModelCentro, MyClub, MyDirtyHobby, myfans, MyFreeCams, MYM, MyMemberSite, ONnow,
+  Okfans, OnlyFans, Peach, Playboy Club, Privacy, ReelMe, RevealMe, Scatbook, SexyVip, Sheer, SinParty, Slushy,
+  Southern Charms, Stripchat, Sugarfans, SuicideGirls, SWAG, Swame, Tempted, Umate, UnlockedXX, UVIU, VISIT-X,
+  WetSpace, xHamsterLive, XXXCLUSIVE, XXXfollow, YourVids""".split(",")}
+FANSDB_BANNED = re.compile(r"https?://(?:[\w-]+\.)*(clips4sale\.com|iwantclips\.com|pornhub(premium)?\.com|modelhub\.com|"
+                           r"patreon\.com|faphouse\.com|xhamster\.com|xvideos(-?red)?\.com|xnxx\.com|redgifs\.com|"
+                           r"sextpanther\.com|fanfix\.io|fansone\.co|memberme\.net|umd\.net|venstaculotte\.com)(/|$)", re.I)
+
+
+def approved_network(site):
+    return bool(site) and re.sub(r"[^a-z0-9]", "", re.sub(r"\(.*?\)", "", site).lower()) in FANSDB_APPROVED  # ("Peach (legacy)")
+
+
+def account_username(url):
+    """The username in an account link (onlyfans.com/NAME, manyvids.com/Profile/123/NAME/...)."""
+    u = url.split("?")[0]
+    m = (re.search(r"manyvids\.com/Profile/\d+/([A-Za-z0-9_.-]+)", u, re.I)
+         or re.search(r"https?://[^/]+/(?:@)?([A-Za-z0-9_.-]+)/?$", u))
+    return m and m.group(1)
+
+
+def account_state(url):
+    """"live", "gone" (the account doesn't exist any more) or None (can't tell). Only Fansly says
+    reliably; other sites show a page even for an account that doesn't exist."""
+    m = re.match(r"https?://(?:www\.)?fansly\.com/([A-Za-z0-9_.-]+)/?$", url.split("?")[0])
+    if not m:
+        return None
+    try:
+        req = urllib.request.Request("https://apiv3.fansly.com/api/v1/account?usernames=" + urllib.parse.quote(m.group(1)),
+                                     headers={"User-Agent": USER_AGENT})
+        with urllib.request.urlopen(req, timeout=20) as r:
+            d = json.load(r)
+        return "live" if d.get("response") else "gone" if d.get("success") else None
+    except Exception:
+        return None
+
+
+def archived_copy(url):
+    """A working archive.org copy of the page (FansDB's proof for a closed account), or None."""
+    try:
+        req = urllib.request.Request("https://archive.org/wayback/available?url=" + urllib.parse.quote(url.split("://")[-1]),
+                                     headers={"User-Agent": USER_AGENT})
+        with urllib.request.urlopen(req, timeout=20) as r:
+            snap = (json.load(r).get("archived_snapshots") or {}).get("closest") or {}
+        return snap.get("url") if snap.get("available") else None
+    except Exception:
+        return None
+
+
+PROOF_HELP = ("FansDB only takes a closed account with proof: an archived copy of its page, a screenshot of "
+              "watermarked content, or the creator's own social post promoting the account. Add it on the site "
+              "with your proof in the comment")
+
+
+def closed_accounts(urls):
+    """For the account links being sent: {url: archived copy or None} for the ones that are closed."""
+    out = {}
+    for u in urls:
+        if account_state(u) == "gone":
+            out[u] = archived_copy(u)
+    return out
+
+
 SOCIAL = re.compile(r"(instagram|twitter|x\.com|tiktok|youtube|facebook|snapchat|threads|reddit|linktr|getallmylinks|allmylinks|beacons)", re.I)
 
 
@@ -1345,29 +1702,77 @@ def performer_proposal(box, host, p):
     (FansDB: a unique main name, gender, at least one approved-site account link,
     usernames as aliases - not social media ones)."""
     links = valid_urls(box, p.get("urls") or [], "PERFORMER")
-    ok = [u for u in links if u["ok"]]
+    fansdb = host == "fansdb.cc"
+    banned = [u for u in links if fansdb and FANSDB_BANNED.match(u["url"])]
+    ok = [u for u in links if u["ok"] and u not in banned]
+    if fansdb:  # (only accounts on its approved networks verify a performer - and give the aliases)
+        for u in ok:
+            u["platform"] = u.get("platform") and approved_network(u.get("site"))
     needs = []
     if not p.get("gender"):
         needs.append("their gender (set it in Stash)")
-    if not ok:
-        needs.append("a link to an account on a site " + ("FansDB" if host == "fansdb.cc" else "the site") + " knows (e.g. their OnlyFans page)")
+    notes = []
+    stashdb = host == "stashdb.org"
+    if stashdb:  # (an adult platform: a site studios can be on that isn't social media - StashDB lists Twitter for studios too)
+        for u in ok:
+            u["platform"] = u.get("platform") and not SOCIAL.search(u["url"])
+        if " " not in p["name"].strip() and not (p.get("disambiguation") or "").strip():
+            needs.append("a disambiguation (StashDB asks one for a one-word name - e.g. career years and something distinctive; set it in Stash)")
+        if not any(u.get("platform") for u in ok):
+            notes.append("StashDB takes them if they've worked for a professional studio. Otherwise it needs a verified account on an "
+                         "adult platform (Pornhub, ManyVids, OnlyFans...) - Twitter, Reddit or TikTok alone aren't enough.")
+        notes.append("Aliases must be official adult credits - no legal names (unless also their stage name). Remove any that aren't before submitting.")
+        if any(SOCIAL.search(u["url"]) for u in ok):
+            notes.append("Links to personal accounts that aren't about their adult work aren't allowed - remove those on the draft.")
+    if fansdb and not any(u.get("platform") for u in ok):
+        needs.append("a link to their account on a network FansDB approves (OnlyFans, Fansly, ManyVids, LoyalFans... - "
+                     "IAFD, Wikidata, social media and link pages don't count)")
+    elif not ok and host != "pmvstash.org":  # (PMV Stash: singers and characters count - no account needed)
+        needs.append("a link to an account on a site the site knows (e.g. their OnlyFans page)")
     # usernames from the content-platform links (OnlyFans, Fansly...), then your aliases -
     # not social media usernames (FansDB: "no social media usernames as aliases")
     handles = []
     for u in [x for x in ok if x.get("platform")]:
-        m = re.search(r"https?://[^/]+/(?:@)?([A-Za-z0-9_.-]+)/?$", u["url"].split("?")[0])
-        if m and m.group(1).lower() not in (x.lower() for x in handles + [p["name"]]):
-            handles.append(m.group(1))
+        name = account_username(u["url"])
+        if name and name.lower() not in (x.lower() for x in handles + [p["name"]]):
+            handles.append(name)
     social = {m.group(1).lower() for u in (p.get("urls") or [])
               if SOCIAL.search(u or "") or any(x["url"] == u and x["ok"] and not x.get("platform") for x in links)
               for m in [re.search(r"https?://[^/]+/(?:add/|profile/)?(?:@)?([A-Za-z0-9_.-]+)", u or "")] if m}
     social |= {re.sub(r"\.(fb|ig|tt)$", "", x) for x in social}
-    aliases = handles + [a for a in p.get("alias_list") or [] if a.lower() != p["name"].lower()
-                         and a.lower() not in social and a.lower() not in (h.lower() for h in handles)]
+    others = [a for a in p.get("alias_list") or [] if a.lower() != p["name"].lower()
+              and a.lower() not in social and a.lower() not in (h.lower() for h in handles)]
+    # FansDB: the accounts' usernames, and other names only with a source (a professional credit) in the
+    # comment - so those are left for you to add on the site, with the source
+    aliases = handles if fansdb else handles + others
+    plain = unicodedata.normalize("NFKD", p["name"]).encode("ascii", "ignore").decode().strip()
+    if stashdb and plain and plain != p["name"] and plain.lower() not in (a.lower() for a in aliases):
+        aliases.append(plain)  # (StashDB: a name with accents also needs its plain spelling as an alias)
+    accounts = [u["url"] for u in ok if u.get("platform")]
+    comment = ("New performer. " + ("Account" + ("s" if len(accounts) > 1 else "") + " on an approved network: " + " , ".join(accounts) + "."
+                                    if accounts else "")
+               + (" Aliases are the usernames of those accounts." if fansdb and handles else ""))
     return {"name": p["name"], "disambiguation": p.get("disambiguation") or "", "gender": p.get("gender") or "",
             "aliases": aliases, "links": [u["url"] for u in ok], "left_out": [u["url"] for u in links if not u["ok"]],
+            "banned": [u["url"] for u in banned], "unsourced": others if fansdb else [], "accounts": accounts,
+            "comment": comment.strip(), "notes": notes,
+            "check_first": notes[0] if stashdb and not any(u.get("platform") for u in ok) else None,
             "picture": bool(p.get("image_path") and "default=true" not in p["image_path"]), "needs": needs,
-            "name_note": "FansDB: \"FirstName LastName\" when known, else their unique username." if host == "fansdb.cc" else ""}
+            "name_note": "FansDB: \"FirstName LastName\" when known, else their unique username." if fansdb else ""}
+
+
+def with_proof(prop, host, comment):
+    """FansDB: closed accounts among the links - kept with their archived copy as proof (said in the
+    comment), else left out; none left at all: can't send. Returns (links, comment)."""
+    if host != "fansdb.cc":
+        return prop["links"], comment
+    closed = closed_accounts(prop["accounts"])
+    links = [u for u in prop["links"] if u not in closed or closed[u]]
+    notes = [f"{u} is closed - archived copy: {a}" for u, a in closed.items() if a]
+    dropped = [u for u, a in closed.items() if not a]
+    if prop["accounts"] and not [u for u in prop["accounts"] if u in links]:
+        raise RuntimeError(f"Their account ({', '.join(dropped)}) is closed and archive.org has no copy of it. " + PROOF_HELP + ".")
+    return links, (comment.rstrip() + ("\n" + "\n".join(notes) if notes else "")).strip()
 
 
 def performer_draft(stash, performer_id, endpoint):
@@ -1378,7 +1783,7 @@ def performer_draft(stash, performer_id, endpoint):
     prop = performer_proposal(box, host, p)
     if prop["needs"]:
         raise RuntimeError("First add " + " and ".join(prop["needs"]))
-    urls = prop["links"]
+    urls, _ = with_proof(prop, host, "")
     inp = {k: v for k, v in {
         "name": p["name"], "disambiguation": p.get("disambiguation") or None, "aliases": ", ".join(prop["aliases"]),  # (one text, comma-separated)
         "gender": p.get("gender"), "birthdate": p.get("birthdate"), "deathdate": p.get("death_date"),
@@ -1432,16 +1837,26 @@ FAN_ONLY = re.compile(r"onlyfans|fansly|patreon|justfor\.fans|justforfans", re.I
 
 def _load(path, default):
     try:
-        with open(path) as f:
+        with open(path, encoding="utf-8") as f:
             return json.load(f)
-    except (OSError, ValueError):
+    except OSError:
+        return default
+    except ValueError:  # (unreadable: kept aside as .broken.json instead of being saved over)
+        with contextlib.suppress(OSError):
+            os.replace(path, path[:-5] + ".broken.json" if path.endswith(".json") else path + ".broken")
+        sys.stderr.write(f"\x01w\x02{os.path.basename(path)} couldn't be read - kept aside as a .broken.json file, starting afresh\n")
         return default
 
 
 def _save(path, data):
-    with open(path + ".tmp", "w") as f:
-        json.dump(data, f)
-    os.replace(path + ".tmp", path)
+    tmp = f"{path}.{os.getpid()}.{threading.get_ident()}.tmp"  # (its own: programs saving at once can't mix)
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(data, f)
+        os.replace(tmp, path)
+    finally:
+        with contextlib.suppress(OSError):
+            os.remove(tmp)
 
 
 def progress(v):
@@ -1475,7 +1890,7 @@ def candidates(stash, limit=300):
     scenes = all_scenes(stash, """id title date urls paths { screenshot }
       files { fingerprints { type value } }
       studio { id name urls stash_ids { endpoint stash_id } parent_studio { name urls } }
-      performers { id name stash_ids { endpoint } } stash_ids { endpoint }""", lambda n, total: progress(0.3 * n / max(total, 1)))
+      performers { id name stash_ids { endpoint } } stash_ids { endpoint } tags { name }""", lambda n, total: progress(0.3 * n / max(total, 1)))
     sent = _load(SENT, {})
     out = []
     for s in scenes:
@@ -1493,6 +1908,8 @@ def candidates(stash, limit=300):
                 continue  # (FansDB is for creator / fan-site content)
             if host == "stashdb.org" and FAN_ONLY.search(where):
                 continue  # (StashDB doesn't take it)
+            if host == "pmvstash.org" and not is_pmv(s):
+                continue  # (PMV Stash is for PMVs only)
             have = {"phash": fp, "title": bool((s.get("title") or "").strip()), "date": bool(s.get("date")),
                     "studio": bool(st), "performers": bool(s.get("performers")), "link": bool(s.get("urls"))}
             need = [k for k in rules["required"] + ["link"] if not have.get(k, True)]
@@ -1708,6 +2125,39 @@ def review(stash):
     return {"sites": out}
 
 
+def cancel_edit(stash, endpoint, edit_id):
+    """Cancels one of your edits waiting for votes (on the site, under your account)."""
+    rules, host = site_of(endpoint)
+    if host not in EDIT_HOSTS:
+        raise RuntimeError(f"Cancel it on {rules['name']} itself")
+    box = box_for(stash, endpoint)
+    r = box.call("mutation($i: CancelEditInput!) { cancelEdit(input: $i) { id status } }", {"i": {"id": edit_id}}).get("cancelEdit") or {}
+    sent = _load(STUDIO_EDITS, {})  # (a studio edit sent from here: no longer waiting)
+    keep = {k: v for k, v in sent.items() if not (v.get("edit_url") or "").endswith("/" + edit_id)}
+    if len(keep) != len(sent):
+        _save(STUDIO_EDITS, keep)
+    return {"ok": True, "status": r.get("status")}
+
+
+def delete_draft(stash, endpoint, draft_id):
+    """Deletes one of your drafts on the site (the scene shows as ready to send again)."""
+    rules, host = site_of(endpoint)
+    if host not in EDIT_HOSTS:
+        raise RuntimeError(f"Delete it on {rules['name']} itself")
+    box = box_for(stash, endpoint)
+    box.call("mutation($id: ID!) { destroyDraft(id: $id) }", {"id": draft_id})
+    sent = _load(SENT, {})
+    changed = False
+    for per in sent.values():
+        v = per.get(endpoint) or {}
+        if (v.get("url") or "").endswith("/drafts/" + draft_id):
+            per.pop(endpoint)
+            changed = True
+    if changed:
+        _save(SENT, {k: v for k, v in sent.items() if v})
+    return {"ok": True}
+
+
 def local_item(stash, kind, name, urls, scene_id):
     """{"id", "image", "path"} of the scene / performer / studio in your Stash a draft or edit is for."""
     try:
@@ -1910,6 +2360,10 @@ def runner_main():
         time.sleep(min(RUNNER_TICK, max(RUNNER_TICK / 10, due - time.time())))
 
 
+# (operations that send or change something on a site: your lists there are then out of date)
+WRITES = {"cancel_edit", "delete_draft", "submit", "scene_edit", "performer_edit", "draft_edit", "studio", "performer", "mark_sent", "link_performer"}
+
+
 def main():
     if len(sys.argv) > 1 and sys.argv[1] == "--refresh-runner":
         runner_main()
@@ -1937,8 +2391,10 @@ def main():
         elif mode == "ready":
             out = with_sent(_load(READY, None) or candidates(stash))
         elif mode == "studio_suggestions":
+            SHORT["on"] = True
             out = studios_all(stash)
         elif mode == "performer_suggestions":
+            SHORT["on"] = True
             out = performer_suggestions(stash)
         elif mode == "scene_edit":
             out = scene_edit(stash, str(args["scene_id"]), args["endpoint"], args.get("choices") or {}, args.get("comment") or "")
@@ -1954,6 +2410,10 @@ def main():
             out = make_local_studio(stash, args["endpoint"], args["site_studio_id"], args.get("scene_ids") or [])
         elif mode == "review":
             out = review(stash)
+        elif mode == "cancel_edit":
+            out = cancel_edit(stash, args["endpoint"], str(args["edit_id"]))
+        elif mode == "delete_draft":
+            out = delete_draft(stash, args["endpoint"], str(args["draft_id"]))
         elif mode == "mark_sent":
             mark_sent(args["scene_id"], args["endpoint"], args.get("url"))
             out = {"ok": True}
@@ -1973,8 +2433,13 @@ def main():
             out = performer_draft(stash, str(args["performer_id"]), args["endpoint"])
         else:
             raise RuntimeError(f"unknown operation {mode!r}")
+        if mode in WRITES:
+            forget_short()
         print(json.dumps({"output": out}))
     except Exception as e:
+        if mode in WRITES:
+            with contextlib.suppress(Exception):
+                forget_short()
         print(json.dumps({"output": {"error": str(e)}}))
     with contextlib.suppress(Exception):
         sys.stdout.flush()

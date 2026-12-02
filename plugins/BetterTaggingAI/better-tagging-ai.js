@@ -1862,8 +1862,8 @@
       empty: "No studios to merge or delete." },
     studios_new: { ...REVIEW_MODES.studios, base: "studios", label: "New", card: true, studioKinds: ["add"],
       empty: "No account names waiting. New ones show up after \"Studios from watermarks\" runs." },
-    galleries_add: { ...REVIEW_MODES.galleries, base: "galleries", label: "Suggested", card: true, galleryKinds: ["gjoin", "gdetails"],
-      empty: "No photos or details to add to a gallery. Look-alike suggestions need \"Tags: scan scenes and images for look-alikes (do this first)\"." },
+    galleries_add: { ...REVIEW_MODES.galleries, base: "galleries", label: "Suggested", card: true, galleryKinds: ["gjoin", "gseries", "gdetails"],
+      empty: "No photos or details to add to a gallery, and no numbered series to combine. Look-alike suggestions need \"Tags: scan scenes and images for look-alikes (do this first)\"." },
     galleries_check: { ...REVIEW_MODES.check, base: "check", label: "Check", checkOnly: "g",
       empty: "No photo looks out of place in its gallery." },
     galleries_new: { ...REVIEW_MODES.galleries, base: "galleries", label: "New", card: true, galleryKinds: ["gnew"],
@@ -2794,6 +2794,7 @@
       gjoin: ["✕ No", `✓ Add ${using}`, "NO", "ADD"],
       gdetails: ["✕ No", "✓ Add", "NO", "ADD"],
       gnew: ["✕ No", "✓ Create", "NO", "CREATE"],
+      gseries: ["✕ No", `✓ Combine ${using}`, "NO", "COMBINE"],
     }[t];
     const body = t === "gjoin"
       ? [h("div", { key: "q", className: "bta-fr-q" }, "Add ", using === 1 ? "it" : `these ${using}`, " to ", h("b", { key: "b" }, it.gallery.name), "?"),
@@ -2802,6 +2803,15 @@
       ? [h("div", { key: "q", className: "bta-fr-q" }, "Add to the gallery ", h("b", { key: "b" }, it.gallery.name), "?"),
          chipRow,
          h("div", { key: "m", className: "bta-fr-meta" }, it.reasons.join(" · ") + " (tap one to leave it out)")]
+      : t === "gseries"
+      ? [h("div", { key: "q", className: "bta-fr-q" }, "Combine into one gallery, a chapter per part?"),
+         h("input", { key: "n", className: "bta-np-name", type: "text", value: typed, placeholder: "Series name",
+           onChange: (e) => setName(e.target.value), onKeyDown: (e) => { if (e.key === "Enter") answer("yes"); } }),
+         h("ol", { key: "c", className: "bta-series-chapters" }, (it.parts || []).filter((x) => !out.has("gallery:" + x.id)).map((x) =>
+           h("li", { key: x.id, title: x.title }, x.chapter, h("span", { className: "bta-fr-meta" }, ` · ${x.count} pages`)))),
+         chipRow,
+         h("div", { key: "m", className: "bta-fr-meta" }, it.reasons.join(" · ")
+           + ". The parts stay as they are, tagged \"Combined into a series\"" + (chips.length ? " · tap a name to leave it out" : "") + ".")]
       : [h("div", { key: "q", className: "bta-fr-q" }, "New gallery?"),
          h("input", { key: "n", className: "bta-np-name", type: "text", value: typed, placeholder: "Gallery name",
            onChange: (e) => setName(e.target.value), onKeyDown: (e) => { if (e.key === "Enter") answer("yes"); } }),
@@ -2819,7 +2829,8 @@
             it.samples.map((smp) => h("button", { key: smp.key, type: "button", className: "bta-np-pic", title: "See all of them", onClick: onAll },
               h("img", { src: smp.picture, alt: "", draggable: false, loading: "lazy" }))),
             h("button", { type: "button", className: "bta-np-seeall", onClick: onAll },
-              t === "gdetails" ? `See all ${total}` : out.size && using < total ? `Using ${using} of ${total} · change` : `See all ${total}`)),
+              t === "gdetails" ? `See all ${total}` : t === "gseries" ? (using < total ? `Using ${using} of ${total} parts · change` : `See all ${total} parts`)
+                : out.size && using < total ? `Using ${using} of ${total} · change` : `See all ${total}`)),
           h("span", { className: "bta-fr-stamp bta-fr-yes", style: { opacity: Math.max(0, tint) } }, labels[3]),
           h("span", { className: "bta-fr-stamp bta-fr-no", style: { opacity: Math.max(0, -tint) } }, labels[2])),
         h("div", { className: "bta-fr-who" },
@@ -3221,18 +3232,19 @@
       if (tab === "galleries") {
         const out = leftOut[one.sig] || new Set();
         const fail = (msg) => { setState((st) => ({ ...st, note: msg })); setDrag(null); };
-        if (one.type === "gjoin" || one.type === "gnew") {
+        if (one.type === "gjoin" || one.type === "gnew" || one.type === "gseries") {
           one = { ...one, keys: one.keys.filter((k) => !out.has(k)) };
           if (kind === "yes" && !one.keys.length) return fail("Every photo is left out - nothing to add.");
+          if (kind === "yes" && one.type === "gseries" && one.keys.length < 2) return fail("Keep at least two parts to combine.");
         }
         // details: the performers / studio not tapped off ("x:p:ID")
         const perf = (one.performers || []).filter((p) => !out.has("x:p:" + p.id)).map((p) => p.id);
         const studio = one.studio && !out.has("x:s:" + one.studio.id) ? one.studio.id : null;
         one = { ...one, _performers: perf, _studio: studio };
         if (one.type === "gdetails" && kind === "yes" && !perf.length && !studio) return fail("Everything is tapped off - nothing to add.");
-        if (one.type === "gnew") {
+        if (one.type === "gnew" || one.type === "gseries") {
           one = { ...one, _name: String(names[one.sig] != null ? names[one.sig] : one.name || "").trim() };
-          if (kind === "yes" && !one._name) return fail("Give the gallery a name first.");
+          if (kind === "yes" && !one._name) return fail(one.type === "gseries" ? "Give the series a name first." : "Give the gallery a name first.");
         }
       }
       if (tab === "new" && one.type === "new" && confirmed && confirmed.existing) {
@@ -3790,7 +3802,7 @@
         onView: (x) => setZoom({ ...x, name: allOf.type === "assign" ? allOf.performer.name : "", _list: allOf.all, _ctx: "all", _sig: allOf.sig }),
         onClose: () => setAllOf(null),
         ...(allOf.st || allOf.tg || (allOf.gal && allOf.type !== "gdetails") ? {
-          doLabel: (n) => (allOf.type === "add" || allOf.type === "gnew" || allOf.type === "tagnew" ? `✓ Create · ${n}` : `✓ Add ${n}`),
+          doLabel: (n) => (allOf.type === "gseries" ? `✓ Combine ${n} parts` : allOf.type === "add" || allOf.type === "gnew" || allOf.type === "tagnew" ? `✓ Create · ${n}` : `✓ Add ${n}`),
           onDo: () => { const one = allOf; setAllOf(null); answer("yes", one); },
         } : {}),
       }),

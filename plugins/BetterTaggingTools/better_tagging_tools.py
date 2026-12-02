@@ -88,6 +88,16 @@ def main():
         elif mode == "tag_outline_undo":
             out = c.run_tag_outline_undo(stash, plugin_dir)
             print(json.dumps({"output": out}))
+        elif mode == "series_list":  # (the "combine numbered series" window)
+            print(json.dumps({"output": c.run_series_list(stash, plugin_dir)}))
+        elif mode == "series_combine":
+            print(json.dumps({"output": c.combine_series(stash, plugin_dir, args.get("name"), args.get("gallery_ids") or [],
+                                                         args.get("studio"), args.get("performers") or [])}))
+        elif mode == "series_undo":
+            print(json.dumps({"output": c.series_undo(stash, plugin_dir, args.get("undo") or {})}))
+        elif mode == "series_open":
+            c.log("info", "Galleries: open Settings → Tasks → Better Organizing Tools → \"Galleries: combine numbered series\" "
+                          "and press its button - it opens a window listing the series it found.")
         elif mode == "tag_outline_open":  # (the task run some other way than its button: say where it is)
             c.log("info", "Tag hierarchy: open Settings → Tasks → Better Organizing Tools → \"Tag hierarchy: arrange tags from a list\" "
                           "and press its button - the window it opens takes the list you paste in.")

@@ -202,7 +202,10 @@ Tapping a tab goes back to the action you used last there.
 **Galleries**
 - *Suggested*: **Add these to [gallery]?** for photos in no gallery that look like its photos or sit
   in its folder, and **Add to the gallery [gallery]?** for the performers / studio most of its photos
-  have.
+  have. Also **Combine into one gallery, a chapter per part?** for galleries named alike with a part
+  number ("Family Values 1 - …", "Family Values 2 - …"): one new gallery with all their pages in order
+  and a chapter at each part's first page (Stash has no sub-galleries). You can rename it and untick
+  parts. The parts stay as they are, tagged **Combined into a series** so you can filter them out.
 - *Check*: **Does it belong in [gallery]?** for photos that look like none of the rest. **✕ Remove**
   takes it out of the gallery (the photo isn't deleted).
 - *New*: **New gallery?** for a folder of 5+ photos in no gallery, named after the folder.
@@ -703,3 +706,8 @@ change them here.
 - The code is in `btt_core.py`, shared with Better Organizing Tools, so each plugin works on its own.
   Small files in the plugin's folder remember what's been done; deleting them is safe.
 - Works with any theme. Changes are listed in the [changelog](CHANGELOG.md).
+- **Downloads on a Mac** (the video model, tag descriptions): Python from python.org has no trusted
+  certificates until its **Install Certificates.command** is run, so downloads fail with
+  `CERTIFICATE_VERIFY_FAILED`. The add-on then uses macOS's own certificates by itself (or certifi's,
+  if installed); if a download still fails that way, run **Install Certificates.command** from your
+  Python folder in Applications.

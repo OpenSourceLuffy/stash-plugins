@@ -4,6 +4,23 @@ Newest first. Versions are what Stash shows under Settings → Plugins. Better O
 [Better Organizing AI Add-on](../BetterTaggingAI) share their code (`btt_core.py`), so some versions
 only bring the other plugin's changes.
 
+## 2.5.1 (2026-11-30)
+
+- **Fixed on a Mac: the tag-description lookups on the wikis failed with `CERTIFICATE_VERIFY_FAILED`** with Python from python.org, which has no trusted certificates until
+  its "Install Certificates.command" is run. When Python has none, the plugin now uses macOS's own
+  (or certifi's, if installed) - certificates are still checked. If it still fails, the message says
+  to run that command. Thanks to JoeBiden on the Stash forum for the report and workaround.
+
+- **New: combine a numbered series of galleries** ("Family Values 1", "Family Values 2"...) into one
+  gallery with a chapter for each part. The task **Galleries: combine numbered series** opens a window listing the series it finds (the AI add-on also suggests them in Review).
+  The parts stay as they are, tagged **Combined into a series**; undo deletes the combined gallery and
+  untags them.
+
+- **Tag descriptions follows StashDB's new API rules**: it looks tags up on StashDB (and
+  the other stash-boxes you've linked tags to) at most once a second, under their limit of 60
+  requests a minute. On a library with many tags without a description, the task takes a little longer.
+- Its lookups on the tag wikis name the plugin and where it comes from.
+
 ## 2.5.0 (2026-11-30)
 
 - **New: Tag hierarchy - arrange tags from a list** (Settings → Tasks → Better Organizing Tools → Tag

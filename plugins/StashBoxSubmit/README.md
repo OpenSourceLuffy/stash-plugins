@@ -68,7 +68,7 @@ until everything flagged is fixed.
 
 Open it from the **Ready to submit** button on the Scenes page (or the link under the task). It has
 four sections, and under them a button per site - **All sites**, **FansDB**, **StashDB**,
-**ThePornDB** - that filters whichever section is open:
+**ThePornDB**, **PMV Stash** - that filters whichever section is open:
 
 - **Scenes** - the scenes ready to submit (below).
 - **Performers** - the performers those scenes need on each site: found by a link (**Link in my
@@ -111,6 +111,12 @@ Which sites a scene is listed for:
 
 - **FansDB:** creator and fan-site content (OnlyFans, Fansly, ManyVids…) only.
 - **StashDB:** not OnlyFans, Fansly, Patreon or JustFor.Fans content, which it doesn't accept.
+- **PMV Stash:** PMVs only - scenes tagged PMV, Porn Music Video, Cock Hero, HMV or Hypno, with "PMV"
+  in the title, or linked to a PMV site (PMVHaven, milovana, PMV subreddits). Its check follows the
+  PMV Stash Editorial Guidelines: the title as shown in the video, the earliest date (approximate is
+  fine, 1970-01-01 when unknown), the artist as the studio, no direct file-sharing links, and
+  **Porn Music Video** ticked when no more precise genre fits. Performers need no account link
+  (singers and characters count).
 - **A site where your account is read-only:** it says so instead of offering to submit.
 - **ThePornDB:** listed, but its guidelines couldn't be read and its API can't look up studios by
   link, tags or link sites. So its check is the basic one: fingerprint, duplicates, title, studio and
@@ -119,7 +125,12 @@ Which sites a scene is listed for:
 **Check again** re-scores the list and checks the sites for duplicates. It takes about a minute on a
 big library. The page keeps the best 300 scenes, plus the best 300 that no database has yet.
 
-Settings (Settings → Plugins → Stash-Box Submit, both off by default):
+The page opens from the **Submit** tab in Stash's top bar (on a phone, under the menu or Modern UI's
+**More**), or the **Ready to submit** button on the Scenes page.
+
+Settings (Settings → Plugins → Stash-Box Submit, all off by default):
+
+- **Top bar: hide the Submit tab:** takes the tab out of the top bar. The Scenes page button stays.
 
 - **Only scenes not on any database:** the page starts with that filter ticked, hiding scenes with
   an ID from any stash-box. You can tick or untick the filter on the page either way.
