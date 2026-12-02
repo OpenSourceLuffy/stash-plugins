@@ -28,7 +28,58 @@ import sys
 import time
 import urllib.parse
 import urllib.request
+import ssl
 from collections import Counter, defaultdict
+
+
+# --- HTTPS on a Mac ------------------------------------------------------------------------
+# Python from python.org on a Mac has no trusted certificates until its "Install Certificates.command"
+# is run, so every download fails with CERTIFICATE_VERIFY_FAILED (forum, 2026-12: the video model).
+# Then - and only then - the certificates come from certifi when it's installed, else macOS's own
+# (its system root keychain). Certificates are still checked; nothing else changes anywhere else.
+CERT_HELP = ("this Python has no trusted certificates - on a Mac, open your Python folder in Applications "
+             "and run \"Install Certificates.command\", then try again")
+
+
+def use_system_certs():
+    if sys.platform != "darwin":
+        return False
+    try:
+        paths = ssl.get_default_verify_paths()
+        if ssl.create_default_context().cert_store_stats().get("x509_ca") or (
+                paths.capath and os.path.isdir(paths.capath) and os.listdir(paths.capath)):
+            return False  # (it has some)
+    except Exception:
+        return False
+    make = None
+    try:
+        import certifi
+        where = certifi.where()
+        make = lambda *a, **k: ssl.create_default_context(cafile=where)
+    except Exception:
+        try:
+            pem = subprocess.run(["/usr/bin/security", "find-certificate", "-a", "-p",
+                                  "/System/Library/Keychains/SystemRootCertificates.keychain"],
+                                 capture_output=True, text=True, timeout=30).stdout
+            if "BEGIN CERTIFICATE" in pem:
+                make = lambda *a, **k: ssl.create_default_context(cadata=pem)
+        except Exception:
+            pass
+    try:
+        if make and make().cert_store_stats().get("x509_ca"):
+            ssl._create_default_https_context = make  # (what urllib uses when no context is given)
+            return True
+    except Exception:
+        pass
+    return False
+
+
+def cert_hint(error):
+    """The way out, when an error is the missing-certificates one."""
+    return f" ({CERT_HELP})" if "CERTIFICATE_VERIFY_FAILED" in str(error) else ""
+
+
+use_system_certs()
 
 try:  # file locks: fcntl on Linux / macOS, msvcrt on Windows
     import fcntl
@@ -1517,7 +1568,7 @@ def ignore_suggestions(stash, plugin_dir, limit=10):
 # (comic and doujinshi tags), else Danbooru's wiki. Only empty descriptions
 # are filled; names, aliases and descriptions you've written are never touched.
 
-WEB_HEADERS = {"User-Agent": "BetterTaggingTools/2.3 (Stash plugin; tag descriptions)"}
+WEB_HEADERS = {"User-Agent": "BetterTaggingTools (Stash plugin; tag descriptions; +https://github.com/OpenSourceLuffy/stash-plugins)"}
 STASHDB = "https://stashdb.org/graphql"
 CHAPTER_NAME = re.compile(r"^\d+(?:\.\d+)?\.?\s")  # "12. Family Values 1 - ..." (a story, not a tag to look up)
 
@@ -1538,9 +1589,17 @@ def _clean_desc(text):
     return t[:1000]
 
 
+STASHBOX_GAP = 1.05  # (StashDB's API rules: at most 60 requests a minute - FansDB too)
+_stashbox_last = [0.0]
+
+
 def _stashbox_desc(stash, endpoint, query, names=None):
     """A stash-box tag's description, by its id - or by name, then only when
-    its name or an alias is one of `names` (lower case)."""
+    its name or an alias is one of `names` (lower case). At most one lookup a second."""
+    pause = _stashbox_last[0] + STASHBOX_GAP - time.time()
+    if pause > 0:
+        time.sleep(pause)
+    _stashbox_last[0] = time.time()
     try:
         found = stash.call(
             "query($s: ScraperSourceInput!, $i: ScrapeSingleTagInput!) { scrapeSingleTag(source: $s, input: $i) { name description alias_list } }",
@@ -11796,7 +11855,7 @@ def _gallery_world(stash):
         f"{{ findImages(filter: {{per_page: -1}}) {{ images {{ {GALLERY_IMAGE_FIELDS} }} }} }}")["findImages"]["images"]}
     galleries = {g["id"]: g for g in stash.call(
         "{ findGalleries(filter: {per_page: -1}) { galleries { id title image_count folder { path } files { path } "
-        "studio { id name } performers { id name } } } }")["findGalleries"]["galleries"]}
+        "studio { id name } performers { id name } tags { id name } } } }")["findGalleries"]["galleries"]}
     return images, galleries
 
 
@@ -11892,7 +11951,7 @@ def run_gallery_review(stash, plugin_dir, limit=30, skip=(), kinds=None, fresh=F
     images, galleries = _gallery_world(stash)
     with locked_gallery_review(plugin_dir) as data:
         skip = set(skip or ()) | set(data.get("no", []))
-    kinds = set(kinds or ("gjoin", "gdetails", "gnew"))
+    kinds = set(kinds or ("gjoin", "gdetails", "gnew", "gseries"))
 
     def path_of(x):
         return (((x.get("visual_files") or [{}])[0]) or {}).get("path") or ""
@@ -12020,9 +12079,194 @@ def run_gallery_review(stash, plugin_dir, limit=30, skip=(), kinds=None, fresh=F
                         "reasons": [f"{len(ks)} photos in no gallery, all in the folder \"{os.path.basename(folder)}\""]
                         + ([f"with {', '.join(p['name'] for p in perfs)}"] if perfs else [])})
 
-    order = {"gjoin": 0, "gdetails": 1, "gnew": 2}
+    # --- galleries that are parts of one series ("Family Values 1", "… 2"): one gallery, a chapter per part
+    if "gseries" in kinds:
+        with locked_gallery_review(plugin_dir) as d:
+            made = d.get("series") or {}
+        for sr in gallery_series(galleries, made):
+            if sr["sig"] in skip:
+                continue
+            parts = sr["parts"]
+            pics = [{"key": "gallery:" + x["id"], "kind": "gallery", "id": x["id"], "title": x["title"],
+                     "picture": f"/gallery/{x['id']}/cover"} for x in parts]
+            nums = [x["num"] for x in parts]
+            out.append({"sig": sr["sig"], "gal": True, "type": "gseries", "name": sr["name"], "parts": parts,
+                        "studio": sr["studio"], "performers": sr["performers"],
+                        "keys": [x["key"] for x in pics], "count": sum(x["count"] for x in parts),
+                        "samples": pics[:6], "all": pics,
+                        "reasons": [f"{len(parts)} galleries named \"{sr['name']}\" with part numbers {min(nums)}–{max(nums)}",
+                                    f"{sum(x['count'] for x in parts)} pages"]})
+
+    order = {"gjoin": 0, "gseries": 1, "gdetails": 2, "gnew": 3}
     out.sort(key=lambda x: (order[x["type"]], -x["count"]))
     return {"items": out[:limit], "total": len(out)}
+
+
+# A numbered series of galleries ("Family Values 1 - An Unexpected Guest", "Family Values 2 - Game Night")
+# becomes one gallery with a chapter per part. Stash has no sub-galleries and can't merge galleries made
+# from files (a zip / folder gallery comes back on the next scan), so the parts stay and are tagged
+# SERIES_TAG; a photo can be in several galleries. Stash shows a gallery's pages in path order
+# (natural, case ignored), so the chapters are placed by the order Stash itself gives.
+SERIES_TAG = "Combined into a series"
+SERIES_RE = re.compile(r"^(?P<base>.*?[^\W\d_].*?)[\s._-]*[-–:,(]?\s*(?:(?:part|pt\.?|vol(?:ume)?\.?|chapter|ch\.?|episode|ep\.?|"
+                       r"issue|book|no\.?|#)\s*)?(?<!\d)(?P<num>\d{1,3})(?!\d)(?:\s*\))?(?P<rest>(?:\s*[-–:,]\s*|\s+|$).*)$", re.I)
+SERIES_GENERIC = {"img", "image", "photo", "photos", "pic", "pics", "picture", "dsc", "dscn", "scan", "page", "untitled",
+                  "gallery", "album", "video", "set", "new folder", "folder", "screenshot", "screen shot", "part", "vol",
+                  "chapter", "episode", "issue", "book", "volume"}
+
+
+def series_parts(title):
+    """("Family Values", 1, "An Unexpected Guest") for "12. Family Values 1 - An Unexpected Guest", else None.
+    A reading-order number in front ("12. ") is left out."""
+    t = re.sub(r"^\s*\d+(?:\.\d+)?[.)]\s+", "", title or "").strip()
+    m = SERIES_RE.match(t)
+    if not m:
+        return None
+    base = re.sub(r"[\s._-]+$", "", m.group("base")).strip()
+    rest = re.sub(r"^[\s\-–:,]+", "", m.group("rest") or "").strip()
+    if len(re.sub(r"\W", "", base)) < 3 or base.lower() in SERIES_GENERIC:
+        return None
+    return base, int(m.group("num")), rest
+
+
+def gallery_series(galleries, made=None):
+    """[{sig, name, parts: [{id, title, num, chapter, count}], studio, performers}]: groups of 2+ galleries
+    named alike with different part numbers - leaving out ones already combined (tagged SERIES_TAG,
+    or the combined galleries themselves)."""
+    done = {str(v) for v in (made or {}).values()}
+    groups = defaultdict(list)
+    for g in galleries.values():
+        # (case ignored: Better Organizing Tools' tag capitalising renames it "Combined into a Series")
+        if g["id"] in done or not g.get("image_count") or any(t["name"].lower() == SERIES_TAG.lower() for t in g.get("tags") or []):
+            continue
+        sp = series_parts(_gallery_title(g))
+        if sp:
+            groups[re.sub(r"\W+", " ", sp[0].lower()).strip()].append((sp, g))
+    out = []
+    for key, items in groups.items():
+        if len({sp[1] for sp, _ in items}) < 2:
+            continue
+        items.sort(key=lambda x: (x[0][1], _gallery_title(x[1]).lower()))
+        names = Counter(sp[0] for sp, _ in items)
+        parts = [{"id": g["id"], "title": _gallery_title(g), "num": sp[1], "count": g.get("image_count") or 0,
+                  "chapter": f"{sp[1]} - {sp[2]}" if sp[2] else f"Part {sp[1]}"} for sp, g in items]
+        studios = {(g.get("studio") or {}).get("id"): g.get("studio") for _, g in items}
+        pc = Counter((p["id"], p["name"]) for _, g in items for p in g.get("performers") or [])
+        out.append({"sig": "gs:" + hashlib.sha1(key.encode()).hexdigest()[:12], "name": names.most_common(1)[0][0], "parts": parts,
+                    "studio": next(iter(studios.values())) if len(studios) == 1 and None not in studios else None,
+                    "performers": [{"id": i, "name": n} for (i, n), _ in pc.most_common(8)]})
+    out.sort(key=lambda x: (-len(x["parts"]), x["name"].lower()))
+    return out
+
+
+def run_series_list(stash, plugin_dir):
+    """Better Organizing Tools' "combine numbered series" window: the series found, with each part's cover."""
+    galleries = {g["id"]: g for g in stash.call(
+        "{ findGalleries(filter: {per_page: -1}) { galleries { id title image_count folder { path } files { path } "
+        "studio { id name } performers { id name } tags { id name } } } }")["findGalleries"]["galleries"]}
+    with locked_gallery_review(plugin_dir) as d:
+        made = d.get("series") or {}
+    return {"series": gallery_series(galleries, made), "galleries": len(galleries)}
+
+
+def series_tag_id(stash):
+    """The SERIES_TAG tag's id, made if it isn't there: (id, made now)."""
+    t = stash.call("query($n: String!) { findTags(tag_filter: {name: {value: $n, modifier: EQUALS}}) { tags { id } } }",
+                   {"n": SERIES_TAG})["findTags"]["tags"]
+    if t:
+        return t[0]["id"], False
+    t = stash.call("mutation($i: TagCreateInput!) { tagCreate(input: $i) { id } }", {"i": {
+        "name": SERIES_TAG, "ignore_auto_tag": True,
+        "description": "Galleries that are parts of a series combined into one gallery (with a chapter per part) by "
+                       "Better Organizing's \"combine numbered series\". Filter these out to see each series once."}})
+    return t["tagCreate"]["id"], True
+
+
+def combine_series(stash, plugin_dir, name, gallery_ids, studio=None, performers=None):
+    """One new gallery `name` holding the parts' pages, a chapter at each part's first page, the parts'
+    shared tags, the studio / performers given; the parts tagged SERIES_TAG. Returns the undo."""
+    name = (name or "").strip()
+    if not name:
+        raise NotReady("give the series a name first")
+    gs = find_by_ids(stash, "findGalleries", "galleries", [str(i) for i in gallery_ids],
+                     "id title image_count folder { path } files { path } tags { id name }")
+    if len(gs) < 2:
+        raise NotReady("pick at least two parts")
+    parts = []
+    for g in gs:
+        sp = series_parts(_gallery_title(g)) or ("", 10 ** 6, "")
+        ims = stash.call("query($g: [ID!]) { findImages(image_filter: {galleries: {value: $g, modifier: INCLUDES}}, "
+                         "filter: {per_page: -1, sort: \"path\"}) { images { id } } }", {"g": [g["id"]]})["findImages"]["images"]
+        if ims:
+            parts.append({"g": g, "num": sp[1], "chapter": f"{sp[1]} - {sp[2]}" if sp[2] else
+                          (f"Part {sp[1]}" if sp[1] < 10 ** 6 else _gallery_title(g)), "ids": [x["id"] for x in ims]})
+    if len(parts) < 2:
+        raise NotReady("only one of them has pages")
+    parts.sort(key=lambda x: (x["num"], _gallery_title(x["g"]).lower()))
+    shared = set.intersection(*[{t["id"] for t in x["g"].get("tags") or [] if t["name"].lower() != SERIES_TAG.lower()} for x in parts])
+    inp = {"title": name, "tag_ids": sorted(shared)}
+    if studio:
+        inp["studio_id"] = str(studio)
+    if performers:
+        inp["performer_ids"] = [str(p) for p in performers]
+    new = stash.call("mutation($i: GalleryCreateInput!) { galleryCreate(input: $i) { id } }", {"i": inp})["galleryCreate"]["id"]
+    undo = {"action": "gseries", "gallery": new, "tagged": [], "tag": None, "made_tag": False}
+    try:
+        everything = [i for x in parts for i in x["ids"]]
+        for at in range(0, len(everything), 500):
+            stash.call("mutation($i: GalleryAddInput!) { addGalleryImages(input: $i) }",
+                       {"i": {"gallery_id": new, "image_ids": everything[at:at + 500]}})
+        # the order Stash shows them in - the chapters point at page numbers in it (from 1)
+        shown = [x["id"] for x in stash.call(
+            "query($g: [ID!]) { findImages(image_filter: {galleries: {value: $g, modifier: INCLUDES}}, "
+            "filter: {per_page: -1, sort: \"path\"}) { images { id } } }", {"g": [new]})["findImages"]["images"]]
+        where = {i: n for n, i in enumerate(shown, 1)}
+        mixed = []
+        for x in parts:
+            at = sorted(where[i] for i in x["ids"] if i in where)
+            if not at:
+                continue
+            if at[-1] - at[0] + 1 != len(at):
+                mixed.append(_gallery_title(x["g"]))
+            stash.call("mutation($i: GalleryChapterCreateInput!) { galleryChapterCreate(input: $i) { id } }",
+                       {"i": {"gallery_id": new, "title": x["chapter"], "image_index": at[0]}})
+        if shown:
+            stash.call("mutation($i: GallerySetCoverInput!) { setGalleryCover(input: $i) }",
+                       {"i": {"gallery_id": new, "cover_image_id": parts[0]["ids"][0]}})
+        tag, made_tag = series_tag_id(stash)
+        undo.update(tag=tag, made_tag=made_tag)
+        todo = [x["g"]["id"] for x in parts if tag not in {t["id"] for t in x["g"].get("tags") or []}]
+        if todo:
+            stash.call("mutation($i: BulkGalleryUpdateInput!) { bulkGalleryUpdate(input: $i) { id } }",
+                       {"i": {"ids": todo, "tag_ids": {"ids": [tag], "mode": "ADD"}}})
+            undo["tagged"] = todo
+    except Exception:
+        with contextlib.suppress(Exception):
+            series_undo(stash, plugin_dir, undo)
+        raise
+    with locked_gallery_review(plugin_dir) as d:
+        d.setdefault("series", {})[new] = new
+    log("info", f"Combined {len(parts)} galleries into \"{name}\" (gallery {new}) with {len(parts)} chapters"
+        + (f" - the pages of {', '.join(mixed)} don't sort together, so its chapter starts at its first page" if mixed else ""))
+    undo.update(parts=len(parts), pages=len(shown), mixed=mixed)
+    return undo
+
+
+def series_undo(stash, plugin_dir, undo):
+    """Deletes the combined gallery (made in Stash - no files) and takes the tag off the parts."""
+    with contextlib.suppress(Exception):
+        stash.call("mutation($i: GalleryDestroyInput!) { galleryDestroy(input: $i) }",
+                   {"i": {"ids": [undo["gallery"]], "delete_file": False, "delete_generated": False}})
+    if undo.get("tagged") and undo.get("tag"):
+        stash.call("mutation($i: BulkGalleryUpdateInput!) { bulkGalleryUpdate(input: $i) { id } }",
+                   {"i": {"ids": undo["tagged"], "tag_ids": {"ids": [undo["tag"]], "mode": "REMOVE"}}})
+    if undo.get("made_tag") and undo.get("tag"):
+        left = stash.call("query($id: ID!) { findTag(id: $id) { gallery_count scene_count image_count } }", {"id": undo["tag"]})["findTag"]
+        if left and not (left["gallery_count"] or left["scene_count"] or left["image_count"]):
+            stash.call("mutation($i: TagDestroyInput!) { tagDestroy(input: $i) }", {"i": {"id": undo["tag"]}})
+    with locked_gallery_review(plugin_dir) as d:
+        (d.get("series") or {}).pop(str(undo["gallery"]), None)
+    return True
 
 
 def _gallery_get(stash, gid):
@@ -12061,6 +12305,9 @@ def run_gallery_apply(stash, plugin_dir, action, data):
             raise RuntimeError("nothing left to add")
         stash.call("mutation($i: GalleryUpdateInput!) { galleryUpdate(input: $i) { id } }", {"i": inp})
         return {"action": "gdetails", "gallery": g["id"], "before": before}
+    if action == "gseries":
+        gids = [k.split(":", 1)[1] for k in data.get("keys") or [] if str(k).startswith("gallery:")]
+        return combine_series(stash, plugin_dir, data.get("name"), gids, data.get("studio"), data.get("performers"))
     if action == "gnew":
         title = (data.get("name") or "").strip()
         if not title:
@@ -12094,6 +12341,8 @@ def run_gallery_undo(stash, plugin_dir, undo):
     elif action == "gnew":
         stash.call("mutation($i: GalleryDestroyInput!) { galleryDestroy(input: $i) }",
                    {"i": {"ids": [undo["gallery"]], "delete_file": False, "delete_generated": False}})
+    elif action == "gseries":
+        series_undo(stash, plugin_dir, undo)
     return True
 
 
@@ -13341,11 +13590,54 @@ def auto_seek_dir(plugin_dir):
     return None
 
 
+def _link_or_copy(src, dst):
+    """A hard link (the same data on disk under a second name) where the drive allows, else a copy."""
+    try:
+        os.link(src, dst)
+        return dst
+    except OSError:
+        return shutil.copy2(src, dst)
+
+
+def _share_auto_seek_files(src, dst):
+    """The add-on's copy of the model and runtime made hard links to Auto Seek's identical files, so the
+    ~100 MB is on disk once - and stays when Auto Seek is removed (the data goes only when both names
+    do). Auto Seek's files are only read. Returns the bytes freed."""
+    import filecmp  # noqa: PLC0415
+    freed = 0
+    for sub in ("models", "runtime"):
+        theirs, ours = os.path.join(src, "data", "files", sub), os.path.join(dst, "data", "files", sub)
+        if not (os.path.isdir(theirs) and os.path.isdir(ours)):
+            continue
+        for root, _dirs, files in os.walk(theirs):
+            for name in files:
+                a = os.path.join(root, name)
+                b = os.path.join(ours, os.path.relpath(a, theirs))
+                if os.path.islink(a) or os.path.islink(b) or not os.path.isfile(b):
+                    continue
+                sa, sb = os.stat(a), os.stat(b)
+                if (sa.st_dev, sa.st_ino) == (sb.st_dev, sb.st_ino) or sa.st_size != sb.st_size:
+                    continue  # (shared already, or not the same file)
+                if not filecmp.cmp(a, b, shallow=False):
+                    continue
+                tmp = b + ".link.tmp"
+                try:
+                    os.link(a, tmp)
+                    os.replace(tmp, b)
+                    freed += sb.st_size
+                except OSError:
+                    with contextlib.suppress(OSError):
+                        os.remove(tmp)
+                    return freed  # (this drive can't link: keep the copies)
+    return freed
+
+
 def keep_auto_seek_copy(plugin_dir, src):
     """A copy of what's needed from Auto Seek (its code, model and runtime,
     and the record that they were checked), kept in this plugin's folder so
     positions and AI markers keep working if Auto Seek is removed. Made once,
-    and again when Auto Seek gets a new model or runtime."""
+    and again when Auto Seek gets a new model or runtime. The model and runtime
+    are hard links to Auto Seek's files where the drive allows (on disk once)."""
     import shutil  # noqa: PLC0415
     dst = video_model_dir(plugin_dir)
     try:
@@ -13356,6 +13648,10 @@ def keep_auto_seek_copy(plugin_dir, src):
     with contextlib.suppress(OSError):
         with open(os.path.join(dst, "data", "verified.json")) as f:
             if f.read() == theirs and os.path.isfile(os.path.join(dst, "auto_seek.py")):
+                freed = _share_auto_seek_files(src, dst)  # (a copy from before: one on disk instead of two)
+                if freed:
+                    log("info", f"The video model now shares the Auto Seek plugin's files instead of a second copy "
+                                f"({freed // 1048576} MB freed; it keeps working if Auto Seek is removed).")
                 return
     tmp = dst + f".{os.getpid()}.tmp"
     shutil.rmtree(tmp, ignore_errors=True)
@@ -13365,7 +13661,8 @@ def keep_auto_seek_copy(plugin_dir, src):
             shutil.copy2(os.path.join(src, name), tmp)
     for sub in ("models", "runtime"):
         if os.path.isdir(os.path.join(src, "data", "files", sub)):
-            shutil.copytree(os.path.join(src, "data", "files", sub), os.path.join(tmp, "data", "files", sub), symlinks=True)
+            shutil.copytree(os.path.join(src, "data", "files", sub), os.path.join(tmp, "data", "files", sub), symlinks=True,
+                            copy_function=_link_or_copy)  # (linked: on disk once)
     with open(os.path.join(tmp, "data", "verified.json"), "w") as f:
         f.write(theirs)
     _video_model_readme(tmp)
@@ -13434,7 +13731,7 @@ def run_get_video_model(stash, plugin_dir):
         state = A.read_json(A.STATE_PATH, {}) if hasattr(A, "read_json") else {}
         if A.status().get("ready"):
             break
-        log("warning", f"Couldn't download from {attempt}: {state.get('error') or 'no answer'}")
+        log("warning", f"Couldn't download from {attempt}: {state.get('error') or 'no answer'}{cert_hint(state.get('error'))}")
         for e in mirrored:  # then Auto Seek's own addresses
             e["url"] = original[id(e)]
     else:

@@ -2,6 +2,79 @@
 
 Newest first.
 
+## 0.3 (2026-11-30)
+
+- **Fixed on a Mac: nothing could reach FansDB, StashDB or ThePornDB (`CERTIFICATE_VERIFY_FAILED`)** with Python from python.org, which has no trusted certificates until
+  its "Install Certificates.command" is run. When Python has none, the plugin now uses macOS's own
+  (or certifi's, if installed) - certificates are still checked. If it still fails, the message says
+  to run that command. Thanks to JoeBiden on the Stash forum for the report and workaround.
+
+- **Fixed: ThePornDB's performer pictures didn't show** under "Is it them?" (and wherever the site's
+  performers are shown). The page made Stash's own picture links relative, and ThePornDB's
+  (cdn.theporndb.net/performer/…) looked like them, so they were asked of your own Stash instead.
+
+- **PMV Stash is supported**, following its Editorial Guidelines. Only PMVs are listed for it (tagged
+  PMV / Porn Music Video / Cock Hero / HMV / Hypno, "PMV" in the title, or a PMV site link). The check
+  warns about "PMV" or the artist's name in a title, explains the date rule (approximate is fine,
+  1970-01-01 when unknown), wants the artist as the studio, leaves out direct file-sharing links, and
+  ticks **Porn Music Video** when no more precise genre fits. Performers need no account link
+  (singers and characters count). With edit rights there, edits can be submitted, cancelled and
+  deleted from here, paced at one request a second like StashDB.
+
+- **StashDB's rules for new performers** (guidelines.stashdb.org): a one-word name needs a
+  disambiguation before sending; a name with accents gets its plain spelling as an alias. The window
+  reminds you of what can't be checked from here: StashDB takes a performer who worked for a
+  professional studio, or one with a verified adult-platform account (Twitter, Reddit or TikTok alone
+  aren't enough); aliases must be official adult credits (no legal names); no links to personal
+  accounts. The StashDB rules shown in the check window are updated to match.
+
+- **A Submit tab in Stash's top bar** opens the Ready to submit page (on a phone: in the menu, or
+  Modern UI's More panel). It's built from Stash's own parts, so themes style it like the rest. The new
+  setting **Top bar: hide the Submit tab** turns it off - it goes as soon as you leave Settings.
+
+- **Pending: cancel and delete from here.** Edits waiting for votes have a **Cancel edit…** button and
+  drafts a **Delete draft…** button (FansDB and StashDB). Both ask first; a deleted draft's scene shows
+  as ready to send again.
+- **Pending: edits voted no are flagged to review** - first in the list, marked in red, with what the
+  other users said in their comments (links included), and a red "to review" count on the Pending tab.
+
+- **New performers and studios follow FansDB's current guidelines** (docs.fansdb.cc - performers,
+  studios, networks), after FansDB users voted some down:
+  - a new performer needs an account on a network FansDB approves (OnlyFans, Fansly, ManyVids,
+    LoyalFans...); IAFD, Wikidata, social media and link pages alone no longer count;
+  - aliases sent are the usernames of those accounts (ManyVids ones included). Your other names for
+    them aren't sent - the window lists them, to add on the site with a source such as a professional
+    credit (never social media or Reddit names);
+  - links to networks FansDB bans (Clips4Sale, IWantClips, Pornhub and others) are left out;
+  - a closed account (checked on Fansly, the one site that says reliably) needs proof: its
+    archive.org copy goes in the comment; with no copy, the studio isn't sent and the window says
+    what proof FansDB takes. A performer's closed account without a copy is left out, or stops the
+    send when it's their only one;
+  - the suggested comment says which approved accounts they're verified by and where the aliases
+    come from, and the FansDB rules shown in the check window are updated.
+
+- **Follows StashDB's new API rules** (also used for FansDB, which runs the same software):
+  - at most one request a second to each site - under their 60 a minute - one at a time, and
+    shared between the page, tasks and the background refresh running at the same time;
+  - when a site still says "too many requests", it waits (5, 15, then 30 seconds) and then stops
+    asking for this run, as it already did for ThePornDB;
+  - it names itself to the sites: `StashBoxSubmit/0.3 (Stash plugin; +https://github.com/OpenSourceLuffy/stash-plugins)`.
+- **Fixed: saved answers getting lost**, so the Performers and Studios sections looked everyone up
+  again. The page's sections, tasks and the background refresh each run as their own program,
+  and when two saved at the same moment they could lose each other's answers - or garble the file,
+  which then counted as empty and was saved over. Now each save is kept apart and they take turns,
+  and a file that can't be read is kept as `lookups.broken.json` instead of being lost.
+- **Performers and Studios open straight away.** The list from your last visit shows at once, with
+  a small "Checking for changes…" line while it's brought up to date (kept in this browser only, and
+  dropped when the ready list changes). The waiting screen now says "Loading…" - it says "looking up"
+  only when the sites are really being asked, with how many are left.
+- **Your drafts and edits waiting for votes are kept 5 minutes** in those two sections, so moving
+  between pages doesn't ask the sites each time. "Look up again", or sending anything from here, gets
+  them fresh; the Pending section always asks.
+- Answers already saved are reused as before, so only new lookups are slower - about 100 a
+  minute and three-quarters per site. Scenes are still only looked up by fingerprint or id, never by
+  a text search, as the rules ask.
+
 ## 0.2 (2026-11-30)
 
 - **New task: Refresh saved site answers.** The Performers and Studios sections keep each site's

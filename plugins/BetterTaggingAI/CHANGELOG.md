@@ -4,6 +4,29 @@ Newest first. Versions are what Stash shows under Settings → Plugins. The add-
 (`btt_core.py`) with [Better Organizing Tools](../BetterTaggingTools), so some versions only bring
 that plugin's changes.
 
+## 1.8.5 (2026-11-30)
+
+- **The video model is on disk once when the Auto Seek plugin is installed too.** The add-on's copy
+  of Auto Seek's model and runtime is now made of hard links to Auto Seek's files (the same data
+  under a second name), not a second ~100 MB copy; an older duplicate is turned into links the next
+  time the model loads. It still keeps working if Auto Seek is removed, and never writes into Auto
+  Seek's folder. Where the drive can't link, it copies as before.
+
+- **Fixed on a Mac: the video model download (for AI markers) failed with `CERTIFICATE_VERIFY_FAILED`** with Python from python.org, which has no trusted certificates until
+  its "Install Certificates.command" is run. When Python has none, the plugin now uses macOS's own
+  (or certifi's, if installed) - certificates are still checked. If it still fails, the message says
+  to run that command. Thanks to JoeBiden on the Stash forum for the report and workaround.
+
+- **New: combine a numbered series of galleries** ("Family Values 1", "Family Values 2"...) into one
+  gallery with a chapter for each part. In **Review → Galleries → Suggested** (and the Better Organizing Tools task).
+  The parts stay as they are, tagged **Combined into a series**; undo deletes the combined gallery and
+  untags them.
+
+- **Tag descriptions follows StashDB's new API rules** (shared with Better Organizing Tools 2.5.1): it looks tags up on StashDB (and
+  the other stash-boxes you've linked tags to) at most once a second, under their limit of 60
+  requests a minute. On a library with many tags without a description, the task takes a little longer.
+- Its lookups on the tag wikis name the plugin and where it comes from.
+
 ## 1.8.4 (2026-11-29)
 
 - **Libraries with more than 32,766 markers work:** Review → Markers, poses, marker pictures, AI markers,

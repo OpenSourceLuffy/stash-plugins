@@ -158,6 +158,23 @@ image has none yet.
 - Galleries tagged as sexual content involving minors are skipped.
 - It runs as a background job; follow it under **Settings → Tasks**.
 
+### Combine numbered series
+
+The task **Galleries: combine numbered series** opens a window listing galleries that are parts of
+one series: named alike with a part number, like "Family Values 1 - An Unexpected Guest", "Family
+Values 2 - Game Night" (also "Part 2", "Vol. 3", "#4"; a reading-order number in front such as
+"12." is ignored). **Combine** makes one new gallery with all their pages in order and a chapter at
+the start of each part. Stash has no sub-galleries, so chapters stand in for them. You can rename
+the series and untick parts first.
+
+- The parts stay as they are (a gallery made from a zip or folder would come back on the next scan
+  anyway), tagged **Combined into a series** so you can filter them out of the Galleries page.
+- The new gallery gets the parts' studio, their performers, the tags all parts share, and the first
+  part's cover.
+- **Undo** in the window deletes the combined gallery (it's made in Stash, so no files are touched)
+  and untags the parts.
+- With the AI add-on, the same suggestion shows in **Review → Galleries → Suggested**.
+
 ## Tag pictures
 
 The **Tag pictures: give tags without one a picture from your library** task gives every tag without a picture

@@ -1,6 +1,6 @@
 name: Stash-Box Submit
 description: Adds "Submit to FansDB / StashDB…" to a scene's ⋮ menu. It checks the scene against that site's own guidelines, links its performers, studio and tags to the site's entries, and sends it as a draft for you to finish on the site.
-version: "0.2"
+version: "0.3"
 url: https://github.com/OpenSourceLuffy/stash-plugins/tree/main/plugins/StashBoxSubmit
 exec:
   - python
@@ -8,7 +8,7 @@ exec:
 interface: raw
 tasks:
   - name: "Find scenes ready to submit"
-    description: "Scores every scene for FansDB, StashDB and ThePornDB (whichever you've set up) by what it has of what a submission needs. Then open the Ready to submit page: a button on the Scenes page, or the link under this task."
+    description: "Scores every scene for FansDB, StashDB, ThePornDB and PMV Stash (whichever you've set up; PMV Stash only for PMVs) by what it has of what a submission needs. Then open the Ready to submit page: a button on the Scenes page, or the link under this task."
     defaultArgs:
       mode: task_candidates
   - name: "Refresh saved site answers"
@@ -28,6 +28,10 @@ settings:
     displayName: "Refresh: every … hours"
     description: "Run \"Refresh saved site answers\" by itself this often (for example 24). Empty or 0 = only when you run it, or a scheduler plugin does. Starts working the next time the plugin runs (open its page, or run any of its tasks)."
     type: NUMBER
+  hideNavTab:
+    displayName: "Top bar: hide the Submit tab"
+    description: "Takes the Submit tab (it opens the Ready to submit page) out of Stash's top bar. The page is still on the Scenes page's Ready to submit button."
+    type: BOOLEAN
   bulkSend:
     displayName: "Ready to submit: allow sending drafts in bulk"
     description: "Adds \"Send drafts for all ready scenes\" to the page: up to 10 per click, for one site, only scenes the check passes with nothing to decide (no tags - add them on each draft). Each draft still needs finishing on the site within 24 hours."

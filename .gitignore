@@ -44,3 +44,5 @@ plugins/StashBoxSubmit/not_them.json
 plugins/StashBoxSubmit/refresh_runner.*
 plugins/StashBoxSubmit/refresh_last.json
 plugins/BetterTaggingAI/studio_perf_no.json
+plugins/StashBoxSubmit/rate_*.txt
+plugins/*/*.broken.json

@@ -210,3 +210,13 @@ details.sbs-section ul { margin: 6px 0 0; padding-left: 18px; font-size: .88rem;
   .sbs-studio-act p { text-align: left; }
   .sbs-studio-act .btn { padding: 8px; }
 }
+
+/* Pending: edits voted no (to review), what voters said, cancel / delete */
+.sbs-pending-card.sbs-flagged { box-shadow: inset 3px 0 0 var(--danger, #db3737); }
+.sbs-flag-line { color: var(--danger, #db3737); font-weight: 600; }
+.sbs-badge-review, .sbs-section-tab.active .sbs-badge-review { background: var(--danger, #db3737); color: #fff; margin-left: 4px; }
+.sbs-comments { margin-top: 6px; display: flex; flex-direction: column; gap: 6px; }
+.sbs-comments blockquote { margin: 0; padding: 6px 10px; border-left: 3px solid color-mix(in srgb, currentColor 30%, transparent);
+  background: color-mix(in srgb, currentColor 6%, transparent); border-radius: 4px; font-size: .85rem; white-space: pre-wrap; overflow-wrap: anywhere; }
+.sbs-review-alert { display: flex; gap: 6px; align-items: baseline; }
+.sbs-remove { white-space: nowrap; }
