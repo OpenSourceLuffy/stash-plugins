@@ -192,12 +192,18 @@ def clip_text(texts):
 _indexes = {}
 
 
-def index_put(name, version, keys, vectors, groups=None):
+def index_put(name, version, keys, vectors, groups=None, append=False):
+    """Keep an index. A very big one comes in pieces: the first replaces it, the rest ("append") add to it -
+    "count" is how many it holds now, so the add-on can tell an older helper (which can't add) apart."""
     m = np.stack([np.frombuffer(base64.b64decode(v), np.int8).astype(np.float32) for v in vectors]) if vectors else np.zeros((0, 512), np.float32)
     m /= np.linalg.norm(m, axis=1, keepdims=True) + 1e-9
     keys = list(keys)
-    _indexes[name] = (version, keys, m, list(groups) if groups else keys, [k.split(":")[0] for k in keys])
-    return {"ok": True, "count": len(keys)}
+    groups = list(groups) if groups else keys
+    old = _indexes.get(name)
+    if append and old and old[0] == version:
+        keys, m, groups = old[1] + keys, np.concatenate([old[2], m]), old[3] + groups
+    _indexes[name] = (version, keys, m, groups, [k.split(":")[0] for k in keys])
+    return {"ok": True, "count": len(keys), "append": True}
 
 
 SEARCH_SAME = 0.95  # results this alike are the same picture (frames of one take): only the best one shows
@@ -504,7 +510,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(200, {"results": nearest(req.get("vectors") or [], req.get("base") or [],
                                                            int(req.get("k") or 20))})
             if self.path == "/index":
-                return self._send(200, index_put(req["name"], req["version"], req.get("keys") or [], req.get("vectors") or [], req.get("groups")))
+                return self._send(200, index_put(req["name"], req["version"], req.get("keys") or [], req.get("vectors") or [], req.get("groups"),
+                                                 bool(req.get("append"))))
             if self.path == "/search":
                 texts = req.get("texts") or [req.get("text") or ""]
                 return self._send(200, index_search(req["name"], req["version"], texts, req.get("k") or 60, req.get("kinds"), int(req.get("per_group") or 2)))

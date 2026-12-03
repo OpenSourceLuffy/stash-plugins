@@ -4,6 +4,11 @@ Newest first. Versions are what Stash shows under Settings → Plugins. Better O
 [Better Organizing AI Add-on](../BetterTaggingAI) share their code (`btt_core.py`), so some versions
 only bring the other plugin's changes.
 
+## 2.5.2 (2026-12-03)
+
+- No changes to this plugin: it shares its code with the AI add-on, whose 1.8.6 fixes AI search and
+  Review → Tags → Suggested on very big libraries.
+
 ## 2.5.1 (2026-11-30)
 
 - **Fixed on a Mac: the tag-description lookups on the wikis failed with `CERTIFICATE_VERIFY_FAILED`** with Python from python.org, which has no trusted certificates until

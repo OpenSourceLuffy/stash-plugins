@@ -3808,7 +3808,17 @@ def _search_send_index(stash, cfg, plugin_dir, version):
                     groups.append(f"scene:{scene_of[mid]}")
     if not keys:
         raise NotReady('nothing to search yet - run "Tags: scan scenes and images for look-alikes (do this first)" first')
-    _search_post(cfg, "/index", {"name": SEARCH_INDEX, "version": version, "keys": keys, "vectors": vectors, "groups": groups})
+    if len(keys) <= KNN_PART:
+        _search_post(cfg, "/index", {"name": SEARCH_INDEX, "version": version, "keys": keys, "vectors": vectors, "groups": groups})
+        return
+    # (too big for one request: in pieces - the first replaces the index, the rest add to it. A face helper from
+    # before 1.8.6 can't add; it answers with only the piece's count, and the user is told to update it.)
+    for at in range(0, len(keys), KNN_PART):
+        got = _search_post(cfg, "/index", {"name": SEARCH_INDEX, "version": version, "keys": keys[at:at + KNN_PART],
+                                           "vectors": vectors[at:at + KNN_PART], "groups": groups[at:at + KNN_PART], "append": at > 0})
+        if at and got.get("count") != min(len(keys), at + KNN_PART):
+            raise RuntimeError(f"your library ({len(keys):,} pictures) is too big for this face helper to search - update it: "
+                               "copy the add-on's face-helper/face_helper.py over the running one and restart it (see the README)")
 
 
 # Stash (0.31) loads the markers a search finds with ONE database query that lists every id, and the
@@ -9512,8 +9522,34 @@ def run_face_reject(plugin_dir, performer_id, key):
         return True
 
 
+# A very big library's fingerprints don't fit in one request (the face helper takes up to 300 MB; a fingerprint is
+# ~700 bytes as sent): past KNN_PART vectors the comparing is done in pieces - each piece sends part of the base and
+# part of the items, and the pieces' answers are merged. The same answer as one request, from any face helper.
+KNN_PART = 120000
+
+
 def look_knn(cfg, vectors, base, k=LOOK_K):
-    """The face helper's /knn: each vector's k most alike base vectors."""
+    """The face helper's /knn: each vector's k most alike base vectors (leaving the vector itself out)."""
+    if len(vectors) <= KNN_PART:
+        return _knn_call(cfg, vectors, base, k)
+    base = list(base)
+    half = KNN_PART // 2
+    merged = [{} for _ in vectors]   # item -> {base item: likeness}
+    for b0 in range(0, len(base), half):
+        part_base = base[b0:b0 + half]
+        for q0 in range(0, len(vectors), half):
+            items = range(q0, min(len(vectors), q0 + half))
+            # (the piece's base first, then its items; k + 1 since an item that's in the base finds its own copy)
+            got = _knn_call(cfg, [vectors[i] for i in part_base] + [vectors[i] for i in items],
+                            list(range(len(part_base))), k + 1)[len(part_base):]
+            for i, near in zip(items, got):
+                for j, dot in near:
+                    if part_base[j] != i:
+                        merged[i][part_base[j]] = dot
+    return [[[j, dot] for j, dot in sorted(m.items(), key=lambda x: -x[1])[:k]] for m in merged]
+
+
+def _knn_call(cfg, vectors, base, k):
     body = json.dumps({"vectors": vectors, "base": base, "k": k}).encode()
     req = urllib.request.Request(cfg["ai"]["face_url"] + "/knn", data=body, headers={"Content-Type": "application/json"})
     try:
