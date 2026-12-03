@@ -27,6 +27,8 @@ a hook on new scenes queues them for a detached worker
 (``auto_seek.py <dir> worker``), which runs one at a time at low priority.
 """
 
+from __future__ import annotations  # (type hints like `str | None` on Python 3.9 - a Mac's built-in Python)
+
 import base64
 import contextlib
 import glob
@@ -45,7 +47,9 @@ import time
 import urllib.request
 import zipfile
 from concurrent.futures import ThreadPoolExecutor
-from datetime import UTC, datetime
+from datetime import datetime, timezone
+
+UTC = timezone.utc  # (datetime.UTC is Python 3.11+; a Mac's built-in Python is 3.9)
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import ort_api
@@ -933,11 +937,11 @@ def search(
 
     def frames(times: list[float]):
         if eager:
-            yield from zip(times, score_at(times), strict=True)
+            yield from zip(times, score_at(times))
             return
         for i in range(0, len(times), FRAMES_PER_RUN):
             batch = times[i : i + FRAMES_PER_RUN]
-            yield from zip(batch, score_at(batch), strict=True)
+            yield from zip(batch, score_at(batch))
 
     phase("sampling")
     # Coarse pass: once a few frames in a row are clearly past the start, the
@@ -956,7 +960,7 @@ def search(
     # With too many blank grabs the answer would come from position alone.
     if len(coarse) * 2 < looked:
         raise ValueError(EMPTY_FRAMES)
-    seen += list(zip(coarse_t, coarse, strict=True))
+    seen += list(zip(coarse_t, coarse))
     phase("zooming")
     # Fine pass over the window, in time order, stopping at the first hit.
     plan = coarse_times(duration, config)
@@ -975,7 +979,7 @@ def search(
     if found and last_miss is not None:
         phase("pinpointing")
         points = bisect_times(last_miss, start, rule["refine_depth"])
-        known = dict(zip(points, score_at(points), strict=True)) if eager and points else {}
+        known = dict(zip(points, score_at(points))) if eager and points else {}
         low_i, high_i = 0, len(points) - 1
         while low_i <= high_i:
             middle = (low_i + high_i) // 2
@@ -1110,7 +1114,7 @@ def analyse_scene(scene_id: str, server: dict, eager: bool = False) -> dict:
             grabs = grab_frames(ffmpeg, path, times)
         t1 = time.monotonic()
         out: list[float | None] = []
-        for t, pixels in zip(times, grabs, strict=True):
+        for t, pixels in zip(times, grabs):
             score = None
             if pixels is not None and not blank(pixels):
                 score = session.score(pixels, [t / duration, t / 60, duration / 3600])[0]

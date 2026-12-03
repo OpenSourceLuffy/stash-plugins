@@ -4,6 +4,20 @@ Newest first. Versions are what Stash shows under Settings → Plugins. The add-
 (`btt_core.py`) with [Better Organizing Tools](../BetterTaggingTools), so some versions only bring
 that plugin's changes.
 
+## 1.8.6 (2026-12-03)
+
+- **Fixed: AI search and Review → Tags → Suggested failed on very big libraries** with "the face
+  helper couldn't search (no body, or too big)" / "couldn't compare pictures (413)". A library's
+  picture fingerprints could come to more than the face helper takes in one go (300 MB). The
+  comparing for Review → Tags is now done in pieces past that size, with exactly the same results -
+  this works with any face helper. AI search's index is sent in pieces too, which needs the face
+  helper from this version: run `face-helper/setup.sh` again (or copy `face-helper/face_helper.py`
+  over the running one and restart it); an older helper now says so instead of failing. Thanks to
+  signifi on the Stash forum for the report.
+- **Fixed on a Mac: downloading the video model for markers did nothing** ("cannot import name
+  'UTC' from 'datetime'"). The video model's script needed Python 3.10 or newer; it now also runs on
+  the Python 3.9 that comes with macOS. Thanks to Blueocean15 on the Stash forum for the report.
+
 ## 1.8.5 (2026-11-30)
 
 - **The video model is on disk once when the Auto Seek plugin is installed too.** The add-on's copy
