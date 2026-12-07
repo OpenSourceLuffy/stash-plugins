@@ -226,6 +226,14 @@ for ($i = 0; $i -lt 30 -and -not $health; $i++) {
   Start-Sleep -Seconds 1
   try { $health = Invoke-RestMethod -Uri "http://127.0.0.1:$Port/health" -TimeoutSec 3 } catch { }
 }
+if ($health -and $health.ok -and $health.gpu_checking) {
+  # (-Gpu: the first start loads CUDA and cuDNN onto the card - give it time, it's not stuck)
+  Say "Checking the NVIDIA graphics card - the first time can take a minute or two..."
+  for ($i = 0; $i -lt 60 -and $health.gpu_checking; $i++) {
+    Start-Sleep -Seconds 2
+    try { $health = Invoke-RestMethod -Uri "http://127.0.0.1:$Port/health" -TimeoutSec 5 } catch { }
+  }
+}
 Say ""
 if ($health -and $health.ok) {
   $what = @()
@@ -240,7 +248,14 @@ if ($health -and $health.ok) {
   }
 } else {
   Write-Host "Installed in $Dest, but it didn't answer on http://127.0.0.1:$Port/health yet." -ForegroundColor Yellow
-  Say "Start it by hand to see why:  & `"$VenvPy`" `"$(Join-Path $Dest 'face_helper.py')`""
+  $Log = Join-Path $Dest "face-helper.log"
+  if (Test-Path $Log) {
+    Say "The end of its log ($Log):"
+    Get-Content $Log -Tail 15 | ForEach-Object { Say "    $_" }
+  }
+  Say "To start it by hand and see what it says, paste this whole line into PowerShell:"
+  # (no & needed: it changes to the folder first, so the command isn't a quoted path)
+  Write-Host "    Set-Location `"$Dest`"; .\venv\Scripts\python.exe face_helper.py --host $Listen --port $Port" -ForegroundColor Cyan
 }
 Say ""
 Say "In Stash (Settings -> Plugins -> Better Organizing AI -> Setup: face helper address):"

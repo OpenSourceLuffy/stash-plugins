@@ -80,6 +80,15 @@ import json
 import sys
 import os
 import threading
+
+if sys.stdout is None or sys.stderr is None:
+    # pythonw (Windows, no window) has nowhere to write: what it says - errors included - goes to
+    # face-helper.log next to this file, so setup and you can see why it didn't start
+    try:
+        _log = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "face-helper.log"), "a", buffering=1, encoding="utf-8")
+        sys.stdout = sys.stderr = _log
+    except OSError:
+        pass
 import socketserver
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -130,26 +139,47 @@ def _load_cuda(ort):
             print(f"Couldn't load CUDA's libraries from Python's packages: {e}", flush=True)
 
 
+_gpu_state = {"on": None, "note": ""}  # (None: still finding out)
+
+
 def _gpu():
-    """Whether the picture models really run on an NVIDIA graphics card (shown
-    in /health), and if not although onnxruntime-gpu is there, why: (on, note).
-    Only the picture fingerprints (CLIP) and body detector use it - finding
-    and matching faces runs in OpenCV, on the processor, either way."""
+    """For /health: whether the picture models run on an NVIDIA graphics card, and if not although
+    onnxruntime-gpu is there, why - (on, note, still checking). Never waits: finding out means loading the
+    picture model (CUDA and cuDNN too, which can take a minute), so _check_gpu does it in the background
+    from the start. (/health used to do it itself, and with -Gpu setup gave up waiting for an answer.)"""
+    on = _gpu_state["on"]
+    if on is None:
+        return False, "still checking - loading the picture model onto the graphics card", True
+    return on, _gpu_state["note"], False
+
+
+def _check_gpu():
+    """Background, at the start: load the picture model and see what it runs on. Only the picture
+    fingerprints (CLIP) and body detector use the card - finding and matching faces runs in OpenCV, on
+    the processor, either way."""
     try:
         import onnxruntime as ort
+        cuda = "CUDAExecutionProvider" in ort.get_available_providers()
     except Exception:
-        return False, ""
-    if "CUDAExecutionProvider" not in ort.get_available_providers():
-        return False, ""
+        cuda = False
+    if not cuda:
+        _gpu_state.update(on=False, note="")
+        return
     sess = clip_session()
     if sess is None:
-        return False, "the graphics card is only used for picture fingerprints, and the CLIP model isn't installed"
-    if sess.get_providers()[:1] == ["CUDAExecutionProvider"]:
-        return True, ""
-    return False, ("onnxruntime-gpu is installed but couldn't start CUDA, so the models run on the processor: "
+        _gpu_state.update(on=False, note="the graphics card is only used for picture fingerprints, and the CLIP model isn't installed")
+    elif sess.get_providers()[:1] == ["CUDAExecutionProvider"]:
+        _gpu_state.update(on=True, note="")
+        print("Picture models run on the NVIDIA graphics card.", flush=True)
+    else:
+        _gpu_state.update(on=False, note=_GPU_FAILED)
+        print("Note: " + _GPU_FAILED, flush=True)
+
+
+_GPU_FAILED = ("onnxruntime-gpu is installed but couldn't start CUDA, so the models run on the processor: "
                    "update the NVIDIA driver, and run setup again with -Gpu (Windows) or --gpu (Linux) - it installs "
                    "CUDA and cuDNN too; "
-                   "the face helper's console shows onnxruntime's reason")
+                   "face-helper.log (next to face_helper.py) or its console shows onnxruntime's reason")
 
 
 def _providers(ort):
@@ -192,6 +222,7 @@ def faces_in(data):
 
 _clip = None
 _clip_lock = threading.Lock()
+_clip_load_lock = threading.Lock()
 
 
 _clip_text = None
@@ -280,13 +311,16 @@ def clip_session():
     isn't installed)."""
     global _clip
     if _clip is None:
-        try:
-            import onnxruntime as ort
-            opts = ort.SessionOptions()
-            opts.intra_op_num_threads = 4
-            _clip = ort.InferenceSession(CLIP_MODEL, opts, providers=_providers(ort))
-        except Exception:
-            _clip = False
+        with _clip_load_lock:  # (the start-up GPU check and a first request mustn't both load it)
+            if _clip is None:
+                try:
+                    import onnxruntime as ort
+                    opts = ort.SessionOptions()
+                    opts.intra_op_num_threads = 4
+                    _clip = ort.InferenceSession(CLIP_MODEL, opts, providers=_providers(ort))
+                except Exception as e:
+                    print(f"Couldn't load the picture model: {e}", flush=True)
+                    _clip = False
     return _clip or None
 
 
@@ -574,7 +608,7 @@ class Handler(BaseHTTPRequestHandler):
             self._send(200, {"ok": True, "embed": os.path.exists(CLIP_MODEL), "body": os.path.exists(BODY_MODEL),
                              "match": True, "knn": True, "knn_stored": True, "cluster": True, "cluster_fast": True, "ocr": HAVE_OCR, "apple": HAVE_OCR, "shotcrop": True,
                              "text": os.path.exists(CLIP_TEXT_MODEL) and os.path.exists(CLIP_TOKENIZER),
-                             **dict(zip(("gpu", "gpu_note"), _gpu()))})
+                             **dict(zip(("gpu", "gpu_note", "gpu_checking"), _gpu()))})
         else:
             self._send(404, {"error": "not found"})
 
@@ -977,4 +1011,7 @@ if __name__ == "__main__":
 
     host = arg("--host", os.environ.get("FACE_HELPER_HOST", "127.0.0.1"))
     port = int(arg("--port", os.environ.get("FACE_HELPER_PORT", "11535")))
-    Server((host, port), Handler).serve_forever()
+    server = Server((host, port), Handler)
+    print(f"Face helper listening on {host}:{port}", flush=True)
+    threading.Thread(target=_check_gpu, daemon=True).start()  # (what the picture models run on, for /health)
+    server.serve_forever()
