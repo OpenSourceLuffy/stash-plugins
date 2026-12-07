@@ -815,7 +815,7 @@ def run_hook(stash, plugin_dir, hook):
                 log("debug", f"marker {hook['id']}: tags not added to its scene ({e})")
         if action == "Create" or {"seconds", "end_seconds"} & set(fields):
             with contextlib.suppress(Exception):
-                ensure_marker_picture(stash, plugin_dir, hook["id"], wait=3 if action == "Create" else 0)
+                ensure_marker_picture(stash, plugin_dir, hook["id"])
         return
 
     if PLUGIN_ID == AI_ID:
@@ -14443,11 +14443,13 @@ def keeping_marker_picture(stash, scene_id, seconds):
                 f.write(data)
 
 
-def ensure_marker_picture(stash, plugin_dir, marker_id, wait=0):
+def ensure_marker_picture(stash, plugin_dir, marker_id):
     """Gives a marker a picture if it has none: the frame AI markers would
-    use (a moment into the marker), cut from the video."""
-    if wait:
-        time.sleep(wait)  # (the add-on saves its own picture right after making a marker)
+    use (a moment into the marker), cut from the video. Runs in the marker
+    hook, which Stash waits for before answering the add-on - so the add-on
+    saves its own markers' pictures before making them, and they're found
+    here at once (it used to wait 3 s for them, then cut one anyway: ~4 s per
+    AI marker, issue #28)."""
     got = stash.call("query($ids: [ID!]) { findSceneMarkers(ids: $ids) { scene_markers { id seconds end_seconds scene { id files { path } } } } }",
                      {"ids": [str(marker_id)]})["findSceneMarkers"]["scene_markers"]
     if not got:
@@ -14541,13 +14543,13 @@ def run_add_markers(stash, scene_id, markers, tag=None):
         for m in markers:
             if any(abs(sec - float(m["start"])) < 1 and tid == str(tag_id) for sec, tid in taken):
                 continue  # already there
+            with contextlib.suppress(Exception):  # (first: the marker hook then finds it - see ensure_marker_picture)
+                run_marker_picture(stash, scene_id, m["start"], m.get("picture"))
             stash.call("mutation($i: SceneMarkerCreateInput!) { sceneMarkerCreate(input: $i) { id } }",
                        {"i": {"scene_id": str(scene_id), "title": f"{_marker_clock(m['start'])} - {name}", "seconds": m["start"],
                               "end_seconds": m["end"], "primary_tag_id": tag_id, "tag_ids": extra}})
             taken.append((float(m["start"]), str(tag_id)))
             made += 1
-            with contextlib.suppress(Exception):
-                run_marker_picture(stash, scene_id, m["start"], m.get("picture"))
     if made < len(markers):
         log("info", f"Scene {scene_id}: {len(markers) - made} AI marker(s) were there already - not added again")
     return made
@@ -14739,6 +14741,9 @@ def run_marker_add_manual(stash, plugin_dir, scene_id, start, end=None, title=No
     scene = stash.call("query($id: ID!) { findScene(id: $id) { id title files { path } tags { id } } }", {"id": scene_id})["findScene"]
     extra = []  # (markers start without the scene's tags: you tag each one)
     name = (title or "").strip() or info["name"]
+    with contextlib.suppress(Exception):  # its picture (the slow part: reading the video), first - see ensure_marker_picture
+        pic = _marker_pictures(stash, None, scene["files"][0]["path"], [start + 2], [start])[0]
+        run_marker_picture(stash, scene_id, start, pic)
     made = stash.call("mutation($i: SceneMarkerCreateInput!) { sceneMarkerCreate(input: $i) { id } }",
                       {"i": {"scene_id": scene_id, "title": name, "seconds": start, "end_seconds": end,
                              "primary_tag_id": tag_id, "tag_ids": extra}})["sceneMarkerCreate"]["id"]
@@ -14749,9 +14754,6 @@ def run_marker_add_manual(stash, plugin_dir, scene_id, start, end=None, title=No
             stash.call("mutation($i: SceneMarkerUpdateInput!) { sceneMarkerUpdate(input: $i) { id } }",
                        {"i": {"id": prev["id"], "end_seconds": start}})
         undo["prev"] = {"id": prev["id"], "end": prev["end"], "scene": scene_id, "seconds": prev["seconds"]}
-    with contextlib.suppress(Exception):  # its picture (the slow part: reading the video)
-        pic = _marker_pictures(stash, None, scene["files"][0]["path"], [start + 2], [start])[0]
-        run_marker_picture(stash, scene_id, start, pic)
     return undo
 
 
