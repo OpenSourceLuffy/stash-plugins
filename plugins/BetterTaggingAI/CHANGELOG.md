@@ -4,6 +4,18 @@ Newest first. Versions are what Stash shows under Settings → Plugins. The add-
 (`btt_core.py`) with [Better Organizing Tools](../BetterTaggingTools), so some versions only bring
 that plugin's changes.
 
+## 1.8.9 (2026-12-07)
+
+- **AI markers are added about 8 times faster.** Each AI marker spent ~4 seconds in the add-on's own
+  "Marker pictures" hook: Stash waits for that hook before it answers, the hook waited 3 seconds for
+  the add-on's picture - which the add-on only saved once Stash had answered - then cut a picture
+  from the video anyway, and the add-on's own picture was thrown away. The add-on now saves the
+  picture before making the marker, and the hook no longer waits, so an AI marker takes a fraction of
+  a second (0.15 s here, was ~4.9 s) - "Markers: add AI markers to scenes without markers" on a
+  scene with 10 markers is ~40 s quicker. Markers you make in Stash's own form still get a picture
+  from the hook, now without the 3-second wait. Thanks to RJBrown88 for the detailed report
+  ([#28](https://github.com/OpenSourceLuffy/stash-plugins/issues/28)).
+
 ## 1.8.8 (2026-12-07)
 
 - **Fixed: Review → Tags → Suggested never finished on very big libraries** (it stayed on "Looking
