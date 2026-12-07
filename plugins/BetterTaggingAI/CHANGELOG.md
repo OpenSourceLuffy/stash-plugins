@@ -4,6 +4,24 @@ Newest first. Versions are what Stash shows under Settings → Plugins. The add-
 (`btt_core.py`) with [Better Organizing Tools](../BetterTaggingTools), so some versions only bring
 that plugin's changes.
 
+## 1.9.2 (2026-12-07)
+
+- **Fixed: `setup -Gpu` could leave onnxruntime broken, and the face helper didn't say so.** When an
+  older setup had installed onnxruntime-gpu next to the plain onnxruntime, a newer setup removed the
+  plain one - but the two share one folder, so that deleted files the GPU one needs, and pip then called
+  it "already installed" without repairing it. onnxruntime then didn't load at all: no graphics card, and
+  no picture fingerprints, AI search or body tags either, while /health still said they were fine. Setup
+  now checks that onnxruntime really loads (with -Gpu: that it offers CUDA) and reinstalls it when it
+  doesn't. Run `setup.ps1 -Gpu` (or `setup.sh --gpu`) again to repair it. Thanks to sarcasticnamehere on
+  the Stash forum for sticking with it.
+- **The face helper says what's wrong.** /health no longer reports the picture models as working when
+  onnxruntime doesn't load (`onnxruntime_error` says why), and the new **/gpu** page
+  (`http://127.0.0.1:11535/gpu`) shows everything needed to see why the graphics card is or isn't used:
+  the onnxruntime packages, what onnxruntime offers, what the picture model runs on, the NVIDIA driver
+  (`nvidia-smi`), the log's last lines and what to do. `setup -Gpu` prints it when the card isn't used,
+  ready to paste into a forum post. The setup page shows a **Graphics card** line and an **onnxruntime
+  loads** problem when there is one.
+
 ## 1.9.1 (2026-12-07)
 
 - **Fixed: on Windows, `setup.ps1 -Gpu` could end with "it didn't answer on /health yet", and the

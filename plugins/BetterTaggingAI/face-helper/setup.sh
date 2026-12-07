@@ -80,6 +80,16 @@ fi
   echo "install an older Python (e.g. brew install python@3.13) and run: PYTHON=python3.13 sh setup.sh"
   exit 1
 }
+# make sure onnxruntime really loads (and with --gpu, offers CUDA): onnxruntime and onnxruntime-gpu share one
+# folder, so removing the plain one after both were installed damages the GPU one - a reinstall fixes that
+WANT_CUDA=0; [ -n "$GPU" ] && WANT_CUDA=1
+ORT_CHECK="import onnxruntime as o, sys; p = o.get_available_providers(); o.__version__; sys.exit(0 if ('CUDAExecutionProvider' in p or not $WANT_CUDA) else 3)"
+if ! "$DEST/venv/bin/python" -c "$ORT_CHECK" 2>/dev/null; then
+  PKG=onnxruntime; [ -n "$GPU" ] && PKG=onnxruntime-gpu
+  echo "onnxruntime doesn't load as it should - reinstalling $PKG"
+  "$DEST/venv/bin/pip" install -q --force-reinstall --no-deps "$PKG" || true
+  "$DEST/venv/bin/python" -c "$ORT_CHECK" 2>/dev/null || echo "Note: onnxruntime still doesn't load as it should - see http://127.0.0.1:11535/gpu once the helper runs."
+fi
 # on a Mac: Apple's Vision too (comic chapter headings, clothing labels, hand
 # bra); not needed elsewhere
 if [ "$(uname)" = "Darwin" ]; then
@@ -136,5 +146,6 @@ else
   echo "Face helper installed in $DEST. Start it with: $DEST/venv/bin/python $DEST/face_helper.py${LISTEN:+ $LISTEN}"
 fi
 echo "Check it: curl http://127.0.0.1:11535/health"
+[ -n "$GPU" ] && echo "Graphics card: curl http://127.0.0.1:11535/gpu (why it is or isn't used - copy it into a forum post if you need help)"
 echo "The AI model for tags and titles runs in Ollama (https://ollama.com): ollama pull gemma3:4b"
 echo "  (Gemma 3: https://ollama.com/library/gemma3)"

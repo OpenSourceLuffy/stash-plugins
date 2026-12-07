@@ -155,6 +155,19 @@ if ($LASTEXITCODE -ne 0) {
   Fail ("Couldn't install the Python packages. onnxruntime may not support this Python yet: " +
         "install Python 3.12 (winget install Python.Python.3.12) and run: .\setup.ps1 -Python 'py -3.12'")
 }
+# Make sure onnxruntime really loads (and with -Gpu, offers CUDA). onnxruntime and onnxruntime-gpu share one
+# folder: removing the plain one after both were installed (as an older setup -Gpu left them) deletes files
+# the GPU one needs, and pip then calls it "already satisfied" without repairing it. A reinstall fixes that.
+$OrtCheck = "import onnxruntime as o; p = o.get_available_providers(); o.__version__; " +
+            "import sys; sys.exit(0 if ('CUDAExecutionProvider' in p or not $([int][bool]$Gpu)) else 3)"
+Run { & $VenvPy -c $OrtCheck 2>$null }
+if ($LASTEXITCODE -ne 0) {
+  $pkg = "onnxruntime"; if ($Gpu) { $pkg = "onnxruntime-gpu" }
+  Say "onnxruntime doesn't load as it should - reinstalling $pkg"
+  Run { & $VenvPy -m pip install -q --disable-pip-version-check --force-reinstall --no-deps $pkg }
+  Run { & $VenvPy -c $OrtCheck 2>$null }
+  if ($LASTEXITCODE -ne 0) { Say "Note: onnxruntime still doesn't load as it should - the report at the end says more." }
+}
 
 # --- models -----------------------------------------------------------------------
 $Sums = @{}
@@ -245,6 +258,21 @@ if ($health -and $health.ok) {
   if ($Gpu -and -not $health.gpu) {
     $why = "onnxruntime-gpu couldn't use the graphics card"; if ($health.gpu_note) { $why = $health.gpu_note }
     Write-Host "Not using the NVIDIA graphics card: $why." -ForegroundColor Yellow
+    # what's needed to find out why - to copy into a forum post or issue
+    try {
+      $r = Invoke-RestMethod -Uri "http://127.0.0.1:$Port/gpu" -TimeoutSec 30
+      Say ""
+      Say "---- Graphics card report (copy from here into a forum post if you need help) ----"
+      Say ("Python {0} on {1}" -f $r.python, $r.platform)
+      Say ("Packages: " + (($r.packages.PSObject.Properties | ForEach-Object { "$($_.Name) $(if ($_.Value) { $_.Value } else { '-' })" }) -join ", "))
+      if ($r.onnxruntime.error) { Say "onnxruntime: doesn't load - $($r.onnxruntime.error)" }
+      else { Say "onnxruntime $($r.onnxruntime.version) offers: $($r.onnxruntime.providers -join ', ')" }
+      Say ("Picture model runs on: " + $(if ($r.picture_model_runs_on) { $r.picture_model_runs_on -join ", " } else { "(not loaded)" }))
+      Say ("nvidia-smi: " + $(if ($r.nvidia_smi) { $r.nvidia_smi } else { "not found (is the NVIDIA driver installed?)" }))
+      if ($r.log_tail) { Say "Last lines of face-helper.log:"; $r.log_tail | Select-Object -Last 12 | ForEach-Object { Say "    $_" } }
+      foreach ($a in $r.advice) { Write-Host "-> $a" -ForegroundColor Cyan }
+      Say "---- end of report (also at http://127.0.0.1:$Port/gpu) ----"
+    } catch { Say "(The details are at http://127.0.0.1:$Port/gpu)" }
   }
 } else {
   Write-Host "Installed in $Dest, but it didn't answer on http://127.0.0.1:$Port/health yet." -ForegroundColor Yellow

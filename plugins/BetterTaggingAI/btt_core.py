@@ -13704,6 +13704,18 @@ def run_diagnose(stash, plugin_dir):
     try:
         health = _get_json(ai["face_url"] + "/health")
         out.append(_check("Face helper", "Face helper is reachable", "ok", f"{ai['face_url']} answers."))
+        if health.get("onnxruntime_error"):
+            # (e.g. onnxruntime-gpu damaged when the plain onnxruntime that shared its folder was removed)
+            out.append(_check("Face helper", "onnxruntime loads", "fail",
+                              f"It doesn't ({health['onnxruntime_error']}), so the picture models can't run.",
+                              f"Run the setup again ({helpme['setup']}, with -Gpu / --gpu for an NVIDIA card): it reinstalls it. "
+                              f"Details: {ai['face_url']}/gpu"))
+        if health.get("gpu_report"):
+            on, note = health.get("gpu"), health.get("gpu_note") or ""
+            out.append(_check("Face helper", "Graphics card", "ok" if on else ("warn" if note else "info"),
+                              "The picture models run on the NVIDIA card." if on else
+                              (note if note else "The picture models run on the processor (no NVIDIA card set up - that's fine)."),
+                              f"Why it is or isn't used: {ai['face_url']}/gpu" if note else ""))
         parts = [("embed", "Picture fingerprints (CLIP)", "look-alike tags, galleries and suggestions"),
                  ("body", "Body-part detector (NudeNet)", "body tags"),
                  ("match", "Face matching", "the Review page's faces"),

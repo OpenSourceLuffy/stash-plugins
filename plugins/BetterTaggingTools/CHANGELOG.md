@@ -4,6 +4,11 @@ Newest first. Versions are what Stash shows under Settings → Plugins. Better O
 [Better Organizing AI Add-on](../BetterTaggingAI) share their code (`btt_core.py`), so some versions
 only bring the other plugin's changes.
 
+## 2.6.1 (2026-12-07)
+
+- No changes to this plugin: it shares its code with the AI add-on, whose 1.9.2 improves the face
+  helper's checks on its setup page.
+
 ## 2.6.0 (2026-12-07)
 
 - **Fixed: two tasks didn't follow the layout of the others in Settings → Tasks.** "Naming: rename

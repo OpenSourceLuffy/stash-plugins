@@ -563,6 +563,8 @@ Invoke-WebRequest http://127.0.0.1:11535/health -UseBasicParsing | Select-Object
 - **NVIDIA graphics card:** install `onnxruntime-gpu[cuda,cudnn]` instead of `onnxruntime` (uninstall
   `onnxruntime` first if it's there) and the picture models run on the card;
   `http://127.0.0.1:11535/health` shows `"gpu": true`, or `"gpu": false` with a `gpu_note` saying why not.
+  `http://127.0.0.1:11535/gpu` shows the details (packages, what onnxruntime offers, the NVIDIA driver, the
+  log's last lines and what to do) - setup with `-Gpu` prints it when the card isn't used.
 - To start it at login, put a shortcut in your Startup folder (`Win + R`, `shell:startup`) whose
   target is the command from step 5: `"<dest>\venv\Scripts\pythonw.exe" "<dest>\face_helper.py"`.
 - With Stash running natively (not in Docker), the add-on looks for Ollama at

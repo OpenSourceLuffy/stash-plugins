@@ -66,6 +66,8 @@ zoo); CLIP ViT-B/32 (OpenAI, MIT licence) the picture fingerprints.
     POST /apple  {"images": [...], "facts": true}
       -> {"results": [{"score": -1..1, "utility": bool, "labels": [["beach", 0.9], ...]}, ...]}
          Apple's aesthetics score and picture labels in one go
+    GET /gpu     -> why the graphics card is or isn't used: packages, onnxruntime's providers, nvidia-smi,
+                    the log's last lines and advice (setup -Gpu prints it when the card isn't used)
     GET /health  -> {"ok": true, "embed": true/false, "body": true/false, "match": true, "knn": true, "cluster": true,
                      "ocr": true/false, "apple": true/false}
 
@@ -140,6 +142,23 @@ def _load_cuda(ort):
 
 
 _gpu_state = {"on": None, "note": ""}  # (None: still finding out)
+_ort = {}  # onnxruntime, once looked at: {"mod": module} or {"error": why it doesn't load}
+
+
+def _onnxruntime():
+    """onnxruntime (the picture fingerprints, search by description and body tags run in it), or None if it
+    doesn't load - then _ort["error"] says why. A damaged install (e.g. onnxruntime-gpu after the plain
+    onnxruntime that shared its folder was removed) imports without its insides, so that counts too."""
+    if not _ort:
+        try:
+            import onnxruntime as ort
+            ort.get_available_providers()  # (a damaged one fails here or on __version__)
+            ort.__version__
+            _ort["mod"] = ort
+        except Exception as e:
+            _ort["error"] = f"{type(e).__name__}: {e}"
+            print(f"onnxruntime doesn't load ({_ort['error']}) - the picture models can't run. Run setup again.", flush=True)
+    return _ort.get("mod")
 
 
 def _gpu():
@@ -153,17 +172,80 @@ def _gpu():
     return on, _gpu_state["note"], False
 
 
+def _pkg_version(name):
+    try:
+        import importlib.metadata as md
+        return md.version(name)
+    except Exception:
+        return None
+
+
+def gpu_report():
+    """GET /gpu: everything needed to see why the graphics card isn't used, for a bug report."""
+    import platform
+    import shutil
+    import subprocess
+    r = {"python": sys.version.split()[0], "platform": platform.platform(), "helper": os.path.abspath(__file__)}
+    r["packages"] = {p: _pkg_version(p) for p in ("onnxruntime", "onnxruntime-gpu", "onnxruntime-directml",
+                                                 "nvidia-cuda-runtime", "nvidia-cudnn-cu13", "nvidia-cublas")}
+    ort = _onnxruntime()
+    r["onnxruntime"] = ({"version": ort.__version__, "from": os.path.dirname(getattr(ort, "__file__", "") or ""),
+                         "providers": ort.get_available_providers()} if ort else {"error": _ort.get("error")})
+    on, note, checking = _gpu()
+    r.update(gpu=on, gpu_note=note, gpu_checking=checking)
+    r["picture_model_runs_on"] = _clip.get_providers() if _clip else None
+    smi = shutil.which("nvidia-smi")
+    if smi:
+        try:
+            out = subprocess.run([smi, "--query-gpu=name,driver_version,memory.total", "--format=csv,noheader"],
+                                 capture_output=True, text=True, timeout=15)
+            r["nvidia_smi"] = (out.stdout or out.stderr).strip()
+        except Exception as e:
+            r["nvidia_smi"] = f"failed: {e}"
+    else:
+        r["nvidia_smi"] = None
+    log = os.path.join(os.path.dirname(os.path.abspath(__file__)), "face-helper.log")
+    try:
+        with open(log, encoding="utf-8", errors="replace") as f:
+            lines = [ln.rstrip() for ln in f.readlines() if ln.strip() and "[ WARN:" not in ln]  # (OpenCV's chatter)
+        start = max((i for i, ln in enumerate(lines) if ln.startswith("Face helper listening on")), default=0)
+        r["log_tail"] = lines[start:][-20:]  # (this run's only)
+    except OSError:
+        r["log_tail"] = None
+    advice = []
+    pk = r["packages"]
+    if pk["onnxruntime"] and pk["onnxruntime-gpu"]:
+        advice.append("Both onnxruntime and onnxruntime-gpu are installed: the processor-only one wins. Run setup again with -Gpu / --gpu.")
+    if not ort and pk["onnxruntime-gpu"]:
+        advice.append("onnxruntime-gpu is installed but damaged (it doesn't load). Run setup again with -Gpu / --gpu - it reinstalls it.")
+    elif not ort:
+        advice.append("onnxruntime doesn't load. Run setup again.")
+    if ort and not pk["onnxruntime-gpu"]:
+        advice.append("Only the processor version of onnxruntime is installed. For an NVIDIA card, run setup with -Gpu / --gpu.")
+    if pk["onnxruntime-gpu"] and not smi:
+        advice.append("nvidia-smi wasn't found: is the NVIDIA driver installed? (Get it from nvidia.com.)")
+    if ort and "CUDAExecutionProvider" in ort.get_available_providers() and on is False and _clip:
+        advice.append("CUDA is there but couldn't start: update the NVIDIA driver (CUDA 13 needs a recent one); log_tail shows onnxruntime's reason.")
+    if on:
+        advice.append("All good: the picture models run on the NVIDIA card.")
+    r["advice"] = advice
+    return r
+
+
 def _check_gpu():
     """Background, at the start: load the picture model and see what it runs on. Only the picture
     fingerprints (CLIP) and body detector use the card - finding and matching faces runs in OpenCV, on
     the processor, either way."""
-    try:
-        import onnxruntime as ort
-        cuda = "CUDAExecutionProvider" in ort.get_available_providers()
-    except Exception:
-        cuda = False
-    if not cuda:
-        _gpu_state.update(on=False, note="")
+    ort = _onnxruntime()
+    if ort is None:
+        _gpu_state.update(on=False, note=f"onnxruntime doesn't load ({_ort['error']}), so the picture models can't run at all - "
+                                         "run setup again (with -Gpu / --gpu for the graphics card); details at /gpu")
+        return
+    if "CUDAExecutionProvider" not in ort.get_available_providers():
+        gpu_pkg = _pkg_version("onnxruntime-gpu")
+        _gpu_state.update(on=False, note=(
+            "onnxruntime-gpu is installed, but the onnxruntime that loads has no CUDA (the plain onnxruntime is "
+            "probably installed too and wins) - run setup again with -Gpu / --gpu; details at /gpu") if gpu_pkg else "")
         return
     sess = clip_session()
     if sess is None:
@@ -605,10 +687,14 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         if self.path == "/health":
-            self._send(200, {"ok": True, "embed": os.path.exists(CLIP_MODEL), "body": os.path.exists(BODY_MODEL),
+            ort_ok = _onnxruntime() is not None  # (the picture models need it: a damaged one means they don't work)
+            self._send(200, {"ok": True, "embed": ort_ok and os.path.exists(CLIP_MODEL), "body": ort_ok and os.path.exists(BODY_MODEL),
                              "match": True, "knn": True, "knn_stored": True, "cluster": True, "cluster_fast": True, "ocr": HAVE_OCR, "apple": HAVE_OCR, "shotcrop": True,
-                             "text": os.path.exists(CLIP_TEXT_MODEL) and os.path.exists(CLIP_TOKENIZER),
-                             **dict(zip(("gpu", "gpu_note", "gpu_checking"), _gpu()))})
+                             "text": ort_ok and os.path.exists(CLIP_TEXT_MODEL) and os.path.exists(CLIP_TOKENIZER),
+                             **({} if ort_ok else {"onnxruntime_error": _ort.get("error")}),
+                             **dict(zip(("gpu", "gpu_note", "gpu_checking"), _gpu())), "gpu_report": True})
+        elif self.path == "/gpu":
+            self._send(200, gpu_report())
         else:
             self._send(404, {"error": "not found"})
 
