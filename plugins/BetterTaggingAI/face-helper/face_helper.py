@@ -27,6 +27,11 @@ zoo); CLIP ViT-B/32 (OpenAI, MIT licence) the picture fingerprints.
     POST /knn    {"vectors": ["<base64 int8 picture fingerprint>", ...], "base": [indexes], "k": 20}
       -> {"results": [[[base index, dot], ...], ...]}: for every vector, the k
          most alike of the base ones (dot product of the raw numbers, itself left out)
+    POST /knn_put {"name": "looks", "version": "...", "vectors": [...], "append": false}
+      -> {"ok": true, "count": n}: keeps a big library's fingerprints here (sent once, in pieces), so
+         /knn_stored can compare them a range at a time without sending them again
+    POST /knn_stored {"name": "looks", "version": "...", "lo": 0, "hi": 5000, "base": [indexes], "k": 20}
+      -> {"results": [...]} as /knn for the kept vectors lo..hi-1 (or {"missing": true}: send them again)
     POST /cluster {"faces": ["<q8>", ...], "threshold": 0.45, "dim": 128, "center": false}
                  (dim 512 + center for picture fingerprints)
       -> {"results": [[group number, likeness to the group], ...]}: the same
@@ -107,19 +112,51 @@ _detector = cv2.FaceDetectorYN.create(DETECTOR, "", (320, 320), 0.8, 0.3, 5000)
 _recognizer = cv2.FaceRecognizerSF.create(RECOGNIZER, "")
 
 
+_cuda_loaded = False
+
+
+def _load_cuda(ort):
+    """onnxruntime-gpu 1.21+ can load CUDA and cuDNN from their pip packages
+    (setup's -Gpu / --gpu installs onnxruntime-gpu[cuda,cudnn]), so they
+    needn't be installed separately: done once, before the first model."""
+    global _cuda_loaded
+    if _cuda_loaded:
+        return
+    _cuda_loaded = True
+    if "CUDAExecutionProvider" in ort.get_available_providers() and hasattr(ort, "preload_dlls"):
+        try:
+            ort.preload_dlls()
+        except Exception as e:
+            print(f"Couldn't load CUDA's libraries from Python's packages: {e}", flush=True)
+
+
 def _gpu():
-    """Whether the models can run on an NVIDIA graphics card (shown in /health)."""
+    """Whether the picture models really run on an NVIDIA graphics card (shown
+    in /health), and if not although onnxruntime-gpu is there, why: (on, note).
+    Only the picture fingerprints (CLIP) and body detector use it - finding
+    and matching faces runs in OpenCV, on the processor, either way."""
     try:
         import onnxruntime as ort
-        return "CUDAExecutionProvider" in ort.get_available_providers()
     except Exception:
-        return False
+        return False, ""
+    if "CUDAExecutionProvider" not in ort.get_available_providers():
+        return False, ""
+    sess = clip_session()
+    if sess is None:
+        return False, "the graphics card is only used for picture fingerprints, and the CLIP model isn't installed"
+    if sess.get_providers()[:1] == ["CUDAExecutionProvider"]:
+        return True, ""
+    return False, ("onnxruntime-gpu is installed but couldn't start CUDA, so the models run on the processor: "
+                   "update the NVIDIA driver, and run setup again with -Gpu (Windows) or --gpu (Linux) - it installs "
+                   "CUDA and cuDNN too; "
+                   "the face helper's console shows onnxruntime's reason")
 
 
 def _providers(ort):
     """Where the ONNX models run: an NVIDIA graphics card (CUDA) when this
     onnxruntime can use one (onnxruntime-gpu), else the CPU. With thanks to
     scruffware, who added CUDA in their fork."""
+    _load_cuda(ort)
     have = set(ort.get_available_providers())
     return [p for p in ("CUDAExecutionProvider", "CPUExecutionProvider") if p in have] or ["CPUExecutionProvider"]
 
@@ -406,6 +443,62 @@ def nearest(vectors, base, k):
     return out
 
 
+# A big library's picture fingerprints for /knn_stored, kept as they came (int8): 400,000 take 200 MB
+_knn_kept = {}
+
+
+def knn_put(name, version, vectors, append=False):
+    m = (np.frombuffer(b"".join(base64.b64decode(v) for v in vectors), dtype=np.int8).reshape(len(vectors), -1)
+         if vectors else np.zeros((0, 512), np.int8))
+    old = _knn_kept.get(name)
+    if append and old and old[0] == version:
+        m = np.concatenate([old[1], m])
+    _knn_kept.clear()  # (one at a time: an older one is no longer wanted)
+    _knn_kept[name] = (version, m)
+    return {"ok": True, "count": len(m)}
+
+
+def knn_stored(name, version, lo, hi, base, k, q_rows=1024, b_cols=32768):
+    """/knn for kept vectors lo..hi-1 against the kept base ones. The base is
+    gone through in slices, keeping each vector's best k so far, so memory
+    stays small however big the library."""
+    kept = _knn_kept.get(name)
+    if not kept or kept[0] != version:
+        return {"missing": True}
+    M = kept[1]
+    lo, hi = max(0, int(lo)), min(len(M), int(hi))
+    base = np.asarray(base, dtype=np.int64)
+    if hi <= lo or not len(base):
+        return {"results": [[] for _ in range(max(0, hi - lo))]}
+    k = max(1, min(int(k), len(base)))
+    Q = M[lo:hi].astype(np.float32)
+    col = np.full(len(M), -1, np.int64)
+    col[base] = np.arange(len(base))
+    own = col[lo:hi]  # each vector's own column in the base (-1: not in it)
+    best_v = np.full((len(Q), k), -np.inf, np.float32)
+    best_i = np.zeros((len(Q), k), np.int64)
+    for c0 in range(0, len(base), b_cols):
+        B = M[base[c0:c0 + b_cols]].astype(np.float32)
+        for q0 in range(0, len(Q), q_rows):
+            S = Q[q0:q0 + q_rows] @ B.T
+            mine = own[q0:q0 + q_rows] - c0
+            rows = np.nonzero((mine >= 0) & (mine < S.shape[1]))[0]
+            S[rows, mine[rows]] = -np.inf  # (itself left out)
+            kk = min(k, S.shape[1])
+            top = np.argpartition(-S, kk - 1, axis=1)[:, :kk] if kk < S.shape[1] else \
+                np.broadcast_to(np.arange(S.shape[1]), S.shape)
+            all_v = np.concatenate([best_v[q0:q0 + q_rows], np.take_along_axis(S, top, 1)], 1)
+            all_i = np.concatenate([best_i[q0:q0 + q_rows], top + c0], 1)
+            pick = np.argpartition(-all_v, k - 1, axis=1)[:, :k]
+            best_v[q0:q0 + q_rows] = np.take_along_axis(all_v, pick, 1)
+            best_i[q0:q0 + q_rows] = np.take_along_axis(all_i, pick, 1)
+    out = []
+    for r in range(len(Q)):
+        order = np.argsort(-best_v[r])
+        out.append([[int(base[best_i[r, j]]), int(round(float(best_v[r, j])))] for j in order if np.isfinite(best_v[r, j])])
+    return {"results": out}
+
+
 def cluster_faces(faces, threshold, dim=128, center=False, batch=256):
     """Group faces of the same person (or pictures that look alike): each
     joins the most alike group (the average of its members) if it's at least
@@ -479,14 +572,14 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path == "/health":
             self._send(200, {"ok": True, "embed": os.path.exists(CLIP_MODEL), "body": os.path.exists(BODY_MODEL),
-                             "match": True, "knn": True, "cluster": True, "cluster_fast": True, "ocr": HAVE_OCR, "apple": HAVE_OCR, "shotcrop": True,
+                             "match": True, "knn": True, "knn_stored": True, "cluster": True, "cluster_fast": True, "ocr": HAVE_OCR, "apple": HAVE_OCR, "shotcrop": True,
                              "text": os.path.exists(CLIP_TEXT_MODEL) and os.path.exists(CLIP_TOKENIZER),
-                             "gpu": _gpu()})
+                             **dict(zip(("gpu", "gpu_note"), _gpu()))})
         else:
             self._send(404, {"error": "not found"})
 
     def do_POST(self):
-        if self.path not in ("/faces", "/embed", "/body", "/match", "/knn", "/cluster", "/ocr", "/apple", "/shotcrop", "/text", "/index", "/search"):
+        if self.path not in ("/faces", "/embed", "/body", "/match", "/knn", "/knn_put", "/knn_stored", "/cluster", "/ocr", "/apple", "/shotcrop", "/text", "/index", "/search"):
             return self._send(404, {"error": "not found"})
         length = int(self.headers.get("Content-Length") or 0)
         if length <= 0 or length > MAX_BODY:
@@ -509,6 +602,11 @@ class Handler(BaseHTTPRequestHandler):
             if self.path == "/knn":
                 return self._send(200, {"results": nearest(req.get("vectors") or [], req.get("base") or [],
                                                            int(req.get("k") or 20))})
+            if self.path == "/knn_put":
+                return self._send(200, knn_put(req["name"], req["version"], req.get("vectors") or [], bool(req.get("append"))))
+            if self.path == "/knn_stored":
+                return self._send(200, knn_stored(req["name"], req["version"], req.get("lo") or 0, req.get("hi") or 0,
+                                                  req.get("base") or [], int(req.get("k") or 20)))
             if self.path == "/index":
                 return self._send(200, index_put(req["name"], req["version"], req.get("keys") or [], req.get("vectors") or [], req.get("groups"),
                                                  bool(req.get("append"))))

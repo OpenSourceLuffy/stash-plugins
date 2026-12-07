@@ -32,6 +32,11 @@ def main():
     if sys.argv[1:2] == ["--night-runner"]:  # the background process for tonight's run
         c.night_runner_main(sys.argv[2])
         return
+    if sys.argv[1:2] == ["--tag-review"]:  # Review → Tags on a big library, worked out in the background
+        c.PLUGIN_ID = c.AI_ID
+        c._plugin_dir = c.base_dir(sys.argv[2])
+        c.tag_review_job_main(sys.argv[2])
+        return
     if sys.argv[1:2] == ["--night-track"]:  # follows tonight's queued jobs, notes how they went
         c.night_track_main(sys.argv[2], sys.argv[3] if len(sys.argv) > 3 else "night")
         return

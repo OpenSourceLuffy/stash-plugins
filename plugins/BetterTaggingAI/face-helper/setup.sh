@@ -10,6 +10,9 @@
 #                e.g. on a NAS); nothing is downloaded
 #   --listen-all answer other computers too (Stash on another computer): no
 #                SSH tunnel needed; only on a home network you trust
+#   --gpu        Linux with an NVIDIA graphics card: run the picture fingerprints and
+#                body detector on it (onnxruntime-gpu with CUDA and cuDNN; needs a
+#                current NVIDIA driver). Faces are found on the processor either way
 #   --body       (kept for older instructions; NudeNet is always set up now)
 set -e
 HERE="$(cd "$(dirname "$0")" && pwd)"
@@ -25,11 +28,13 @@ if [ -z "$PY" ]; then
 fi
 FROM=""
 LISTEN=""   # --listen-all: answer other computers too (Stash on another computer)
+GPU=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --from) FROM="$2"; shift 2 ;;
     --body) shift ;;
     --listen-all) LISTEN="--host 0.0.0.0"; shift ;;
+    --gpu) GPU=1; shift ;;
     *) echo "Unknown option: $1"; exit 1 ;;
   esac
 done
@@ -58,7 +63,19 @@ check() {
 mkdir -p "$DEST/models"
 cp "$HERE/face_helper.py" "$DEST/"
 "$PY" -m venv "$DEST/venv"
-"$DEST/venv/bin/pip" install -q opencv-python-headless numpy onnxruntime tokenizers || {
+if [ -n "$GPU" ] && [ "$(uname)" = "Darwin" ]; then
+  echo "Note: --gpu is for NVIDIA graphics cards on Linux; a Mac uses the processor."
+  GPU=""
+fi
+# (set up with --gpu before: an update without it keeps the graphics card)
+[ -z "$GPU" ] && "$DEST/venv/bin/pip" show -q onnxruntime-gpu >/dev/null 2>&1 && GPU=1 && echo "Keeping the NVIDIA graphics card set-up from before (onnxruntime-gpu)"
+ORT=onnxruntime
+if [ -n "$GPU" ]; then
+  ORT="onnxruntime-gpu[cuda,cudnn]"
+  # onnxruntime and onnxruntime-gpu are one package inside: with both, the processor-only one wins
+  "$DEST/venv/bin/pip" uninstall -y -q onnxruntime >/dev/null 2>&1 || true
+fi
+"$DEST/venv/bin/pip" install -q opencv-python-headless numpy "$ORT" tokenizers || {
   echo "Couldn't install the Python packages with $("$PY" --version). onnxruntime may not support it yet:"
   echo "install an older Python (e.g. brew install python@3.13) and run: PYTHON=python3.13 sh setup.sh"
   exit 1

@@ -35,7 +35,9 @@
   The port. Default 11535.
 
 .PARAMETER Gpu
-  Use an NVIDIA graphics card (installs onnxruntime-gpu; needs CUDA).
+  Use an NVIDIA graphics card for the picture fingerprints and body detector
+  (installs onnxruntime-gpu with CUDA and cuDNN; needs a current NVIDIA driver).
+  Finding and matching faces runs on the processor either way.
 
 .PARAMETER NoStartup
   Don't start it at sign-in (no Startup shortcut); it's still started now.
@@ -135,7 +137,17 @@ if (-not (Test-Path $VenvPy)) {
   Run { & $PyExe @PyArgs -m venv $Venv }
   if ($LASTEXITCODE -ne 0) { Fail "Couldn't make the Python environment (python -m venv)." }
 }
-$ort = "onnxruntime"; if ($Gpu) { $ort = "onnxruntime-gpu" }
+if (-not $Gpu) {
+  # (set up with -Gpu before: an update without it keeps the graphics card)
+  Run { & $VenvPy -m pip show -q onnxruntime-gpu 2>$null | Out-Null }
+  if ($LASTEXITCODE -eq 0) { $Gpu = $true; Say "Keeping the NVIDIA graphics card set-up from before (onnxruntime-gpu)" }
+}
+$ort = "onnxruntime"; if ($Gpu) { $ort = "onnxruntime-gpu[cuda,cudnn]" }
+if ($Gpu) {
+  # onnxruntime and onnxruntime-gpu are one package inside: with both installed (set up without -Gpu
+  # first), the processor-only one wins and the graphics card is never used
+  Run { & $VenvPy -m pip uninstall -y -q onnxruntime 2>$null | Out-Null }
+}
 Say "Installing the Python packages (OpenCV, numpy, $ort, tokenizers) - a few minutes the first time"
 Run { & $VenvPy -m pip install -q --disable-pip-version-check --upgrade pip 2>$null | Out-Null }
 Run { & $VenvPy -m pip install -q --disable-pip-version-check opencv-python-headless numpy $ort tokenizers }
@@ -222,6 +234,10 @@ if ($health -and $health.ok) {
   if ($health.text) { $what += "search by description" }
   if ($health.gpu) { $what += "NVIDIA graphics card" }
   Write-Host "Face helper installed in $Dest and running on port $Port ($($what -join ', '))." -ForegroundColor Green
+  if ($Gpu -and -not $health.gpu) {
+    $why = "onnxruntime-gpu couldn't use the graphics card"; if ($health.gpu_note) { $why = $health.gpu_note }
+    Write-Host "Not using the NVIDIA graphics card: $why." -ForegroundColor Yellow
+  }
 } else {
   Write-Host "Installed in $Dest, but it didn't answer on http://127.0.0.1:$Port/health yet." -ForegroundColor Yellow
   Say "Start it by hand to see why:  & `"$VenvPy`" `"$(Join-Path $Dest 'face_helper.py')`""
