@@ -4,6 +4,19 @@ Newest first. Versions are what Stash shows under Settings → Plugins. The add-
 (`btt_core.py`) with [Better Organizing Tools](../BetterTaggingTools), so some versions only bring
 that plugin's changes.
 
+## 1.9.1 (2026-12-07)
+
+- **Fixed: on Windows, `setup.ps1 -Gpu` could end with "it didn't answer on /health yet", and the
+  command it then showed failed to paste ("Unexpected token").** Since 1.8.8 the face helper's
+  /health loaded the picture model to see whether the graphics card works - with CUDA and cuDNN that
+  can take a minute, longer than setup waited. The helper now checks the card in the background as soon
+  as it starts, and /health always answers at once (`"gpu_checking": true` while it's still finding
+  out); setup waits for that check with -Gpu and says so. If the helper still doesn't start, setup
+  shows the end of its new log (`face-helper.log` next to it - on Windows it runs without a window, so
+  its errors used to go nowhere) and a start command that works however it's pasted, with the same
+  `-ListenAll` address and port. Run `setup.ps1` again to get it. Thanks to sarcasticnamehere on the
+  Stash forum for the report.
+
 ## 1.9.0 (2026-12-07)
 
 - **New: the Tag pictures page - choose each tag's most typical picture yourself.** Run **Tag
