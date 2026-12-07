@@ -4,6 +4,27 @@ Newest first. Versions are what Stash shows under Settings → Plugins. The add-
 (`btt_core.py`) with [Better Organizing Tools](../BetterTaggingTools), so some versions only bring
 that plugin's changes.
 
+## 1.9.0 (2026-12-07)
+
+- **New: the Tag pictures page - choose each tag's most typical picture yourself.** Run **Tag
+  pictures: review the most typical (opens a page)**: it works out every tag's most typical picture
+  (the same rules as the tasks: never one another tag has) without changing anything. Then open the
+  page from the link under the task, or **Review tag pictures** on the Tags page: each tag's **current
+  picture** sits next to its **most typical** one. Tap the one you want (it gets a ✓) on as many cards
+  as you like, then **Save choices** - or use **Use most typical** / **Keep current** for one at a
+  time. A kept one isn't suggested again, and every change has Undo (the old picture is kept).
+  **Sort** by most or fewest uses, name, no picture yet, best match or best-looking suggestion
+  (remembered on each device). **Pick another…** on a card shows every photo and scene with that tag
+  to choose its picture yourself (on a phone, swipe it down or use Back to close it). **Find again** runs the task in the background and shows how far along it is.
+- **Pictures you set yourself are left alone.** The plugin now notes which tag pictures it picked, so a
+  different picture on a tag - set on the tag's page, or with Use a frame - counts as yours: the page
+  marks it **Set by you**, and "Tag pictures: pick the most typical for every tag" and "replace blurry
+  or dark ones" skip it. It can only tell for pictures changed from now on.
+- Thanks to the Stash forum user who asked for more control over which tags get updated.
+- **One-click install of Better Organizing Tools.** When it isn't installed, the welcome (shown once)
+  and the setup page's "Other plugins" offer an **Install it** button: Stash's own plugin installer
+  fetches it from the same plugin source as the add-on. Nothing is installed without the click.
+
 ## 1.8.9 (2026-12-07)
 
 - **AI markers are added about 8 times faster.** Each AI marker spent ~4 seconds in the add-on's own

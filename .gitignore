@@ -21,6 +21,9 @@ plugins/*/face_items.json
 plugins/*/tag_review_cache.json
 plugins/*/tag_review_not.json
 plugins/*/tag_review_job.json
+plugins/*/tag_picture_review.json
+plugins/*/tag_picture_keep.json
+plugins/*/tag_picture_backup/
 plugins/*/new_perf_cache.json
 plugins/*/new_perf_not.json
 plugins/*/new_perf_ocr.json

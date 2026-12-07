@@ -2031,3 +2031,92 @@ body.mui-light .bta-tour-dot { background: rgba(0,0,0,.2); }
 /* Review → Galleries: a numbered series to combine - the chapters it would make */
 .bta-series-chapters { margin: 4px 0 6px; padding-left: 0; list-style: none; max-height: 9.5em; overflow-y: auto; font-size: .9rem; text-align: left; }
 .bta-series-chapters li { overflow-wrap: anywhere; }
+
+/* Tag pictures page (/ai-tag-pictures): each tag's picture next to its most typical one */
+.bta-tp-page { max-width: 1200px; margin: 0 auto; padding: 12px 16px 40px; }
+.bta-tp-top { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; margin-bottom: 4px; }
+.bta-tp-top h2 { margin: 0; font-size: 1.4rem; }
+.bta-tp-muted { opacity: 0.7; font-size: 0.875rem; }
+.bta-tp-job { margin: 6px 0 10px; }
+.bta-tp-empty { padding: 32px 8px; text-align: center; opacity: 0.8; }
+.bta-tp-bar { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 8px; margin: 10px 0; padding: 8px 0; }
+/* (once you've chosen some: Save choices floats at the bottom, above Modern UI's phone tab bar) */
+.bta-tp-float { position: fixed; right: 16px; bottom: 24px; z-index: 1040; box-shadow: 0 4px 14px rgba(0, 0, 0, 0.3);
+  border-radius: 999px !important; padding: 10px 18px !important; font-weight: 600; }
+@media (max-width: 576px) { .bta-tp-float { bottom: calc(96px + env(safe-area-inset-bottom, 0px)); left: 16px; right: 16px; } }
+.bta-tp-filters, .bta-tp-batch { display: flex; flex-wrap: wrap; gap: 6px; }
+.bta-tp-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(320px, 1fr)); gap: 12px; }
+.bta-tp-card { border-radius: 12px; padding: 10px; background: color-mix(in srgb, currentColor 6%, transparent);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, currentColor 14%, transparent); min-width: 0; }
+.bta-tp-card.is-done { opacity: 0.75; }
+.bta-tp-head { display: flex; align-items: center; flex-wrap: wrap; gap: 4px; margin-bottom: 8px; min-width: 0; }
+.bta-tp-pick { margin: 0 6px 0 0; display: inline-flex; align-items: center; }
+.bta-tp-pick input { width: 18px; height: 18px; }
+.bta-tp-name { font-weight: 600; color: inherit !important; overflow-wrap: anywhere; }
+.bta-tp-badge { margin-left: auto; font-size: 0.75rem; padding: 2px 8px; border-radius: 999px; background: rgba(240, 173, 78, 0.2); }
+.bta-tp-pics { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+.bta-tp-fig { margin: 0; min-width: 0; }
+.bta-tp-fig img, .bta-tp-none { width: 100%; aspect-ratio: 4 / 3; object-fit: cover; border-radius: 8px; display: block;
+  background: color-mix(in srgb, currentColor 8%, transparent); }
+.bta-tp-none { display: flex; align-items: center; justify-content: center; font-size: 0.8rem; opacity: 0.7; }
+.bta-tp-fig figcaption { font-size: 0.75rem; opacity: 0.7; margin-top: 3px; text-align: center; }
+.bta-tp-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-top: 8px; }
+.bta-tp-actions .btn { flex: 1 1 auto; }
+.bta-tp-status { flex: 1 1 auto; font-weight: 600; }
+.bta-tp-error { margin-top: 6px; font-size: 0.8rem; color: var(--danger, #e0564f); }
+.bta-tp-more { text-align: center; margin: 16px 0; }
+.bta-tp-task-link { display: block; margin: -4px 0 12px 16px; font-size: 0.9rem; }
+.bta-tp-tags-btn { margin-left: 6px; }
+@media (max-width: 576px) {
+  .bta-tp-page { padding: 8px 16px 180px; }
+  .bta-tp-grid { grid-template-columns: 1fr; }
+}
+
+/* "Install Better Organizing Tools" (welcome and setup page) */
+.bta-welcome-tools .bta-setup-do { margin-top: 6px; }
+.bta-tools-note { font-size: 0.85rem; opacity: 0.85; }
+.bta-tools-err { color: var(--danger, #e0564f); opacity: 1; }
+/* (tap a picture to choose it: a ✓ and an outline on the chosen one) */
+.bta-tp-tap { position: relative; display: block; width: 100%; padding: 0; border: 0; background: none; border-radius: 8px;
+  cursor: pointer; color: inherit; -webkit-tap-highlight-color: transparent; }
+div.bta-tp-tap { cursor: default; }
+.bta-tp-tap:disabled { cursor: default; }
+.bta-tp-fig.is-on .bta-tp-tap { box-shadow: 0 0 0 3px var(--primary, #3d8bfd); }
+.bta-tp-tick { position: absolute; top: 6px; right: 6px; width: 28px; height: 28px; border-radius: 50%; display: flex;
+  align-items: center; justify-content: center; font-weight: 700; font-size: 16px; line-height: 1; color: #fff;
+  background: var(--primary, #3d8bfd); box-shadow: 0 1px 4px rgba(0, 0, 0, 0.4); }
+.bta-tp-fig.is-on figcaption { opacity: 1; font-weight: 600; }
+.bta-tp-sort { display: flex; align-items: center; gap: 6px; margin: 0; flex: 1 1 100%; }
+.bta-tp-sort span { font-size: 0.875rem; opacity: 0.75; }
+.bta-tp-sort select { width: auto; max-width: 100%; }
+
+/* "Pick another…": every photo and scene with the tag */
+.bta-tp-own { flex: 1 1 100% !important; }
+.bta-tp-modal-back { position: fixed; inset: 0; z-index: 2000; background: rgba(0, 0, 0, 0.55); display: flex; align-items: center; justify-content: center; padding: 16px; }
+/* (the theme paints Stash's dialog body, as for the welcome) */
+.bta-tp-modal { width: min(960px, 100%); padding: 0; overflow: hidden; display: block; border-radius: 14px; box-shadow: 0 10px 40px rgba(0, 0, 0, 0.4); }
+.bta-tp-modal-in { display: flex; flex-direction: column; gap: 10px; padding: 14px 16px; max-height: calc(100vh - 32px); max-height: calc(100dvh - 32px); }
+:where(.bta-tp-modal-in) { background: inherit; }
+.bta-tp-modal-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.bta-tp-modal-head h5 { margin: 0; overflow-wrap: anywhere; }
+.bta-tp-modal-body { overflow-y: auto; min-height: 120px; -webkit-overflow-scrolling: touch; }
+.bta-tp-pickgrid { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 8px; }
+.bta-tp-pickone img { width: 100%; aspect-ratio: 4 / 3; object-fit: cover; border-radius: 8px; display: block;
+  background: color-mix(in srgb, currentColor 8%, transparent); }
+.bta-tp-pickone.is-on { box-shadow: 0 0 0 3px var(--primary, #3d8bfd); }
+.bta-tp-modal-foot { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+@media (max-width: 576px) {
+  .bta-tp-modal-back { padding: 0; align-items: stretch; }
+  .bta-tp-modal { height: 100%; border-radius: 0; }
+  .bta-tp-modal-in { height: 100%; max-height: none; padding: calc(12px + env(safe-area-inset-top, 0px)) 16px calc(12px + env(safe-area-inset-bottom, 0px)); }
+  .bta-tp-pickgrid { grid-template-columns: repeat(3, 1fr); gap: 6px; }
+  .bta-tp-modal-foot .btn { flex: 1 1 100%; }
+}
+/* (phones: a grab handle - swipe the window down to close it) */
+.bta-tp-grab { display: none; }
+@media (max-width: 576px) {
+  .bta-tp-grab { display: block; width: 40px; height: 5px; border-radius: 3px; margin: 0 auto -4px; flex: none;
+    background: color-mix(in srgb, currentColor 30%, transparent); }
+  .bta-tp-modal { will-change: transform; }
+  .bta-tp-modal-body { overscroll-behavior: contain; }
+}

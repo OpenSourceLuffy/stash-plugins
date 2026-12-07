@@ -1,6 +1,6 @@
 name: Better Organizing AI Add-on (local AI)
 description: Local AI for Stash - nothing leaves your computer. Tags scenes and images from your own tag list (checked against the items you've already tagged that look most alike), writes titles, recognises performers' faces, finds a scene's studio from the account in its watermark, adds body tags and hair / eye colour, and tidies up studios and galleries. A Review page to accept or undo suggestions with a swipe, "Ask AI" buttons while editing, and tasks for the whole library or new items. Runs on Ollama and a small local helper, on a Mac or any ordinary computer, with no NVIDIA graphics card or online service needed. An add-on for Better Organizing Tools that also works on its own.
-version: "1.8.9"
+version: "1.9.0"
 url: https://github.com/OpenSourceLuffy/stash-plugins/tree/main/plugins/BetterTaggingAI
 exec:
   - python
@@ -201,16 +201,20 @@ tasks:
     defaultArgs:
       mode: "item_links_preview"
   # --- Pictures ---
+  - name: "Tag pictures: review the most typical (opens a page)"
+    description: "Works out each tag's most typical picture without changing anything. Then choose tag by tag, or many at once, on the Tag pictures page - the link under this task, or the button on the Tags page."
+    defaultArgs:
+      mode: "typical_review"
   - name: "Tag pictures: pick the most typical for tags without one"
     description: "Gives tags without a picture the scene or photo that looks most like the rest of that tag - never one another tag has."
     defaultArgs:
       mode: "typical_missing"
   - name: "Tag pictures: pick the most typical for every tag (replaces yours)"
-    description: "The same for every tag, replacing pictures you chose too. Old pictures can't be brought back - back up first."
+    description: "The same for every tag, replacing earlier picks too - but not pictures you've set yourself since 1.9.0. Old pictures can't be brought back - back up first, or use the review page to choose."
     defaultArgs:
       mode: "typical_all"
   - name: "Tag pictures: replace blurry or dark ones (Mac)"
-    description: "On a Mac: swaps tag pictures Apple scores low (blurry, dark, screenshots) for clearly better ones."
+    description: "On a Mac: swaps tag pictures Apple scores low (blurry, dark, screenshots) for clearly better ones. Pictures you've set yourself stay."
     defaultArgs:
       mode: "better_tag_pictures"
   - name: "Marker pictures: replace blurry, dark or empty ones (Mac)"

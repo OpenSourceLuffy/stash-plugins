@@ -7,7 +7,8 @@ program), so no picture ever leaves it.
 
 It's an add-on for [Better Organizing Tools](../BetterTaggingTools) and works best next to it (it then
 uses that plugin's **Top tags: tags to ignore**, **Naming: special spellings (tags too)** and gallery-name tags), but it also
-works on its own.
+works on its own. If it isn't installed, the welcome and the setup page offer an **Install it** button (Stash's own
+plugin installer, from the same plugin source).
 
 > **Models: what comes with it, and what you can change**
 >
@@ -305,7 +306,17 @@ stopped if cancelled.
   where they're alone), find who's in items without performers, and list performers who may be the
   same person. Confident matches can be added automatically.
 - **Tag pictures**: give tags their most typical scene or photo (from the look-alike fingerprints),
-  never using one picture twice; also from the Tags list (**••• → Most typical picture (AI)**). On a
+  never using one picture twice; also from the Tags list (**••• → Most typical picture (AI)**).
+- **Tag pictures page** (`/ai-tag-pictures`): the task **Tag pictures: review the most typical (opens a
+  page)** works out every tag's most typical picture without changing anything; then open the page
+  (the link under the task in Settings → Tasks, or **Review tag pictures** on the Tags page) to see each
+  tag's **current picture** next to its **most typical** one. Tap the one you want on each card (it gets
+  a ✓), then **Save choices** - or **Use most typical** / **Keep current** for one at a time. A kept one
+  isn't suggested again, and every change can be undone. **Sort** by most or fewest uses, name, tags
+  with no picture yet, best match, or best-looking suggestion (on a Mac). **Pick another…** on a card
+  shows every photo and scene with that tag, to choose its picture yourself. Pictures you set yourself
+  (in Stash, or with Use a frame) are marked **Set by you**, and the "replace" tasks leave them alone -
+  the plugin can tell for pictures changed since 1.9.0. On a
   Mac, Apple's aesthetics score passes over blurry, dark or screenshot-like ones (also for AI marker
   pictures, which take a frame 3 or 6 seconds on, or 2 or 4 seconds before the marker, instead).
 - **Tag pictures: replace blurry or dark ones (Mac)** and **… marker pictures** (on a Mac): go back over
