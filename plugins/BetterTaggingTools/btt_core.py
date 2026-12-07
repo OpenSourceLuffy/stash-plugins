@@ -5187,6 +5187,9 @@ def ai_settings(s):
         # at least this many scenes and images
         "face_only_favs": bool(s.get("faceOnlyFavourites")),
         "face_min_items": max(0, int(float(s.get("faceMinItems") or 0))),
+        # items (and galleries' images) with these tags or their child tags
+        # are left out of face matching: CG art, drawings, look-alike sets
+        "face_skip_tags": [n.strip().lower() for n in (s.get("faceSkipTags") or "").split(",") if n.strip()],
         # new items: quick steps right away, AI model steps once at night
         "nightly": bool(s.get("aiNightly")),
         # the body tags task (items not checked yet) as part of the night run
@@ -9299,11 +9302,50 @@ FACE_ITEM_FIELDS = {
 }
 
 
+_FACE_SKIP = {}
+
+
+def face_skip_keys(stash, cfg):
+    """The items left out of face matching (setting "Faces: skip items with
+    these tags"): {"scene:1", "image:2", ...} - those with one of the tags or
+    a child tag, and the images in galleries that have one."""
+    names = tuple(cfg["ai"].get("face_skip_tags") or ())
+    if not names:
+        return frozenset()
+    if names in _FACE_SKIP:
+        return _FACE_SKIP[names]
+    tags = stash.call("{ findTags(filter: {per_page: -1}) { tags { id name } } }")["findTags"]["tags"]
+    ids = [t["id"] for t in tags if t["name"].strip().lower() in names]
+    missing = set(names) - {t["name"].strip().lower() for t in tags if t["id"] in ids}
+    if missing:
+        log("warning", f"Faces: tags to skip not found: {', '.join(sorted(missing))}")
+    keys = set()
+    if ids:
+        has = {"value": ids, "modifier": "INCLUDES", "depth": -1}
+        keys |= {f"scene:{x['id']}" for x in stash.call(
+            "query($t: HierarchicalMultiCriterionInput) { findScenes(scene_filter: {tags: $t}, filter: {per_page: -1}) "
+            "{ scenes { id } } }", {"t": has})["findScenes"]["scenes"]}
+        keys |= {f"image:{x['id']}" for x in stash.call(
+            "query($t: HierarchicalMultiCriterionInput) { findImages(image_filter: {tags: $t}, filter: {per_page: -1}) "
+            "{ images { id } } }", {"t": has})["findImages"]["images"]}
+        gals = [g["id"] for g in stash.call(
+            "query($t: HierarchicalMultiCriterionInput) { findGalleries(gallery_filter: {tags: $t}, filter: {per_page: -1}) "
+            "{ galleries { id } } }", {"t": has})["findGalleries"]["galleries"]]
+        if gals:
+            keys |= {f"image:{x['id']}" for x in stash.call(
+                "query($g: [ID!]) { findImages(image_filter: {galleries: {value: $g, modifier: INCLUDES}}, filter: {per_page: -1}) "
+                "{ images { id } } }", {"g": gals})["findImages"]["images"]}
+    _FACE_SKIP[names] = frozenset(keys)
+    return _FACE_SKIP[names]
+
+
 class FaceCache:
     """face_items.json, read once; new results are merged back in batches
-    (so a long scan never holds the file locked)."""
+    (so a long scan never holds the file locked). With stash and cfg, the
+    items "Faces: skip items with these tags" covers look like they have no
+    faces (what was found in them stays on disk, for if the tag goes)."""
 
-    def __init__(self, plugin_dir):
+    def __init__(self, plugin_dir, stash=None, cfg=None):
         self.path = os.path.join(plugin_dir, "face_items.json")
         try:
             with open(self.path) as f:
@@ -9311,12 +9353,20 @@ class FaceCache:
         except (OSError, ValueError):
             self.data = {}
         self.new = {}
+        self.skip = face_skip_keys(stash, cfg) if stash is not None and cfg is not None else frozenset()
+        self._hide()
+
+    def _hide(self):
+        for k in self.skip:
+            self.data.pop(k, None)
 
     def groups(self, stash, cfg, kind, item, compute=True):
         """The faces in each picture of the item: [[fingerprint, ...], ...]
         (None if it isn't scanned yet and compute is off). A scene's pictures
         are its frames, then its markers' pictures (add_markers)."""
         key, sig = f"{kind}:{item['id']}", item_path(kind, item)
+        if key in self.skip:
+            return []
         hit = self.new.get(key) or self.data.get(key)
         if hit and hit.get("p") == sig:
             return [[unq8(x) for x in g] for g in hit["f"]]
@@ -9351,7 +9401,7 @@ class FaceCache:
         looked at now."""
         key = f"scene:{scene['id']}"
         entry = self.new.get(key) or self.data.get(key)
-        if not entry or entry.get("p") != item_path("scene", scene):
+        if key in self.skip or not entry or entry.get("p") != item_path("scene", scene):
             return 0  # (its frames first: the face scan)
         n = entry.get("n", len(entry["f"]))
         old = {m[0]: (m[1], entry["f"][n + i]) for i, m in enumerate(entry.get("m") or []) if n + i < len(entry["f"])}
@@ -9402,6 +9452,7 @@ class FaceCache:
         with locked_json(self.path) as data:
             data.update(self.new)
             self.data = dict(data)
+        self._hide()
         self.new = {}
 
 
@@ -9481,7 +9532,7 @@ def run_face_suggest(stash, plugin_dir, kind, item_id):
     item = stash.call(f"query($id: ID!) {{ {query}(id: $id) {{ {FACE_ITEM_FIELDS[kind]} }} }}", {"id": str(item_id)})[query]
     if not item:
         raise RuntimeError(f"{kind} {item_id} not found")
-    cache = FaceCache(plugin_dir)
+    cache = FaceCache(plugin_dir, stash, cfg)
     cands = face_candidates(stash, cfg, index, kind, item, cache)
     cache.save()
     sure = {c["id"] for c in cands if confident(cfg, kind, c, cands)}
@@ -9523,16 +9574,25 @@ def run_face_reject(plugin_dir, performer_id, key):
 
 
 # A very big library's fingerprints don't fit in one request (the face helper takes up to 300 MB; a fingerprint is
-# ~700 bytes as sent): past KNN_PART vectors the comparing is done in pieces - each piece sends part of the base and
-# part of the items, and the pieces' answers are merged. The same answer as one request, from any face helper.
+# ~700 bytes as sent): past KNN_PART vectors they're sent to the face helper once, in pieces, and kept there, then
+# compared a range at a time (/knn_stored, face helper 1.8.8+). An older face helper gets the 1.8.6 way: each piece
+# sends part of the base and part of the items again, and the pieces' answers are merged - the same answer, but the
+# work grows with the square of the library (45 minutes and more for 400,000 pictures).
 KNN_PART = 120000
+KNN_STORED_PAIRS = 1_500_000_000  # pictures x base compared per /knn_stored request (some seconds each)
 
 
-def look_knn(cfg, vectors, base, k=LOOK_K):
-    """The face helper's /knn: each vector's k most alike base vectors (leaving the vector itself out)."""
+def look_knn(cfg, vectors, base, k=LOOK_K, progress_cb=None):
+    """The face helper's /knn: each vector's k most alike base vectors (leaving the vector itself out).
+    progress_cb(share done), for a big library."""
     if len(vectors) <= KNN_PART:
         return _knn_call(cfg, vectors, base, k)
     base = list(base)
+    got = _knn_stored(cfg, vectors, base, k, progress_cb)
+    if got is not None:
+        return got
+    log("info", "The face helper is from before 1.8.8, so comparing this many pictures is slow - update it: "
+        "run face-helper/setup.sh again (or copy face-helper/face_helper.py over the running one and restart it).")
     half = KNN_PART // 2
     merged = [{} for _ in vectors]   # item -> {base item: likeness}
     for b0 in range(0, len(base), half):
@@ -9547,6 +9607,52 @@ def look_knn(cfg, vectors, base, k=LOOK_K):
                     if part_base[j] != i:
                         merged[i][part_base[j]] = dot
     return [[[j, dot] for j, dot in sorted(m.items(), key=lambda x: -x[1])[:k]] for m in merged]
+
+
+def _knn_post(cfg, path, body):
+    """A /knn_put or /knn_stored request; None if the face helper doesn't have it (older than 1.8.8)."""
+    req = urllib.request.Request(cfg["ai"]["face_url"] + path, data=json.dumps(body).encode(), headers={"Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=900) as resp:
+            return json.loads(resp.read())
+    except urllib.error.HTTPError as e:
+        if e.code == 404:
+            return None
+        raise RuntimeError(f"the face helper couldn't compare pictures ({e.code})")
+    except urllib.error.URLError as e:
+        raise RuntimeError(f"can't reach the face helper at {cfg['ai']['face_url']} ({getattr(e, 'reason', e)})")
+
+
+def _knn_stored(cfg, vectors, base, k, progress_cb=None):
+    """look_knn for a big library: the vectors go to the face helper once (in pieces) and are compared there a
+    range at a time. None if the face helper can't keep them."""
+    name, version = "looks", f"{len(vectors)}-{int(time.time())}-{os.getpid()}"
+
+    def send():
+        for at in range(0, len(vectors), KNN_PART):
+            got = _knn_post(cfg, "/knn_put", {"name": name, "version": version, "vectors": vectors[at:at + KNN_PART], "append": at > 0})
+            if got is None:
+                return False
+            if got.get("count") != min(len(vectors), at + KNN_PART):
+                raise RuntimeError("the face helper lost the pictures it was sent (did it restart?) - try again")
+        return True
+
+    if not send():
+        return None
+    step = max(500, KNN_STORED_PAIRS // max(len(base), 1))
+    out = []
+    for lo in range(0, len(vectors), step):
+        ask = {"name": name, "version": version, "lo": lo, "hi": lo + step, "base": base, "k": k}
+        got = _knn_post(cfg, "/knn_stored", ask) or {"missing": True}
+        if got.get("missing"):  # (the face helper restarted, or something else replaced them: once more)
+            send()
+            got = _knn_post(cfg, "/knn_stored", ask) or {}
+            if "results" not in got:
+                raise RuntimeError("the face helper keeps losing the pictures it was sent - is it restarting?")
+        out += got["results"]
+        if progress_cb:
+            progress_cb(min(1.0, (lo + step) / len(vectors)))
+    return out
 
 
 def _knn_call(cfg, vectors, base, k):
@@ -9599,24 +9705,30 @@ def run_tag_review_answer(plugin_dir, key, tag_id, no=True):
     return True
 
 
-def _tag_review_candidates(stash, cfg, plugin_dir, excluded, fresh=False):
-    """Every confident look-alike tag (LOOK_SURE+) for every fingerprinted
-    item, whatever it has now: [[key, tag id, score, look-alikes with it]].
-    The comparing is done by the face helper; kept for 15 minutes."""
-    path = os.path.join(plugin_dir, "tag_review_cache.json")
-    if not fresh:
-        with contextlib.suppress(OSError, ValueError, KeyError):
-            with open(path) as f:
-                saved = json.load(f)
-            if time.time() - saved.get("at", 0) < TAG_REVIEW_CACHE_SECONDS:
-                return saved["found"], saved["names"]
+# Tag review on a big library (more fingerprints than KNN_PART) takes minutes, too long to wait for on the page:
+# it's worked out in the background (better_tagging_ai.py --tag-review), the page shows how far along it is, and the
+# result is kept until the look-alike scan changes (a small library's for 15 minutes, as it's quick to redo).
+LOOK_FILE_BYTES = 800  # look_items.json per fingerprint, about: how big the library is, without reading it
+
+
+class Working(Exception):
+    """Tag review is being worked out in the background: progress 0-1, and the last result if there is one."""
+
+    def __init__(self, progress, stale=None):
+        super().__init__("working")
+        self.progress, self.stale = progress, stale
+
+
+def _tag_review_compute(stash, cfg, plugin_dir, excluded, progress_cb=None):
+    """Every confident look-alike tag (LOOK_SURE+) for every fingerprinted item, whatever it has now:
+    ([[key, tag id, score, look-alikes with it]], tag names, how many items). The comparing is done by the face helper."""
     looks = LookIndex(stash, cfg, plugin_dir, excluded)
     if not looks.ready():
         raise NotReady('not enough look-alikes yet - run "Tags: scan scenes and images for look-alikes (do this first)" first')
     keys = [k for k, ent in looks.cache.data.items() if ent.get("e")]
     pos = {k: i for i, k in enumerate(keys)}
     rows = {pos[r[0]]: r for r in looks.rows if r[0] in pos}
-    nn = look_knn(cfg, [looks.cache.data[k]["e"] for k in keys], sorted(rows), LOOK_K)
+    nn = look_knn(cfg, [looks.cache.data[k]["e"] for k in keys], sorted(rows), LOOK_K, progress_cb)
     found = []
     for key, near in zip(keys, nn):
         if not near:
@@ -9633,12 +9745,101 @@ def _tag_review_candidates(stash, cfg, plugin_dir, excluded, fresh=False):
             sc = w / total
             if sc >= LOOK_SURE and t in looks.names and t not in looks.rejected:
                 found.append([key, t, round(sc, 3), count[t]])
-    names = looks.names
+    return found, looks.names, len(keys)
+
+
+def _tag_review_save(plugin_dir, found, names, n, sig, secs):
+    path = os.path.join(plugin_dir, "tag_review_cache.json")
     tmp = f"{path}.{os.getpid()}.tmp"  # (two requests at once mustn't share it)
     with open(tmp, "w") as f:
-        json.dump({"at": time.time(), "found": found, "names": names}, f)
+        json.dump({"at": time.time(), "found": found, "names": names, "n": n, "big": n > KNN_PART,
+                   "sig": sig, "secs": round(secs)}, f)
     _replace(tmp, path)
-    return found, names
+
+
+def _tag_review_job_path(plugin_dir):
+    return os.path.join(plugin_dir, "tag_review_job.json")
+
+
+def _tag_review_start(stash, plugin_dir):
+    """Start the background tag review (unless it's running): how far along it is, 0-1."""
+    with locked_json(_tag_review_job_path(plugin_dir)) as job:
+        pid = job.get("pid") or 0
+        if (pid > 0 and pid_running(pid, "--tag-review")) or (pid < 0 and time.time() - job.get("started", 0) < 60):
+            return job.get("progress") or 0.0
+        job.clear()
+        job.update(conn=stash.conn, started=time.time(), progress=0.0, pid=-1, error=None)
+    proc = _spawn_self(plugin_dir, "--tag-review")
+    with locked_json(_tag_review_job_path(plugin_dir)) as job:
+        if job.get("pid") == -1:
+            job["pid"] = proc.pid
+    return 0.0
+
+
+def tag_review_job_main(plugin_dir):
+    """Background: work out tag review's suggestions for a big library, noting how far along it is."""
+    path = _tag_review_job_path(plugin_dir)
+    with locked_json(path) as job:
+        job["pid"] = os.getpid()
+        conn = job.get("conn") or {}
+    stash = Stash(conn)
+    started, last = time.time(), [0.0]
+
+    def note(**kw):
+        with locked_json(path) as job:
+            job.update(kw)
+
+    def progress_cb(x):
+        if time.time() - last[0] >= 2:
+            last[0] = time.time()
+            note(progress=round(x, 3))
+
+    print(time.strftime("%Y-%m-%d %H:%M:%S"), "tag review: working out suggestions in the background", flush=True)
+    try:
+        cfg = settings(stash, plugin_dir)
+        _, excluded = tag_lookup(stash, cfg, plugin_dir)
+        sig = scans_sig(plugin_dir, "look_items.json")
+        found, names, n = _tag_review_compute(stash, cfg, plugin_dir, excluded, progress_cb)
+        _tag_review_save(plugin_dir, found, names, n, sig, time.time() - started)
+        note(progress=1.0, pid=0, error=None, done=time.time())
+        print(time.strftime("%Y-%m-%d %H:%M:%S"), f"tag review: done - {len(found)} suggestion(s) for {n} picture(s) "
+              f"in {round(time.time() - started)} s", flush=True)
+    except Exception as e:
+        note(pid=0, error=str(e), done=time.time(), seen=False)
+        print(time.strftime("%Y-%m-%d %H:%M:%S"), f"tag review: failed - {e}", flush=True)
+        import traceback  # noqa: PLC0415
+        traceback.print_exc()
+
+
+def _tag_review_candidates(stash, cfg, plugin_dir, excluded, fresh=False):
+    """Every confident look-alike tag for every fingerprinted item (see _tag_review_compute), kept for 15
+    minutes - or, on a big library, worked out in the background (Working) and kept until the scan changes."""
+    path = os.path.join(plugin_dir, "tag_review_cache.json")
+    saved = None
+    with contextlib.suppress(OSError, ValueError):
+        with open(path) as f:
+            saved = json.load(f)
+    if saved is not None and not ("found" in saved and "names" in saved):
+        saved = None
+    sig = scans_sig(plugin_dir, "look_items.json")
+    if saved and not fresh:
+        if time.time() - saved.get("at", 0) < TAG_REVIEW_CACHE_SECONDS or (saved.get("big") and saved.get("sig") == sig):
+            return saved["found"], saved["names"]
+    n = saved["n"] if saved and saved.get("n") else ((sig[0] or [0])[0] // LOOK_FILE_BYTES)
+    if n <= KNN_PART:  # (seconds: worked out while you wait)
+        started = time.time()
+        found, names, n = _tag_review_compute(stash, cfg, plugin_dir, excluded)
+        _tag_review_save(plugin_dir, found, names, n, sig, time.time() - started)
+        return found, names
+    err = None
+    with contextlib.suppress(OSError, ValueError):
+        with locked_json(_tag_review_job_path(plugin_dir)) as job:
+            if job.get("seen") is False and job.get("error"):
+                err = job["error"]
+                job["seen"] = True  # (said once; the next look starts it again)
+    if err:
+        raise RuntimeError(err)
+    raise Working(_tag_review_start(stash, plugin_dir), (saved["found"], saved["names"]) if saved else None)
 
 
 REVIEW_LOOKS_WEIGHT = 0.3  # how much a photo's aesthetic score moves it up or down Review's suggestions
@@ -9660,7 +9861,17 @@ def run_tag_review(stash, plugin_dir, tag=None, limit=40, skip=(), fresh=False):
         prune_deleted(stash, plugin_dir, every=PRUNE_EVERY)
     cfg = settings(stash, plugin_dir)
     _, excluded = tag_lookup(stash, cfg, plugin_dir)
-    found, names = _tag_review_candidates(stash, cfg, plugin_dir, excluded, fresh)
+    bg_note = ""
+    try:
+        found, names = _tag_review_candidates(stash, cfg, plugin_dir, excluded, fresh)
+    except Working as w:
+        pct = int(w.progress * 100)
+        if not w.stale:
+            return {"items": [], "total": 0, "working": pct,
+                    "note": f"Your library is big, so the suggestions are worked out in the background: {pct}% done. "
+                            "You can leave this page; they're kept until the next look-alike scan."}
+        found, names = w.stale
+        bg_note = f"Updating these suggestions in the background ({pct}% done) - you're seeing the last ones meanwhile."
     have = all_item_tags(stash)
     with locked_tag_review_not(plugin_dir) as nots:
         nots = {k: set(v) for k, v in nots.items()}
@@ -9831,7 +10042,7 @@ def run_tag_review(stash, plugin_dir, tag=None, limit=40, skip=(), fresh=False):
     # the Batch view: how many there are for each tag, biggest first
     per = Counter(t for _, _, _, t, _ in picks)
     groups = [{"id": t, "name": names.get(t, t), "count": c} for t, c in per.most_common()]
-    return {"items": out, "total": len(picks), "groups": groups}
+    return {"items": out, "total": len(picks), "groups": groups, **({"note": bg_note} if bg_note else {})}
 
 
 # --- new performers: the same unknown face in several items --------------
@@ -9994,7 +10205,7 @@ def run_new_performers(stash, plugin_dir, limit=30, skip=(), fresh=False):
             embs = [q8(e) for e in entry.get("embs", [])] + entry.get("tagged", []) + entry.get("conf", [])
             if embs:
                 known[pid] = embs
-        cache = FaceCache(plugin_dir)
+        cache = FaceCache(plugin_dir, stash, cfg)
         if not cache.data:
             raise NotReady('nothing is scanned yet - run "Faces: scan scenes and images" first')
 
@@ -10403,7 +10614,7 @@ def _check_candidates(stash, cfg, plugin_dir, excluded, fresh=False):
     index = load_face_index(plugin_dir)
     known = {pid: known_embs(e) for pid, e in index.items()}
     known = {p: e for p, e in known.items() if e}
-    cache = FaceCache(plugin_dir)
+    cache = FaceCache(plugin_dir, stash, cfg)
     for kind, query, field in (("scene", "findScenes", "scenes"), ("image", "findImages", "images")):
         got = stash.call(f"query($f: {kind.capitalize()}FilterType) {{ {query}({kind}_filter: $f, filter: {{per_page: -1}}) {{ {field} {{ id performers {{ id name }} }} }} }}",
                          {"f": {"performer_count": {"value": 0, "modifier": "GREATER_THAN"}}})[query][field]
@@ -10557,7 +10768,7 @@ def run_face_review(stash, plugin_dir, performer=None, limit=40, skip=(), favour
             known[pid] = embs
     if not known:
         raise NotReady("no performer faces known yet - run \"Faces: learn performers' faces\"")
-    cache = FaceCache(plugin_dir)
+    cache = FaceCache(plugin_dir, stash, cfg)
     if not cache.data:
         raise NotReady('nothing is scanned yet - run "Faces: scan scenes and images" first')
     faces, where = [], []  # where: (item key, picture number)
@@ -10761,7 +10972,7 @@ def run_studio_perf_review(stash, plugin_dir, performer=None, limit=40, skip=())
         embs = [q8(e) for e in entry.get("embs", [])] + entry.get("tagged", []) + entry.get("conf", [])
         if embs:
             known[pid] = [unq8(e) for e in embs]
-    cache = FaceCache(plugin_dir)
+    cache = FaceCache(plugin_dir, stash, settings(stash, plugin_dir))
     out = []
     for kind, x in items:
         if not x.get("studio"):
@@ -10923,7 +11134,7 @@ def run_faces(stash, plugin_dir, kinds, preview=False, limit=None, ids=None):
         log("info", f"Looking for known faces in {len(todo)} item(s) without performers"
             + (" (preview, nothing is saved)" if preview else "" if apply else
                " - only writing suggestions to the log, as \"New items: add confident face matches\" is off"))
-    cache = FaceCache(plugin_dir)
+    cache = FaceCache(plugin_dir, stash, cfg)
     added = found = 0
     for n, (kind, item) in enumerate(todo):
         if ids is None:
@@ -10964,11 +11175,14 @@ def run_face_scan(stash, plugin_dir, kinds=("scene", "image")):
         prune_deleted(stash, plugin_dir, every=0)  # (a scan: always)
     cfg = settings(stash, plugin_dir)
     face_helper(cfg, [])  # fails early if the helper isn't running
-    cache = FaceCache(plugin_dir)
+    cache = FaceCache(plugin_dir, stash, cfg)
     todo = [(k, i) for k in kinds for i in _face_items(stash, k)]
+    skipped = sum(1 for k, i in todo if f"{k}:{i['id']}" in cache.skip)
+    todo = [(k, i) for k, i in todo if f"{k}:{i['id']}" not in cache.skip]
     left = [(k, i) for k, i in todo if cache.groups(stash, cfg, k, i, compute=False) is None]
     log("info", f"Scanning {len(left)} of {len(todo)} scene(s)/image(s) for faces ({len(todo) - len(left)} done before). "
-        "Scenes take a few seconds each, images well under one; you can cancel and run it again to carry on.")
+        "Scenes take a few seconds each, images well under one; you can cancel and run it again to carry on."
+        + (f" {skipped} item(s) with the \"Faces: skip items with these tags\" tags are left out." if skipped else ""))
     faces = 0
     for n, (kind, item) in enumerate(left):
         progress(0.8 * n / max(len(left), 1) if "scene" in kinds else n / max(len(left), 1))
@@ -11009,7 +11223,7 @@ def run_face_learn_tagged(stash, plugin_dir):
     cfg = settings(stash, plugin_dir)
     index = update_face_index(stash, cfg, plugin_dir)
     base = {pid: v["embs"] for pid, v in index.items() if v.get("embs")}
-    cache = FaceCache(plugin_dir)
+    cache = FaceCache(plugin_dir, stash, cfg)
     solo = {"performer_count": {"value": 1, "modifier": "EQUALS"}}
     todo = [(k, i) for k in ("scene", "image") for i in _face_items(stash, k, solo)]
     todo = [(k, i) for k, i in todo if i["performers"] and i["performers"][0]["id"] in base]
@@ -11125,7 +11339,7 @@ def run_face_lookalikes(stash, plugin_dir, performer_id, limit=80):
     if not mine:
         raise NotReady("their face isn't known yet - they need a profile picture with a face in it "
                            "(then run \"Faces: learn performers' faces\")")
-    cache = FaceCache(plugin_dir)
+    cache = FaceCache(plugin_dir, stash, cfg)
     if not cache.data:
         raise NotReady('nothing is scanned yet - run "Faces: scan scenes and images" first')
     have = set((index.get(pid) or {}).get("not", []))  # ones you said aren't them

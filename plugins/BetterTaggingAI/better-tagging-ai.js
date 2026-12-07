@@ -3062,6 +3062,7 @@
 
     const queueOf = React.useRef(null); // which tab (and filter) the cards in the queue are for
     const loadGen = React.useRef(0);    // bumped on a tab switch: a load still running for the last tab is ignored
+    React.useEffect(() => () => { loadGen.current += 1; }, []); // (leaving Review: no more looking again)
     const load = React.useCallback(async (fresh, recompute) => {
       if (loadingMore.current) return;
       loadingMore.current = true;
@@ -3070,6 +3071,12 @@
       try {
         const r = await M.load(only, [...seen.current], recompute);
         if (my !== loadGen.current) return; // (you've moved to another tab since)
+        if (r.working != null && !(r.items || []).length) {
+          // (a big library's suggestions are being worked out in the background: show how far along, look again soon)
+          setState({ loading: true, progress: r.note || `Working out suggestions: ${r.working}% done…` });
+          setTimeout(() => { if (my === loadGen.current) load(true); }, 5000);
+          return;
+        }
         const items = (r.items || []).filter((it) => !seen.current.has(keyOf(it)))
           .map((it) => ({ ...it, picture: here(it.picture, it.kind, it.id) }));
         items.forEach((it) => seen.current.add(keyOf(it)));
@@ -3109,6 +3116,7 @@
       setQueue([]);
       setCounts({ yes: 0, no: 0, skip: 0 });
       setUndo([]);
+      setState({ loading: true }); // (not the last tab's progress line)
       load(true);
     }, [only, tabKey, favOnly]);
 
@@ -3513,7 +3521,7 @@
 
     let bodyEl;
     if (state.loading && !cur) {
-      bodyEl = h("div", { className: "bta-fr-empty" }, M.loading || (tab === "faces" ? "Looking for strong matches…" : "Looking for confident tags…"));
+      bodyEl = h("div", { className: "bta-fr-empty" }, state.progress || M.loading || (tab === "faces" ? "Looking for strong matches…" : "Looking for confident tags…"));
     } else if (state.error && !cur) {
       bodyEl = h("div", { className: "bta-fr-empty" }, "Couldn't load matches: " + state.error,
         h("button", { type: "button", className: "btn btn-secondary btn-sm", onClick: () => load(true) }, "Try again"));

@@ -4,6 +4,39 @@ Newest first. Versions are what Stash shows under Settings → Plugins. The add-
 (`btt_core.py`) with [Better Organizing Tools](../BetterTaggingTools), so some versions only bring
 that plugin's changes.
 
+## 1.8.8 (2026-12-07)
+
+- **Fixed: Review → Tags → Suggested never finished on very big libraries** (it stayed on "Looking
+  for confident tags", with nothing in the log). Since 1.8.6 a library past 120,000 look-alike
+  fingerprints was compared in pieces that each sent the fingerprints again, so the work grew with
+  the square of the library - most of an hour for 400,000 pictures, while the page just waited.
+  Now the fingerprints go to the face helper once and stay there, each is compared with the tagged
+  ones only once (3 times faster at 150,000, and the gap grows with size), and on a big library it's
+  done in the background: the page shows how far along it is ("40% done") and you can leave it. The
+  result is kept until the next look-alike scan, not 15 minutes; after a scan you see the last
+  suggestions while new ones are worked out. Needs the face helper from this version (run
+  `face-helper/setup.sh` or `setup.ps1` again); an older one still works, slowly, as in 1.8.6.
+  Thanks to signifi on the Stash forum for the report.
+- **NVIDIA graphics cards: the face helper's `-Gpu` (Windows) and new `--gpu` (Linux) work on a
+  helper that was first set up without it.** Setup used to add `onnxruntime-gpu` next to the
+  processor-only `onnxruntime` already there, and the two clash, so the card was never used
+  (`/health` said `"gpu": false`). It now removes the other one, installs CUDA and cuDNN through pip
+  (no separate CUDA install - just a current NVIDIA driver), and an update without `-Gpu` keeps the
+  card. `/health`'s `gpu` now says whether the models really run on the card, and `gpu_note` says
+  why not when they don't. The card speeds up the look-alike scan, AI search and body tags; finding
+  and matching faces runs on the processor either way. Thanks to sarcasticnamehere on the Stash
+  forum for the question.
+
+## 1.8.7 (2026-12-07)
+
+- **New setting: "Faces: skip items with these tags"** - for CG art, drawings or anything else that
+  keeps being matched to real performers. Scenes and images with one of these tags (or a child tag),
+  and the images in galleries that have one, are left out of face matching: Might also be in…,
+  Review → Faces, New performers, the Faces tasks, learning from tagged items and the edit page's
+  face suggestions. The face scan skips them too. What was already found in them is kept, so removing
+  the tag brings them back straight away, without scanning again. Thanks to the Stash forum user who
+  asked for it.
+
 ## 1.8.6 (2026-12-03)
 
 - **Fixed: AI search and Review → Tags → Suggested failed on very big libraries** with "the face

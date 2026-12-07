@@ -141,7 +141,9 @@ Tapping a tab goes back to the action you used last there.
 - *Suggested*: tags that 50% or more of the 20 closest look-alikes you've tagged have, and positions
   seen in a scene's video (with the [video model](#positions-in-videos-optional-video-model)), with
   the moments they were seen (tap the picture to jump there). When both point to the same tag it's one
-  card, shown first; otherwise every fifth card is one from the video. Items with 3 tags or fewer
+  card, shown first; otherwise every fifth card is one from the video. On a big library (more than
+  120,000 look-alike fingerprints) they take minutes to work out, so that's done in the background:
+  the page shows how far along it is, and the result is kept until the next look-alike scan. Items with 3 tags or fewer
   also get body tags the body detector was nearly sure of (within 0.08 of what it needs to add one
   itself), marked "just under the body detector's bar"; fewest tags first. Markers come first: when one of a
   scene's markers is suggested the same tag, the card is that marker's ("Tag this marker …?"), since a
@@ -461,6 +463,7 @@ A tiny local program that turns pictures into "fingerprints". From this plugin's
 sh face-helper/setup.sh                      # install and start it
 sh face-helper/setup.sh --from /backup/dir   # the same, with every model from a backup folder
 sh face-helper/setup.sh --listen-all         # answer other computers too (see below)
+sh face-helper/setup.sh --gpu                # Linux with an NVIDIA card: picture models on it (as -Gpu below)
 ```
 
 - **Needs** Python 3.10–3.14 (picked automatically, or `PYTHON=python3.13`) and `curl`. Mac and
@@ -498,7 +501,11 @@ shortcut so it starts when you sign in, then checks it answers. Options:
 
 - `-ListenAll`: listen on the network, not just this PC - for Stash in **Docker Desktop** (then set
   the add-on's face helper address to `http://host.docker.internal:11535`) or on another computer.
-- `-Gpu`: use an NVIDIA graphics card (installs `onnxruntime-gpu`; needs CUDA).
+- `-Gpu`: use an NVIDIA graphics card for the picture fingerprints and body detector. It installs
+  `onnxruntime-gpu` with CUDA and cuDNN (no separate CUDA install; needs a current NVIDIA driver), and
+  removes the processor-only `onnxruntime` if an earlier setup put it there - with both, the card
+  isn't used. Running setup again without `-Gpu` keeps the card. Finding and matching faces runs on
+  the processor either way, so a face scan shows no graphics card use.
 - `-From <folder>`: take every model from a backup instead of downloading.
 - `-Python "py -3.12"`, `-Port 11535`, `-Dest <folder>`, `-NoStartup`.
 
@@ -542,8 +549,9 @@ Invoke-WebRequest http://127.0.0.1:11535/health -UseBasicParsing | Select-Object
 - Step 4 and the `tokenizers` package are only for **Search by description**; they came after the
   steps above were tested, so tell us how they go. Without them, everything else works and Search
   stays hidden.
-- **NVIDIA graphics card:** install `onnxruntime-gpu` instead of `onnxruntime` (with a CUDA setup it
-  supports) and the picture models run on the card; `http://127.0.0.1:11535/health` shows `"gpu": true`.
+- **NVIDIA graphics card:** install `onnxruntime-gpu[cuda,cudnn]` instead of `onnxruntime` (uninstall
+  `onnxruntime` first if it's there) and the picture models run on the card;
+  `http://127.0.0.1:11535/health` shows `"gpu": true`, or `"gpu": false` with a `gpu_note` saying why not.
 - To start it at login, put a shortcut in your Startup folder (`Win + R`, `shell:startup`) whose
   target is the command from step 5: `"<dest>\venv\Scripts\pythonw.exe" "<dest>\face_helper.py"`.
 - With Stash running natively (not in Docker), the add-on looks for Ollama at
@@ -688,6 +696,7 @@ Under **Settings → Plugins → Better Organizing AI Add-on (local AI)**:
 | New items: add confident face matches | Let the Faces tasks (and new scans) add confident matches. |
 | Faces: only favourite performers | Review → Faces and the face tasks only suggest or add favourite performers (faces are still compared with everyone). |
 | Faces: only performers in at least this many scenes and images | The same for performers with at least this many scenes and images together. Empty or 0: everyone. |
+| Faces: skip items with these tags | Tag names, separated by commas (e.g. CG art). Scenes and images with one of these tags or a child tag, and images in galleries with one, are left out of all face matching (Might also be in, Review, the Faces tasks). Remove the tag to bring them back. |
 | Faces: likeness needed to add automatically (%) | Default 50 (images 5 more). |
 | Faces: likeness needed to suggest (%) | Default 36. |
 | Setup: face helper address | Default `http://host.docker.internal:11535`. |
