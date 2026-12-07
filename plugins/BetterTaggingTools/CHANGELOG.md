@@ -4,6 +4,18 @@ Newest first. Versions are what Stash shows under Settings → Plugins. Better O
 [Better Organizing AI Add-on](../BetterTaggingAI) share their code (`btt_core.py`), so some versions
 only bring the other plugin's changes.
 
+## 2.6.0 (2026-12-07)
+
+- **Fixed: two tasks didn't follow the layout of the others in Settings → Tasks.** "Naming: rename
+  account studios to the chosen style" and its preview were added after the tasks were put into
+  groups, so they showed as plain rows between the groups. They're now in **Naming & descriptions**,
+  next to the other naming tasks (the preview with the other previews). Nothing about what they do
+  changed. A check before each release now makes sure every new task lands in a group.
+- **"Tag pictures: give every tag a new one" keeps pictures you set yourself.** The plugin now notes
+  which tag pictures it picked, so a different picture on a tag (set on the tag's page, or with Use a
+  frame) counts as yours and stays. It can only tell for pictures changed from now on. With the AI add-on
+  1.9.0, its new Tag pictures page lets you choose tag by tag.
+
 ## 2.5.4 (2026-12-07)
 
 - No changes to this plugin: it shares its code with the AI add-on, whose 1.8.9 makes AI markers faster.

@@ -89,6 +89,16 @@ def main():
             c.run_night(stash, plugin_dir)
         elif mode in ("typical_preview", "typical_missing", "typical_all"):
             c.run_typical_pictures(stash, plugin_dir, mode.split("_", 1)[1])
+        elif mode == "typical_review":  # task: works out what the Tag pictures page shows
+            c.run_typical_review(stash, plugin_dir)
+        elif mode == "tag_picture_list":
+            print(json.dumps({"output": c.run_tag_picture_list(stash, plugin_dir)}))
+        elif mode == "tag_picture_use":
+            print(json.dumps({"output": c.run_tag_picture_use(stash, plugin_dir, args["tag"], args["where"])}))
+        elif mode == "tag_picture_undo":
+            print(json.dumps({"output": c.run_tag_picture_undo(stash, plugin_dir, args["tag"])}))
+        elif mode == "tag_picture_keep":
+            print(json.dumps({"output": c.run_tag_picture_keep(plugin_dir, args["tag"], args["hash"], bool(args.get("keep", True)))}))
         elif mode == "typical_one":
             # Asked by the Tags list (runPluginOperation)
             print(json.dumps({"output": c.run_typical_picture(stash, plugin_dir, args["tag_id"])}))

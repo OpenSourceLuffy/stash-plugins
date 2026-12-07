@@ -1,6 +1,6 @@
 name: Better Organizing Tools
 description: Tags each performer and studio with the tags used most often in their scenes, images and galleries, and each gallery with its images' most used tags, shows one-click "Suggested tags" and "Title ideas" when editing, adds "Bulk tag" buttons on performer and gallery pages, and can tag a studio's items with the studio's tags. Can also tag every image in a gallery with the gallery's name, give tags without a picture one from your library, keep tag names consistently capitalised, auto tag from file names, fill in dates and titles from file names, and give scenes a studio from the account link in their file name. No AI - for that, add Better Organizing AI (works with or without this plugin).
-version: "2.5.4"
+version: "2.6.0"
 url: https://github.com/OpenSourceLuffy/stash-plugins/tree/main/plugins/BetterTaggingTools
 exec:
   - python
@@ -110,7 +110,7 @@ tasks:
     defaultArgs:
       mode: "uniquepictures"
   - name: "Tag pictures: give every tag a new one (replaces yours)"
-    description: "Gives every tag a different picture, replacing ones you chose too. Old pictures can't be brought back - back up first."
+    description: "Gives every tag a different picture, replacing earlier picks too - but not pictures you've set yourself since 2.6.0. Old pictures can't be brought back - back up first."
     defaultArgs:
       mode: "newpictures"
   # --- Naming & descriptions ---
@@ -122,18 +122,14 @@ tasks:
     description: "Capitalises every tag name the same way (\"dating app\" becomes \"Dating App\"; small words stay lowercase). Capitals are never lowered."
     defaultArgs:
       mode: "titlecase"
-  - name: "Tag descriptions: fill in empty ones"
-    description: "Gives tags without a description one from StashDB, the E-Hentai wiki or Danbooru. Descriptions you wrote are never changed."
-    defaultArgs:
-      mode: "tagdescs"
   - name: "Naming: rename account studios to the chosen style"
     description: "Renames the studios under OnlyFans, Fansly, TikTok, Instagram and Patreon to the \"Naming: account studios\" setting: \"name\" or \"name (OnlyFans)\". One whose new name another studio has is left as it is."
     defaultArgs:
       mode: "account_names"
-  - name: "Naming: preview renaming account studios (no changes)"
-    description: "Writes what \"Naming: rename account studios...\" would rename to the log. Changes nothing."
+  - name: "Tag descriptions: fill in empty ones"
+    description: "Gives tags without a description one from StashDB, the E-Hentai wiki or Danbooru. Descriptions you wrote are never changed."
     defaultArgs:
-      mode: "account_names_preview"
+      mode: "tagdescs"
   - name: "Naming: preview (no changes)"
     description: "Writes what \"Naming: apply...\" would rename to the log. Changes nothing."
     defaultArgs:
@@ -142,6 +138,10 @@ tasks:
     description: "Writes what \"Naming: capitalise tag names\" would rename to the log. Changes nothing."
     defaultArgs:
       mode: "titlecase_preview"
+  - name: "Naming: preview renaming account studios (no changes)"
+    description: "Writes what \"Naming: rename account studios...\" would rename to the log. Changes nothing."
+    defaultArgs:
+      mode: "account_names_preview"
   - name: "Tag descriptions: preview on 30 tags (no changes)"
     description: "Writes the descriptions 30 random tags would get, and where from, to the log. Changes nothing."
     defaultArgs:

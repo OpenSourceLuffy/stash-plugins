@@ -1876,7 +1876,15 @@ def picture_hashes(stash, cache, tags):
                 data, _ = stash.fetch(t["image_path"])
             except Exception:
                 continue
-            entry = {**(entry or {}), "link": t["image_path"], "hash": hashlib.sha1(data).hexdigest()}
+            h = hashlib.sha1(data).hexdigest()
+            new = {**(entry or {}), "link": t["image_path"], "hash": h}
+            # a different picture the plugin didn't pick: you set it (a rename only changes the link)
+            if entry and entry.get("hash") != h:
+                if h == entry.get("ours"):
+                    new.pop("hand", None)
+                else:
+                    new["hand"] = True
+            entry = new
             cache[t["id"]] = entry
         out[t["id"]] = entry["hash"]
     for tid in [k for k in cache if k not in live]:
@@ -1891,6 +1899,7 @@ def picture_hashes(stash, cache, tags):
 PICTURE_NICE = 0.3        # a picked picture needs this; else the next one is tried
 PICTURE_MORE_TRIES = 15   # after one under it, how many more are tried for a better one
 last_pick_quality = []    # the score of the picture give_picture picked last (None: not scored)
+last_pick_where = []      # ...and where it came from (a link, or a video frame {video, at})
 PHOTO_GOOD_ENOUGH = 0.1   # a photo scoring this (not dark, blurry or a screenshot) is used before any scene picture
 _quality_url = []         # the face helper's address, once looked up ("" = no Apple scores)
 
@@ -1991,14 +2000,15 @@ def give_picture(stash, tag, taken, cache, avoid=(), cands=None, keep=None, look
     only a picture Apple scores above this is used (none: nothing). Returns
     (source, False) or None; source is None when the tag already had that
     picture."""
-    best, left = None, None  # the best low-scoring one so far: (score, data, ctype, h, fp, source)
+    best, left = None, None  # the best low-scoring one so far: (score, data, ctype, h, fp, source, where)
     photo = None             # the best low-scoring photo so far (photos beat scene screenshots)
 
     def photo_ok():
         return photo is not None and photo[0] >= PHOTO_GOOD_ENOUGH
 
-    def use(q, data, ctype, h, fp, source):
+    def use(q, data, ctype, h, fp, source, where=None):
         last_pick_quality[:] = [q]
+        last_pick_where[:] = [where]
         if keep and h == keep:
             taken[h] = tag["id"]
             if looks and fp:
@@ -2039,14 +2049,14 @@ def give_picture(stash, tag, taken, cache, avoid=(), cands=None, keep=None, look
         is_photo = is_photo_source(source)
         if q is not None and q < PICTURE_NICE:
             if best is None or q > best[0]:
-                best = (q, data, ctype, h, fp, source)
+                best = (q, data, ctype, h, fp, source, where)
             if is_photo and (photo is None or q > photo[0]):
-                photo = (q, data, ctype, h, fp, source)
+                photo = (q, data, ctype, h, fp, source, where)
             left = PICTURE_MORE_TRIES if left is None else left - 1
             continue
         if not is_photo and photo_ok():
             return use(*photo)  # a decent photo beats a scene screenshot
-        return use(q, data, ctype, h, fp, source)
+        return use(q, data, ctype, h, fp, source, where)
     if photo_ok():
         return use(*photo)
     if best:
@@ -2167,7 +2177,15 @@ def set_picture(stash, tag, data, ctype, h, taken, cache):
         {"i": {"id": tag["id"], "image": uri}},
     )["tagUpdate"]["image_path"]
     taken[h] = tag["id"]
-    cache[tag["id"]] = {**(cache.get(tag["id"]) or {}), "link": link, "hash": h}
+    entry = {**(cache.get(tag["id"]) or {}), "link": link, "hash": h, "ours": h}  # (ours: the plugin picked it)
+    entry.pop("hand", None)
+    cache[tag["id"]] = entry
+
+
+def set_by_hand(cache, tag_id):
+    """Whether a tag's picture was set by you (in Stash, or the "Use a frame" window) rather than picked by
+    the plugin: its picture changed to one the plugin didn't pick. Known for changes since 1.9.0 only."""
+    return bool((cache.get(tag_id) or {}).get("hand"))
 
 
 def run_frame(stash, args):
@@ -2307,7 +2325,7 @@ def run_new_pictures(stash, plugin_dir):
     keep theirs."""
     tags = sorted(all_tags_for_pictures(stash), key=uses)  # rarest first
     log("info", f"Picking new pictures for {len(tags)} tags (rarest first)...")
-    given, kept, nothing = 0, [], 0
+    given, kept, nothing, yours = 0, [], 0, 0
     with locked_picture_hashes(plugin_dir) as cache:
         current = picture_hashes(stash, cache, tags)
         # every tag's current picture stays its own until that tag has moved
@@ -2316,6 +2334,10 @@ def run_new_pictures(stash, plugin_dir):
         looks = TagLooks.maybe(stash, plugin_dir, cache, tags)
         for n, t in enumerate(tags):
             old = current.get(t["id"])
+            if old and set_by_hand(cache, t["id"]):
+                yours += 1  # (a picture you set yourself stays)
+                progress((n + 1) / max(len(tags), 1))
+                continue
             try:
                 result = give_picture(stash, t, taken, cache,
                                       avoid={old} if old else (), looks=looks)
@@ -2333,7 +2355,7 @@ def run_new_pictures(stash, plugin_dir):
             else:
                 nothing += 1
             progress((n + 1) / max(len(tags), 1))
-    log("info", f"Done: gave {given} tag(s) a new picture.")
+    log("info", f"Done: gave {given} tag(s) a new picture." + (f" {yours} kept the picture you set yourself." if yours else ""))
     if kept:
         log("info", f"{len(kept)} tag(s) kept their picture because there's no other unused one: {short_list(kept)}")
     if nothing:
@@ -2395,8 +2417,8 @@ def _better_tag_pictures(stash, plugin_dir, preview, limit, share):
                 if q is None:
                     continue
                 e["q"], e["q_link"] = q, e.get("link")
-            if q >= PICTURE_NICE or e.get("q_tried") == e.get("link"):
-                continue
+            if q >= PICTURE_NICE or e.get("q_tried") == e.get("link") or set_by_hand(cache, t["id"]):
+                continue  # (good enough, nothing better found last time, or you set it yourself)
             low += 1
             old = current[t["id"]]
             real_set = None
@@ -4052,6 +4074,7 @@ def run_typical_pictures(stash, plugin_dir, mode):
     else:
         todo = [t for t in tags if t["id"] in ranked]
     todo.sort(key=uses)  # rarest first: they have the fewest pictures to pick from
+    yours = 0
     few = sum(1 for t in tags if t["id"] not in ranked)
     log("info", f"{len(ranked)} of {len(tags)} tags have a typical look ({few} are on fewer than {TYPICAL_MIN} "
         "fingerprinted items; run the look-alike scan to include newer items).")
@@ -4076,6 +4099,9 @@ def run_typical_pictures(stash, plugin_dir, mode):
         for n, t in enumerate(todo):
             progress(0.5 + 0.5 * (n + 1) / max(len(todo), 1))
             r = ranked.get(t["id"])
+            if mode == "all" and hashes.get(t["id"]) and set_by_hand(cache, t["id"]):
+                yours += 1  # (a picture you set yourself stays)
+                continue
             try:
                 old = hashes.get(t["id"])
                 if mode == "missing":
@@ -4107,7 +4133,8 @@ def run_typical_pictures(stash, plugin_dir, mode):
                 stuck.append(t["name"])
             else:
                 nothing.append(t["name"])
-    log("info", f"Done: gave {given} tag(s) their most typical picture" + (f"; {kept} already had it (or nothing better of their own)." if kept else "."))
+    log("info", f"Done: gave {given} tag(s) their most typical picture" + (f"; {kept} already had it (or nothing better of their own)." if kept else ".")
+        + (f" {yours} kept the picture you set yourself (the Tag pictures review page can still change them)." if yours else ""))
     if stuck:
         log("info", f"{len(stuck)} tag(s) have no picture left that isn't another tag's, so they still share "
             f"their old one: {short_list(stuck)}")
@@ -4141,6 +4168,223 @@ def run_typical_picture(stash, plugin_dir, tag_id):
             return {"link": tag["image_path"], "changed": False, "reason": "same"}
         log("info", f'"{tag["name"]}": picture from {result[0]}')
         return {"link": cache[tag["id"]]["link"], "changed": True}
+
+
+# --- Tag pictures review page (/ai-tag-pictures) ----------------------------
+# The task "Tag pictures: review the most typical (opens a page)" works out each tag's most typical picture the
+# way "...for every tag" would - never one another tag has, now or as one of the other suggestions - but saves
+# nothing: tag_picture_review.json. On the page you use or keep each one (or many at once); a used one can be
+# undone (the old picture is kept in tag_picture_backup/). "Keep mine" isn't asked again for that picture.
+TAG_PIC_REVIEW = "tag_picture_review.json"
+TAG_PIC_KEEP = "tag_picture_keep.json"
+TAG_PIC_BACKUP = "tag_picture_backup"
+
+
+def _stash_path(stash, link):
+    """A Stash link without its address (the page loads it from wherever you opened Stash)."""
+    base = stash.url.rsplit("/graphql", 1)[0]
+    return link[len(base):] if isinstance(link, str) and link.startswith(base) else link
+
+
+@contextlib.contextmanager
+def _picking_only(picked):
+    """give_picture without saving anything: the picture it would set is noted in `picked` (its hash), and
+    counted as that tag's in `taken`, so the next tags are offered other ones."""
+    real = globals()["set_picture"]
+
+    def note(stash, tag, data, ctype, h, taken, cache):
+        taken[h] = tag["id"]
+        picked[:] = [h]
+    globals()["set_picture"] = note
+    try:
+        yield
+    finally:
+        globals()["set_picture"] = real
+
+
+def run_typical_review(stash, plugin_dir):
+    """Task: each tag's most typical picture, to choose on the Tag pictures page. Changes nothing."""
+    import copy  # noqa: PLC0415
+    log("info", "Working out each tag's most typical picture (nothing is changed - you choose on the Tag pictures page)...")
+    tags = all_tags_for_pictures(stash)
+    typical = TypicalPictures(stash, plugin_dir, all_item_tags(stash))
+    if not typical.vectors:
+        raise NotReady('no picture fingerprints yet - run "Tags: scan scenes and images for look-alikes (do this first)" first')
+    ranked = {}
+    for n, t in enumerate(tags):
+        r = typical.ranked(t["id"])
+        if r:
+            ranked[t["id"]] = r
+        progress(0.3 * (n + 1) / max(len(tags), 1))
+    try:
+        with open(os.path.join(plugin_dir, TAG_PIC_KEEP)) as f:
+            kept = {k: set(v) for k, v in json.load(f).items()}
+    except (OSError, ValueError):
+        kept = {}
+    with locked_picture_hashes(base_dir(plugin_dir)) as cache:
+        hashes = picture_hashes(stash, cache, tags)
+        looks = TagLooks.maybe(stash, plugin_dir, cache, tags)
+        scratch = copy.deepcopy(cache)  # (what the tries note about looks isn't kept)
+    taken = taken_map(hashes)
+    todo = sorted((t for t in tags if t["id"] in ranked), key=uses)  # rarest first, as the tasks do
+    items, same, none_left, kept_before = [], 0, 0, 0
+    picked = []
+    with _picking_only(picked):
+        for n, t in enumerate(todo):
+            progress(0.3 + 0.7 * (n + 1) / max(len(todo), 1))
+            old = hashes.get(t["id"])
+            picked[:] = []
+            last_pick_where[:] = []
+            last_pick_quality[:] = []
+            try:
+                result = give_picture(stash, t, taken, scratch, keep=old, looks=looks,
+                                      cands=typical.candidates(t["id"], ranked[t["id"]], fallback=False))
+            except Exception as e:
+                log("debug", f'"{t["name"]}": {e}')
+                continue
+            if not result:
+                none_left += 1
+                if old:
+                    taken.setdefault(old, t["id"])
+                continue
+            if result[0] is None or not picked:
+                same += 1
+                continue
+            where = (last_pick_where or [None])[0]
+            if not isinstance(where, str):
+                continue  # (typical pictures are links; a video frame can't be fetched again the same)
+            if picked[0] in kept.get(t["id"], ()):
+                kept_before += 1
+                continue
+            q = (last_pick_quality or [None])[0]
+            key = next((k for _, k in ranked[t["id"]] if typical.link(k).endswith(_stash_path(stash, where))), None)
+            score = next((sc for sc, k in ranked[t["id"]] if k == key), None)
+            items.append({"tag": t["id"], "name": t["name"], "uses": uses(t), "had": bool(old),
+                          "score": None if score is None else round(score, 3),
+                          "hand": set_by_hand(cache, t["id"]), "where": _stash_path(stash, where), "hash": picked[0],
+                          "why": result[0], "q": None if q is None else round(q, 2)})
+    tmp = os.path.join(plugin_dir, f"{TAG_PIC_REVIEW}.{os.getpid()}.tmp")
+    with open(tmp, "w") as f:
+        json.dump({"at": time.time(), "items": items, "tags": len(tags), "typical": len(ranked)}, f)
+    _replace(tmp, os.path.join(plugin_dir, TAG_PIC_REVIEW))
+    progress(1)
+    log("info", f"Done: {len(items)} tag(s) have a more typical picture to choose from; {same} already have theirs"
+        + (f", {kept_before} you kept yours before" if kept_before else "")
+        + (f", {none_left} have none of their own left" if none_left else "")
+        + f". {len(tags) - len(ranked)} tag(s) are on too few fingerprinted items to have a typical look. "
+        "Open the Tag pictures page (the link under this task, or the button on the Tags page) to choose.")
+
+
+def run_tag_picture_list(stash, plugin_dir):
+    """The Tag pictures page: what the review task found, as things are now (a tag deleted, or already given
+    that picture, is left out). {"at", "items", "tags", "typical"}, or {"at": None} before the first run."""
+    try:
+        with open(os.path.join(plugin_dir, TAG_PIC_REVIEW)) as f:
+            saved = json.load(f)
+    except (OSError, ValueError):
+        return {"at": None, "items": []}
+    try:
+        with open(os.path.join(plugin_dir, TAG_PIC_KEEP)) as f:
+            kept = {k: set(v) for k, v in json.load(f).items()}
+    except (OSError, ValueError):
+        kept = {}
+    try:
+        with open(os.path.join(base_dir(plugin_dir), "picture_hashes.json")) as f:
+            cache = json.load(f)
+    except (OSError, ValueError):
+        cache = {}
+    live = {t["id"]: t for t in stash.call("{ findTags(filter: {per_page: -1}) { tags { id name image_path } } }")["findTags"]["tags"]}
+    owner = {e["hash"]: tid for tid, e in cache.items() if e.get("hash") and tid in live and e.get("link") == live[tid]["image_path"]}
+    out = []
+    for it in saved.get("items") or []:
+        t = live.get(it["tag"])
+        if not t:
+            continue
+        mine = owner.get(it["hash"])
+        if mine == it["tag"]:
+            continue  # (it has that picture now)
+        e = cache.get(it["tag"]) or {}
+        out.append({**it, "name": t["name"], "now": _stash_path(stash, t["image_path"]) if has_picture(t) else None,
+                    "kept": it["hash"] in kept.get(it["tag"], ()), "taken": bool(mine and mine != it["tag"]),
+                    "hand": bool(e.get("hand")) if e.get("link") == t["image_path"] else it.get("hand", False),
+                    "undo": os.path.exists(os.path.join(plugin_dir, TAG_PIC_BACKUP, f"{it['tag']}.json"))})
+    return {"at": saved.get("at"), "items": out, "tags": saved.get("tags"), "typical": saved.get("typical")}
+
+
+def run_tag_picture_use(stash, plugin_dir, tag_id, where):
+    """The Tag pictures page's "Use this": give the tag that picture (unless another tag has it by now). Its old
+    picture is kept for Undo. Returns {"now": its new picture link}."""
+    tag_id = str(tag_id)
+    base = stash.url.rsplit("/graphql", 1)[0]
+    if not isinstance(where, str) or not where.startswith("/"):
+        raise RuntimeError("not a picture from this Stash")
+    with locked_picture_hashes(base_dir(plugin_dir)) as cache:
+        tags = all_tags_for_pictures(stash)
+        tag = next((t for t in tags if str(t["id"]) == tag_id), None)
+        if not tag:
+            raise RuntimeError("that tag was deleted")
+        hashes = picture_hashes(stash, cache, tags)
+        data, ctype = stash.fetch(base + where)
+        if not ctype.startswith("image/") or not data:
+            raise RuntimeError("that picture couldn't be read")
+        h = hashlib.sha1(data).hexdigest()
+        other = next((tid for tid, x in hashes.items() if x == h and tid != tag_id), None)
+        if other:
+            name = next((t["name"] for t in tags if t["id"] == other), other)
+            raise RuntimeError(f'the tag "{name}" has that picture now - press Find again for another')
+        folder = os.path.join(plugin_dir, TAG_PIC_BACKUP)
+        os.makedirs(folder, exist_ok=True)
+        old = None
+        if has_picture(tag):
+            with contextlib.suppress(Exception):
+                old = stash.fetch(tag["image_path"])
+        with open(os.path.join(folder, f"{tag_id}.json"), "w") as f:
+            json.dump({"entry": cache.get(tag_id), "ctype": old[1] if old else None,
+                       "data": base64.b64encode(old[0]).decode() if old else None}, f)
+        set_picture(stash, tag, data, ctype, h, {}, cache)
+        link = cache[tag_id]["link"]
+    log("info", f'"{tag["name"]}": picture from {where} (Tag pictures page)')
+    return {"now": _stash_path(stash, link)}
+
+
+def run_tag_picture_undo(stash, plugin_dir, tag_id):
+    """Takes back "Use this": the tag's old picture (or none) again."""
+    tag_id = str(tag_id)
+    path = os.path.join(plugin_dir, TAG_PIC_BACKUP, f"{tag_id}.json")
+    try:
+        with open(path) as f:
+            saved = json.load(f)
+    except (OSError, ValueError):
+        raise RuntimeError("its old picture wasn't kept") from None
+    with locked_picture_hashes(base_dir(plugin_dir)) as cache:
+        if saved.get("data"):
+            data = base64.b64decode(saved["data"])
+            uri = f"data:{saved.get('ctype') or 'image/jpeg'};base64," + saved["data"]
+            link = stash.call("mutation($i: TagUpdateInput!) { tagUpdate(input: $i) { image_path } }",
+                              {"i": {"id": tag_id, "image": uri}})["tagUpdate"]["image_path"]
+            entry = {**(saved.get("entry") or {}), "link": link, "hash": hashlib.sha1(data).hexdigest()}
+            entry.pop("fp", None)  # (looked at again when needed)
+            entry.pop("fp_link", None)
+            cache[tag_id] = entry
+        else:
+            link = stash.call("mutation($i: TagUpdateInput!) { tagUpdate(input: $i) { image_path } }",
+                              {"i": {"id": tag_id, "image": None}})["tagUpdate"]["image_path"]
+            cache.pop(tag_id, None)
+    os.remove(path)
+    return {"now": _stash_path(stash, link) if saved.get("data") else None}
+
+
+def run_tag_picture_keep(plugin_dir, tag_id, picture_hash, keep=True):
+    """The Tag pictures page's "Keep mine" (or its Undo): that picture isn't suggested for that tag again."""
+    with locked_json(os.path.join(plugin_dir, TAG_PIC_KEEP)) as data:
+        have = data.get(str(tag_id), [])
+        if keep and picture_hash not in have:
+            data[str(tag_id)] = (have + [picture_hash])[-20:]
+        elif not keep and picture_hash in have:
+            data[str(tag_id)] = [x for x in have if x != picture_hash]
+            if not data[str(tag_id)]:
+                del data[str(tag_id)]
+    return True
 
 
 RECENT_PICTURES = 20  # earlier pictures of a tag skipped by "Pick a new picture"

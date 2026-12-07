@@ -230,9 +230,12 @@ every tag's picture once, which can take a few minutes.
 ### A fresh picture for every tag
 
 **Tag pictures: give every tag a new one (replaces yours)** gives *every* tag a different picture
-from the one it has now, picked the same way (unique, rarest tags first). This includes pictures
-you set yourself, and the old ones can't be brought back, so make a backup first
-(**Settings → Tasks → Backup**). A tag with no other picture available keeps the one it has.
+from the one it has now, picked the same way (unique, rarest tags first). Pictures you set yourself
+(on the tag's page, or with Use a frame) since 2.6.0 stay - the plugin notes which pictures it picked,
+so a different one on a tag is yours; it can't tell for pictures set before then. The old pictures
+can't be brought back, so make a backup first (**Settings → Tasks → Backup**). A tag with no other
+picture available keeps the one it has. With the [AI add-on](../BetterTaggingAI), its **Tag pictures**
+page lets you choose tag by tag instead.
 
 ## Auto tag
 

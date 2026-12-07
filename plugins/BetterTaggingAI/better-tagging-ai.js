@@ -1232,7 +1232,8 @@
        "Studios: preview on 10 images (no changes)",
        "Links: preview (no changes)"]],
     ["ai-pictures", "Pictures", "Tag and marker pictures, and images' aesthetic scores",
-      ["Tag pictures: pick the most typical for tags without one",
+      ["Tag pictures: review the most typical (opens a page)",
+       "Tag pictures: pick the most typical for tags without one",
        "Tag pictures: pick the most typical for every tag (replaces yours)",
        "Tag pictures: replace blurry or dark ones (Mac)",
        "Marker pictures: replace blurry, dark or empty ones (Mac)",
@@ -4157,7 +4158,8 @@
           return h("div", { key: id, className: "bta-setup-check " + st },
             h("span", { className: "bta-setup-icon" }, STATUS[st][0]),
             h("div", null, h("div", { className: "bta-setup-title" }, name + (p0 ? ` ${p0.version || ""}` : "")),
-              h("div", { className: "bta-setup-detail" }, p0 ? (p0.enabled ? "Installed and on." : "Installed but turned off.") + " " + why : "Not installed. " + why)));
+              h("div", { className: "bta-setup-detail" }, p0 ? (p0.enabled ? "Installed and on." : "Installed but turned off.") + " " + why : "Not installed. " + why),
+              !p0 && id === TOOLS_ID ? h(InstallTools, { where: "setup" }) : null));
         })),
       h("section", { className: "bta-setup-group" },
         h("h3", null, "Recent errors in Stash's log"),
@@ -4171,6 +4173,58 @@
         h("h3", null, "Common problems"),
         COMMON.map(([q, a], i) => h(FaqItem, { key: i, q, a }))),
       h("p", { className: "bta-setup-sub" }, "More in the add-on's README (setup is at the end). A copy of these checks can also be written to the log with the task \"Setup: check everything and write a report\"."));
+  }
+
+  // ---- "Install Better Organizing Tools" (welcome and setup page) ----------
+  // The add-on works on its own but is better next to Better Organizing Tools (no AI): when that isn't
+  // installed, one button installs it with Stash's own plugin installer, from the source this add-on came
+  // from (else this repo's). Never by itself, and only offered in the welcome and on the setup page.
+  const TOOLS_ID = "BetterTaggingTools";
+  const TOOLS_SOURCE = "https://opensourceluffy.github.io/stash-plugins/main/index.yml";
+  const NOT_INSTALLED = "Stash couldn't install it - see Stash's log, or install it under Settings → Plugins → Available plugins";
+  async function installTools(onProgress) {
+    let source = TOOLS_SOURCE;
+    try {
+      const d = await gql("{ installedPackages(type: Plugin) { package_id source_package { sourceURL } } }");
+      const mine = (d.installedPackages || []).find((p) => p.package_id === PLUGIN_ID);
+      if (mine && mine.source_package && mine.source_package.sourceURL) source = mine.source_package.sourceURL;
+    } catch (e) { /* the default source */ }
+    const job = (await gql("mutation($p: [PackageSpecInput!]!) { installPackages(type: Plugin, packages: $p) }",
+      { p: [{ id: TOOLS_ID, sourceURL: source }] })).installPackages;
+    for (;;) {
+      await new Promise((r) => setTimeout(r, 1500));
+      const j = (await gql("query($i: FindJobInput!) { findJob(input: $i) { status progress error } }", { i: { id: job } })).findJob;
+      if (!j || j.status === "FINISHED") break;
+      if (j.status === "FAILED" || j.status === "CANCELLED") throw new Error(j.error || NOT_INSTALLED);
+      if (onProgress) onProgress(j.progress || 0);
+    }
+    // (Stash's job can finish without installing it, e.g. when the source can't be reached)
+    const d = await gql("{ plugins { id } }");
+    if (!(d.plugins || []).some((p) => p.id === TOOLS_ID)) throw new Error(NOT_INSTALLED);
+  }
+  function InstallTools({ where }) {
+    const [state, setState] = React.useState(where === "setup" ? "missing" : "checking"); // checking | missing | has | installing | done | error
+    const [msg, setMsg] = React.useState("");
+    React.useEffect(() => {
+      if (where === "setup") return;
+      gql("{ plugins { id } }").then((d) => setState((d.plugins || []).some((p) => p.id === TOOLS_ID) ? "has" : "missing")).catch(() => setState("has"));
+    }, []);
+    if (state === "checking" || state === "has") return null;
+    const go = () => {
+      setState("installing"); setMsg("");
+      installTools().then(() => setState("done")).catch((e) => { setState("error"); setMsg(e.message); });
+    };
+    const button = state === "done"
+      ? h("button", { type: "button", className: "btn btn-sm btn-primary", onClick: () => window.location.reload() }, "Reload the page to start it")
+      : h("button", { type: "button", className: "btn btn-sm btn-secondary", disabled: state === "installing", onClick: go },
+        state === "installing" ? "Installing…" : state === "error" ? "Try again" : "Install it");
+    const note = state === "done" ? h("span", { className: "bta-tools-note" }, "✓ Installed.")
+      : state === "error" ? h("span", { className: "bta-tools-note bta-tools-err" }, msg) : null;
+    if (where === "setup") return h("div", { className: "bta-setup-do" }, button, note);
+    return h("div", { className: "bta-welcome-list bta-welcome-tools" },
+      h("b", null, "Works best with Better Organizing Tools "),
+      "(free, no AI): it adds the tags to ignore, special spellings and gallery-name tags the add-on uses, plus top tags, titles and dates from file names. ",
+      h("div", { className: "bta-setup-do" }, button, note));
   }
 
   // ---- welcome and tour --------------------------------------------------
@@ -4432,6 +4486,7 @@
           missing.length > 0 && h("div", { className: "bta-welcome-list bta-welcome-missing" },
             h("b", null, "Needs setting up: "), missing.map((sl) => sl.title).join(" · "), " ",
             h("a", { href: SETUP_PAGE, onClick: (e) => { e.preventDefault(); close(); goTo(SETUP_PAGE); } }, "Open the setup page")),
+          h(InstallTools, { where: "welcome" }),
           h("p", { className: "bta-welcome-ask" }, needsSetup
             ? "A few things need setting up first. Want to go through them step by step?"
             : "Would you like a quick tour of what it can do?"),
@@ -4757,8 +4812,373 @@
     return !!navHide[setting];
   }
 
+  // ---- Tag pictures page (/ai-tag-pictures) ---------------------------------
+  // The task "Tag pictures: review the most typical (opens a page)" works out each tag's most typical picture
+  // without changing anything; here you choose, tag by tag (Use this / Keep mine) or several at once, with
+  // Undo. "Find again" runs the task in the background and follows it, like Stash-Box Submit's page.
+  const TAG_PIC_PAGE = "/ai-tag-pictures";
+  const TAG_PIC_TASK = "Tag pictures: review the most typical (opens a page)";
+  const TAG_PIC_JOB = "bta-tagpic-job";
+  const TAG_PIC_STEP = 60; // cards shown at a time
+  const TAG_PIC_SORT_KEY = "bta-tagpic-sort";
+  // how well the suggestion matches its tag (older lists only have it in the description text)
+  const tpScore = (it) => (it.score != null ? it.score : Number(((it.why || "").match(/score (-?[\d.]+)/) || [])[1] || -9));
+  const byName = (a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: "base" });
+  const TAG_PIC_SORTS = {
+    uses: { label: "Most used tags first", by: (a, b) => b.uses - a.uses || byName(a, b) },
+    rare: { label: "Fewest uses first", by: (a, b) => a.uses - b.uses || byName(a, b) },
+    name: { label: "Name A–Z", by: byName },
+    nopic: { label: "No picture yet first", by: (a, b) => (a.now ? 1 : 0) - (b.now ? 1 : 0) || b.uses - a.uses || byName(a, b) },
+    match: { label: "Best match first", by: (a, b) => tpScore(b) - tpScore(a) || byName(a, b) },
+    looks: { label: "Best-looking suggestion first", by: (a, b) => (b.q != null ? b.q : -9) - (a.q != null ? a.q : -9) || tpScore(b) - tpScore(a) },
+  };
+  // "Pick another…": every photo and scene with the tag, to choose its picture yourself
+  const PICK_PAGE = 48;
+  const pathOf = (link) => { try { const u = new URL(link, window.location.origin); return u.pathname + u.search; } catch (e) { return link; } };
+  function TagPicPicker({ it, onUse, onClose }) {
+    const [kind, setKind] = React.useState("image");
+    const [counts, setCounts] = React.useState({});
+    const [lists, setLists] = React.useState({ image: [], scene: [] });
+    const [pages, setPages] = React.useState({ image: 0, scene: 0 });
+    const [loading, setLoading] = React.useState(false);
+    const [chosen, setChosen] = React.useState(null); // a picture's path
+    const [saving, setSaving] = React.useState(false);
+    const [err, setErr] = React.useState("");
+    const sheet = React.useRef(null);
+    const body = React.useRef(null);
+    const back = React.useRef(null);
+    const has = { value: [String(it.tag)], modifier: "INCLUDES" };
+    // Closing goes through the browser's history, so the phone's Back gesture closes the window (not the page)
+    const close = () => window.history.back();
+    const more = (k) => {
+      setLoading(true);
+      const page = (pages[k] || 0) + 1;
+      const q = k === "image"
+        ? "query($f: ImageFilterType, $p: FindFilterType) { findImages(image_filter: $f, filter: $p) { count images { id title paths { thumbnail } } } }"
+        : "query($f: SceneFilterType, $p: FindFilterType) { findScenes(scene_filter: $f, filter: $p) { count scenes { id title paths { screenshot } } } }";
+      gql(q, { f: { tags: has }, p: { page, per_page: PICK_PAGE, sort: "rating", direction: "DESC" } }).then((d) => {
+        const r = k === "image" ? d.findImages : d.findScenes;
+        const got = (k === "image" ? r.images : r.scenes).map((x) => ({
+          key: `${k}:${x.id}`, title: x.title || "",
+          where: k === "image" ? `/image/${x.id}/thumbnail` : pathOf(x.paths.screenshot),
+          src: pathOf(k === "image" ? x.paths.thumbnail : x.paths.screenshot) }));
+        setCounts((c) => ({ ...c, [k]: r.count }));
+        setLists((l) => ({ ...l, [k]: [...l[k], ...got] }));
+        setPages((p) => ({ ...p, [k]: page }));
+      }).catch((e) => setErr(e.message)).finally(() => setLoading(false));
+    };
+    React.useEffect(() => {
+      // both counts first (for the tabs), then start on whichever kind the tag has
+      Promise.all([
+        gql("query($f: ImageFilterType) { findImages(image_filter: $f, filter: {per_page: 0}) { count } }", { f: { tags: has } }),
+        gql("query($f: SceneFilterType) { findScenes(scene_filter: $f, filter: {per_page: 0}) { count } }", { f: { tags: has } }),
+      ]).then(([a, b]) => {
+        const c = { image: a.findImages.count, scene: b.findScenes.count };
+        setCounts(c);
+        const k = c.image ? "image" : "scene";
+        setKind(k);
+        if (c[k]) more(k);
+      }).catch((e) => setErr(e.message));
+      const esc = (e) => { if (e.key === "Escape") close(); };
+      document.addEventListener("keydown", esc);
+      window.history.pushState({ btaPicker: true }, "", window.location.href);
+      const popped = () => onClose();
+      window.addEventListener("popstate", popped);
+      return () => { document.removeEventListener("keydown", esc); window.removeEventListener("popstate", popped); };
+    }, []);
+    // Swipe down to close (phones): from the top bar, or from the pictures once they're scrolled to the top.
+    // Scrolling itself stays the browser's own; a drag only takes over once it's clearly downwards.
+    React.useEffect(() => {
+      const el = sheet.current;
+      if (!el) return undefined;
+      let y0 = 0, t0 = 0, dy = 0, may = false, dragging = false;
+      const set = (y, animate) => {
+        el.style.transition = animate ? "transform 0.22s ease-out" : "none";
+        el.style.transform = y ? `translateY(${y}px)` : "";
+        if (back.current) back.current.style.background = `rgba(0, 0, 0, ${0.55 * Math.max(0, 1 - y / (el.offsetHeight || 1))})`;
+      };
+      const start = (e) => {
+        if (e.touches.length !== 1) { may = false; return; }
+        y0 = e.touches[0].clientY; t0 = Date.now(); dy = 0; dragging = false;
+        const onTop = e.target.closest(".bta-tp-modal-head, .bta-tp-grab, .bta-tp-modal .bta-tp-filters");
+        may = !!onTop || (body.current && body.current.contains(e.target) && body.current.scrollTop <= 0);
+      };
+      const move = (e) => {
+        if (!may) return;
+        dy = e.touches[0].clientY - y0;
+        if (!dragging) {
+          if (dy < -4) { may = false; return; } // (scrolling up: the browser's)
+          if (dy < 10) return;
+          dragging = true;
+        }
+        e.preventDefault();
+        set(Math.max(0, dy), false);
+      };
+      const end = () => {
+        if (!dragging) return;
+        dragging = false; may = false;
+        const fast = dy / Math.max(1, Date.now() - t0) > 0.6;
+        if (dy > el.offsetHeight * 0.25 || (fast && dy > 40)) {
+          set(el.offsetHeight, true);
+          setTimeout(close, 200);
+        } else set(0, true);
+      };
+      el.addEventListener("touchstart", start, { passive: true });
+      el.addEventListener("touchmove", move, { passive: false });
+      el.addEventListener("touchend", end);
+      el.addEventListener("touchcancel", end);
+      return () => {
+        el.removeEventListener("touchstart", start); el.removeEventListener("touchmove", move);
+        el.removeEventListener("touchend", end); el.removeEventListener("touchcancel", end);
+      };
+    }, []);
+    const tab = (k) => {
+      setKind(k);
+      if (!pages[k] && counts[k]) more(k);
+    };
+    const list = lists[kind] || [];
+    const save = () => {
+      setSaving(true); setErr("");
+      onUse(chosen).then((ok) => { if (ok) close(); else setSaving(false); })
+        .catch((e) => { setErr(e.message); setSaving(false); });
+    };
+    return h("div", { className: "bta-tp-modal-back", ref: back, onClick: (e) => { if (e.target === e.currentTarget) close(); } },
+      h("div", { className: "bta-tp-modal modal-content", ref: sheet, role: "dialog", "aria-modal": "true", "aria-label": `Pick a picture for ${it.name}` },
+       h("div", { className: "modal-body bta-tp-modal-in" },
+        h("div", { className: "bta-tp-grab", "aria-hidden": "true" }),
+        h("div", { className: "bta-tp-modal-head" },
+          h("h5", null, "Pick a picture for ", h("b", null, it.name)),
+          h("button", { type: "button", className: "btn btn-sm btn-secondary", onClick: close }, "Cancel")),
+        h("div", { className: "bta-tp-filters" },
+          ["image", "scene"].map((k) => h("button", { key: k, type: "button", className: "btn btn-sm " + (kind === k ? "btn-primary" : "btn-secondary"),
+            disabled: counts[k] === 0, onClick: () => tab(k) }, `${k === "image" ? "Photos" : "Scenes"}${counts[k] != null ? ` (${counts[k]})` : ""}`))),
+        h("div", { className: "bta-tp-modal-body", ref: body },
+          err ? h("div", { className: "alert alert-danger" }, err) : null,
+          counts.image === 0 && counts.scene === 0 ? h("div", { className: "bta-tp-empty" }, "Nothing has this tag yet.") : null,
+          h("div", { className: "bta-tp-pickgrid" }, list.map((x) => h("button", {
+            key: x.key, type: "button", className: "bta-tp-tap bta-tp-pickone" + (chosen === x.where ? " is-on" : ""), title: x.title,
+            "aria-pressed": chosen === x.where, onClick: () => setChosen(chosen === x.where ? null : x.where) },
+            h("img", { src: x.src, alt: x.title || x.key, loading: "lazy" }),
+            chosen === x.where ? h("span", { className: "bta-tp-tick", "aria-hidden": "true" }, "✓") : null))),
+          list.length < (counts[kind] || 0) ? h("div", { className: "bta-tp-more" },
+            h("button", { type: "button", className: "btn btn-secondary", disabled: loading, onClick: () => more(kind) },
+              loading ? "Loading…" : `Show more (${counts[kind] - list.length} left)`)) : loading ? h("div", { className: "bta-tp-muted" }, "Loading…") : null),
+        h("div", { className: "bta-tp-modal-foot" },
+          h("span", { className: "bta-tp-muted" }, chosen ? "Tap Use this picture to save it." : "Tap a picture to choose it."),
+          h("button", { type: "button", className: "btn btn-primary", disabled: !chosen || saving, onClick: save }, saving ? "Saving…" : "Use this picture")))));
+  }
+
+  function TagPicturesPage() {
+    const [data, setData] = React.useState(null);
+    const [err, setErr] = React.useState("");
+    const [job, setJob] = React.useState(null);        // {id, progress} while Find again runs
+    const [done, setDone] = React.useState({});        // tag -> {what: "used" | "kept", now, busy, error}
+    const [picked, setPicked] = React.useState({});    // tag -> "use" | "keep": the picture you tapped, saved with Save choices
+    const [show, setShow] = React.useState("all");     // all | auto | hand
+    const [sort, setSort] = React.useState(() => { try { return localStorage.getItem(TAG_PIC_SORT_KEY) || "uses"; } catch (e) { return "uses"; } });
+    const pickSort = (v) => { setSort(v); setCount(TAG_PIC_STEP); try { localStorage.setItem(TAG_PIC_SORT_KEY, v); } catch (e) { /* fine */ } };
+    const [count, setCount] = React.useState(TAG_PIC_STEP);
+    const [batch, setBatch] = React.useState(null);    // {done, total} while "Use selected" runs
+    const load = () => {
+      setErr("");
+      ask({ mode: "tag_picture_list" }).then((d) => {
+        setData(d);
+        const was = {};
+        (d.items || []).forEach((it) => { if (it.kept) was[it.tag] = { what: "kept" }; });
+        setDone(was);
+        setPicked({});
+      }).catch((e) => setErr(e.message));
+    };
+    const follow = (id) => {
+      setJob({ id, progress: 0 });
+      try { sessionStorage.setItem(TAG_PIC_JOB, id); } catch (e) { /* fine */ }
+      const tick = () => gql("query($i: FindJobInput!) { findJob(input: $i) { status progress error } }", { i: { id } }).then((d) => {
+        const j = d.findJob;
+        if (j && !["FINISHED", "FAILED", "CANCELLED"].includes(j.status)) { setJob({ id, progress: j.progress || 0 }); setTimeout(tick, 2000); return; }
+        try { sessionStorage.removeItem(TAG_PIC_JOB); } catch (e) { /* fine */ }
+        setJob(null);
+        if (j && j.status !== "FINISHED") { setErr(j.error || `Find again ${j.status.toLowerCase()}`); return; }
+        load();
+      }).catch((e) => { setJob(null); setErr(e.message); });
+      tick();
+    };
+    const findAgain = () => {
+      setErr("");
+      gql("mutation($p: ID!, $t: String!) { runPluginTask(plugin_id: $p, task_name: $t) }", { p: PLUGIN_ID, t: TAG_PIC_TASK })
+        .then((d) => follow(d.runPluginTask)).catch((e) => setErr(e.message));
+    };
+    React.useEffect(() => {
+      load();
+      let id = null;
+      try { id = sessionStorage.getItem(TAG_PIC_JOB); } catch (e) { /* fine */ }
+      if (id) follow(id); // (one still running from before a reload)
+    }, []);
+    const mark = (tag, v) => setDone((s) => ({ ...s, [tag]: { ...(s[tag] || {}), ...v } }));
+    const [picking, setPicking] = React.useState(null); // the card whose "Pick another…" is open
+    const use = async (it, where) => {
+      mark(it.tag, { busy: true, error: "" });
+      try {
+        const r = await ask({ mode: "tag_picture_use", tag: it.tag, where: where || it.where });
+        mark(it.tag, { busy: false, what: "used", now: r.now, own: where || null });
+        return true;
+      } catch (e) {
+        mark(it.tag, { busy: false, error: e.message });
+        return e.message || "Couldn't use that picture"; // (the reason, for the picker)
+      }
+    };
+    const keep = async (it, yes) => {
+      mark(it.tag, { busy: true, error: "" });
+      try {
+        await ask({ mode: "tag_picture_keep", tag: it.tag, hash: it.hash, keep: yes });
+        mark(it.tag, { busy: false, what: yes ? "kept" : null });
+      } catch (e) { mark(it.tag, { busy: false, error: e.message }); }
+    };
+    const undo = async (it) => {
+      const st = done[it.tag] || {};
+      if (st.what === "kept") return keep(it, false);
+      mark(it.tag, { busy: true, error: "" });
+      try {
+        await ask({ mode: "tag_picture_undo", tag: it.tag });
+        mark(it.tag, { busy: false, what: null, now: undefined });
+      } catch (e) { mark(it.tag, { busy: false, error: e.message }); }
+    };
+    const items = data ? data.items || [] : [];
+    const open = (it) => !(done[it.tag] || {}).what && !it.taken;
+    const shown = items.filter((it) => (show === "all" || (show === "hand") === !!it.hand)).sort(TAG_PIC_SORTS[sort] ? TAG_PIC_SORTS[sort].by : TAG_PIC_SORTS.uses.by);
+    const visible = shown.slice(0, count);
+    const left = items.filter(open).length;
+    const handCount = items.filter((it) => it.hand).length;
+    const chosen = items.filter((it) => picked[it.tag] && open(it));
+    const saveChoices = async () => {
+      setBatch({ done: 0, total: chosen.length });
+      for (const it of chosen) {
+        if (picked[it.tag] === "use") await use(it); else await keep(it, true);
+        setBatch((b) => (b ? { ...b, done: b.done + 1 } : b));
+      }
+      setBatch(null);
+      setPicked({});
+    };
+    // tapping a picture chooses it (tap it again to clear); Save choices applies them all
+    const choose = (tag, which) => setPicked((p) => {
+      const n = { ...p };
+      if (n[tag] === which) delete n[tag]; else n[tag] = which;
+      return n;
+    });
+    const pickAll = (on) => setPicked(on ? Object.fromEntries(shown.filter(open).map((it) => [it.tag, "use"])) : {});
+    const pic = (src, label, empty, opts = {}) => {
+      const inner = h(React.Fragment, null,
+        src ? h("img", { src, alt: label, loading: "lazy" }) : h("div", { className: "bta-tp-none" }, empty),
+        opts.on ? h("span", { className: "bta-tp-tick", "aria-hidden": "true" }, "✓") : null);
+      return h("figure", { className: "bta-tp-fig" + (opts.on ? " is-on" : "") },
+        opts.onTap
+          ? h("button", { type: "button", className: "bta-tp-tap", onClick: opts.onTap, disabled: opts.disabled, "aria-pressed": !!opts.on,
+            "aria-label": `${opts.on ? "Chosen" : "Choose"}: ${label}` }, inner)
+          : h("div", { className: "bta-tp-tap" }, inner),
+        h("figcaption", null, label));
+    };
+    const card = (it) => {
+      const st = done[it.tag] || {};
+      const now = st.what === "used" ? st.now : it.now;
+      const can = open(it) && !batch && !st.busy;
+      const my = open(it) ? picked[it.tag] : null;
+      return h("div", { key: it.tag, className: "bta-tp-card" + (st.what ? " is-done" : "") },
+        h("div", { className: "bta-tp-head" },
+          h("a", { href: `/tags/${it.tag}`, onClick: (e) => { e.preventDefault(); goTo(`/tags/${it.tag}`); }, className: "bta-tp-name" }, it.name),
+          h("span", { className: "bta-tp-muted" }, ` · ${it.uses} use${it.uses === 1 ? "" : "s"}`),
+          it.hand ? h("span", { className: "bta-tp-badge", title: "You set this tag's picture yourself (in Stash or the Use a frame window)" }, "Set by you") : null),
+        h("div", { className: "bta-tp-pics" },
+          st.what === "used"
+            ? pic(st.own || it.where, st.own ? "Current picture (the one you picked)" : "Current picture (the most typical one)", "", { on: true })
+            : pic(now, "Current picture", "No picture yet", { on: my === "keep" || st.what === "kept", onTap: can ? () => choose(it.tag, "keep") : null }),
+          st.what === "used" ? null : pic(it.where, "Most typical", "", { on: my === "use", onTap: can ? () => choose(it.tag, "use") : null })),
+        h("div", { className: "bta-tp-actions" },
+          it.taken && !st.what ? h(React.Fragment, null,
+              h("span", { className: "bta-tp-muted" }, "Another tag has this picture now."),
+              h("button", { type: "button", className: "btn btn-sm btn-secondary", disabled: !!batch, onClick: () => setPicking(it) }, "Pick another…"))
+            : st.what ? h(React.Fragment, null,
+              h("span", { className: "bta-tp-status" }, st.what === "used" ? (st.own ? "✓ Changed to your pick" : "✓ Changed to the most typical") : "✓ Kept the current picture"),
+              h("button", { type: "button", className: "btn btn-sm btn-secondary", disabled: st.busy || !!batch, onClick: () => undo(it) }, st.busy ? "…" : "Undo"))
+            : h(React.Fragment, null,
+              h("button", { type: "button", className: "btn btn-sm btn-secondary", disabled: st.busy || !!batch, onClick: () => keep(it, true) }, "Keep current"),
+              h("button", { type: "button", className: "btn btn-sm btn-primary", disabled: st.busy || !!batch, onClick: () => use(it) }, st.busy ? "Saving…" : "Use most typical"),
+              h("button", { type: "button", className: "btn btn-sm btn-link bta-tp-own", disabled: st.busy || !!batch, onClick: () => setPicking(it) }, "Pick another…"))),
+        st.error ? h("div", { className: "bta-tp-error" }, st.error) : null);
+    };
+    const filterBtn = (k, label) => h("button", { type: "button", className: "btn btn-sm " + (show === k ? "btn-primary" : "btn-secondary"),
+      onClick: () => { setShow(k); setCount(TAG_PIC_STEP); } }, label);
+    return h("div", { className: "bta-tp-page" },
+      h("div", { className: "bta-tp-top" },
+        h("h2", null, "Tag pictures"),
+        h("button", { type: "button", className: "btn btn-sm btn-secondary", disabled: !!job || !!batch, onClick: findAgain,
+          title: "Works out every tag's most typical picture again (in the background; changes nothing)" },
+          job ? `Finding… ${Math.round((job.progress || 0) * 100)}%` : data && data.at ? "Find again" : "Find the most typical pictures")),
+      job ? h("div", { className: "bta-tp-job" },
+        h("div", { className: "bta-setup-bar" }, h("div", { style: { width: `${Math.max(3, Math.round((job.progress || 0) * 100))}%`, height: "100%", background: "var(--primary, #3d8bfd)" } })),
+        h("span", { className: "bta-tp-muted" }, "Running in the background - you can leave this page; it's also under Settings → Tasks.")) : null,
+      h("p", { className: "bta-tp-muted" },
+        "Each tag's current picture next to its most typical one (the photo or scene that looks most like the rest of that tag, never one another tag has). ",
+        "Tap the picture you want on each card, then Save choices - or use the buttons to save one at a time. Nothing changes until you save. ",
+        data && data.at ? `Found ${new Date(data.at * 1000).toLocaleString()} · ${left} to choose from` + (data.typical ? ` · ${data.typical} of ${data.tags} tags have a typical look` : "") : ""),
+      err ? h("div", { className: "alert alert-danger" }, err, " ", h("button", { type: "button", className: "btn btn-sm btn-light", onClick: load }, "Try again")) : null,
+      !data && !err ? h("div", { className: "bta-tp-muted" }, "Loading…") : null,
+      data && !data.at && !job ? h("div", { className: "bta-tp-empty" }, "Nothing found yet. Press ", h("b", null, "Find the most typical pictures"),
+        " - it needs the look-alike scan (\"Tags: scan scenes and images for look-alikes\").") : null,
+      data && data.at && !items.length ? h("div", { className: "bta-tp-empty" }, "Every tag already has its most typical picture (or one you kept). 🎉") : null,
+      items.length ? h("div", { className: "bta-tp-bar" },
+        h("label", { className: "bta-tp-sort" }, h("span", null, "Sort"),
+          h("select", { className: "form-control form-control-sm", value: sort, onChange: (e) => pickSort(e.target.value) },
+            Object.entries(TAG_PIC_SORTS).filter(([k]) => k !== "nopic" || sort === k || items.some((it) => !it.now))
+              .map(([k, v]) => h("option", { key: k, value: k }, v.label)))),
+        h("div", { className: "bta-tp-filters" }, filterBtn("all", `All (${items.length})`),
+          handCount ? filterBtn("hand", `Set by you (${handCount})`) : null,
+          handCount ? filterBtn("auto", `Picked by the plugin (${items.length - handCount})`) : null),
+        h("div", { className: "bta-tp-batch" },
+          h("button", { type: "button", className: "btn btn-sm btn-secondary", disabled: !!batch, onClick: () => pickAll(true),
+            title: "Choose the most typical picture on every card shown" }, "Choose all most typical"),
+          h("button", { type: "button", className: "btn btn-sm btn-secondary", disabled: !!batch || !Object.keys(picked).length, onClick: () => pickAll(false) }, "Clear choices"),
+          h("button", { type: "button", className: "btn btn-sm btn-primary", disabled: !!batch || !chosen.length, onClick: saveChoices },
+            batch ? `Saving ${batch.done} of ${batch.total}…` : `Save choices (${chosen.length})`))) : null,
+      h("div", { className: "bta-tp-grid" }, visible.map(card)),
+      picking ? h(TagPicPicker, { it: picking, onClose: () => setPicking(null),
+        onUse: (where) => use(picking, where).then((ok) => {
+          if (ok !== true) throw new Error(ok);
+          setPicked((p) => { const n = { ...p }; delete n[picking.tag]; return n; });
+          return true;
+        }) }) : null,
+      chosen.length || batch ? h("button", { type: "button", className: "btn btn-primary bta-tp-float", disabled: !!batch, onClick: saveChoices },
+        batch ? `Saving ${batch.done} of ${batch.total}…` : `Save choices (${chosen.length})`) : null,
+      shown.length > count ? h("div", { className: "bta-tp-more" },
+        h("button", { type: "button", className: "btn btn-secondary", onClick: () => setCount((n) => n + TAG_PIC_STEP) }, `Show more (${shown.length - count} left)`)) : null);
+  }
+
+  // links to it: under its task in Settings → Tasks, and a button on the Tags page
+  function tagPicturesLinks() {
+    if (/^\/tags\/?$/.test(location.pathname) && !document.querySelector(".bta-tp-tags-btn")) {
+      const bar = document.querySelector(".filtered-list-toolbar, .list-filter-toolbar, .filter-container");
+      if (bar) {
+        const b = document.createElement("button");
+        b.type = "button"; b.className = "btn btn-secondary btn-sm bta-tp-tags-btn"; b.textContent = "Review tag pictures";
+        b.addEventListener("click", () => goTo(TAG_PIC_PAGE));
+        bar.appendChild(b);
+      }
+    }
+    if (location.pathname.startsWith("/settings") && !document.querySelector(".bta-tp-task-link")) {
+      const head = [...document.querySelectorAll(".setting h3")].find((e) => (e.textContent || "").trim() === TAG_PIC_TASK);
+      const row = head && head.closest(".setting");
+      if (row) {
+        const a = document.createElement("a");
+        a.href = TAG_PIC_PAGE; a.className = "bta-tp-task-link"; a.textContent = "→ Open the Tag pictures page";
+        a.addEventListener("click", (e) => { e.preventDefault(); goTo(TAG_PIC_PAGE); });
+        row.after(a);
+      }
+    }
+  }
+  new MutationObserver(tagPicturesLinks).observe(document.body, { childList: true, subtree: true });
+  tagPicturesLinks();
+
   if (api.register && api.register.route) {
     api.register.route(SEARCH_PAGE, AISearch);
+    api.register.route(TAG_PIC_PAGE, TagPicturesPage);
     api.register.route(SETUP_PAGE, SetupPage);
     api.register.route(NIGHTLY_PAGE, NightlyPage);
     api.register.route(REVIEW_PATH, FaceReview);
