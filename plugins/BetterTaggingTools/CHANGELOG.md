@@ -4,6 +4,11 @@ Newest first. Versions are what Stash shows under Settings → Plugins. Better O
 [Better Organizing AI Add-on](../BetterTaggingAI) share their code (`btt_core.py`), so some versions
 only bring the other plugin's changes.
 
+## 2.6.2 (2026-12-10)
+
+- Shared code only: the AI Add-on's Review no longer suggests tags you've deleted (AI Add-on 1.9.4).
+  Nothing changes in Tools itself.
+
 ## 2.6.1 (2026-12-07)
 
 - No changes to this plugin: it shares its code with the AI add-on, whose 1.9.2 improves the face

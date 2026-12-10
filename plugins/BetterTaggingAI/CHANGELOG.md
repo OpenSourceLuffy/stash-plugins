@@ -4,6 +4,13 @@ Newest first. Versions are what Stash shows under Settings → Plugins. The add-
 (`btt_core.py`) with [Better Organizing Tools](../BetterTaggingTools), so some versions only bring
 that plugin's changes.
 
+## 1.9.4 (2026-12-10)
+
+- **Deleted tags leave Review.** Review's tag suggestions (Suggested, Markers and Poses) are worked out ahead
+  and kept - on a big library until the next look-alike scan - so a tag you'd deleted since could still be
+  suggested. They're now checked against your tags each time the page loads. Thanks to sarcasticnamehere on
+  the Stash forum for spotting it.
+
 ## 1.9.3 (2026-12-10)
 
 - **Review links open in a new tab.** The pictures and names on Review's cards - a performer's, tag's,
