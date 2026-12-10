@@ -477,6 +477,12 @@ body.mui-light .bta-fr {
   border-radius: 50%;
 }
 
+/* (these are links now - Stash pages open in a new tab with cmd / ctrl / middle-click - but look as they did) */
+a.bta-fr-avatar-btn { display: inline-block; }
+a.bta-fr-avatar-btn, a.bta-fr-tile-who, a.bta-zoom-chip,
+a.bta-fr-avatar-btn:hover, a.bta-fr-tile-who:hover, a.bta-zoom-chip:hover { color: inherit; text-decoration: none; }
+a.bta-zoom-chip { display: inline-block; }
+
 .bta-fr-avatar-hint {
   position: absolute;
   left: 50%;
@@ -2120,3 +2126,19 @@ div.bta-tp-tap { cursor: default; }
   .bta-tp-modal { will-change: transform; }
   .bta-tp-modal-body { overscroll-behavior: contain; }
 }
+
+
+/* Review → Tags → Markers: after No, "Not X - what is it?" with a tag picker */
+.bta-instead {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin: 8px auto 0;
+  max-width: 560px;
+  padding: 8px 10px;
+  border-radius: 10px;
+  background: rgba(255, 255, 255, .06);
+}
+.bta-instead-pic { width: 56px; height: 32px; object-fit: cover; border-radius: 5px; flex: none; }
+.bta-instead-text { flex: 1; min-width: 140px; }

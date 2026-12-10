@@ -4,6 +4,17 @@ Newest first. Versions are what Stash shows under Settings → Plugins. The add-
 (`btt_core.py`) with [Better Organizing Tools](../BetterTaggingTools), so some versions only bring
 that plugin's changes.
 
+## 1.9.3 (2026-12-10)
+
+- **Review links open in a new tab.** The pictures and names on Review's cards - a performer's, tag's,
+  studio's or gallery's, and the chips in the big picture view - are real links now: cmd / ctrl-click, a
+  middle click or "Open in new tab" opens the page in a new tab, and a plain click works as before (and
+  Back returns to the same card). Thanks to wullens on the Stash forum for the idea.
+- **Markers: say what it is instead.** In Review → Tags → Markers, after **No** a bar asks "Not X - what
+  is it?": pick a tag and it's added to that marker (Undo takes it off again). The marker suggestions learn
+  from the markers you've tagged, so this teaches them faster than No alone. Ignore the bar and nothing
+  changes. Thanks to detox22 on the Stash forum for the idea.
+
 ## 1.9.2 (2026-12-07)
 
 - **Fixed: `setup -Gpu` could leave onnxruntime broken, and the face helper didn't say so.** When an
