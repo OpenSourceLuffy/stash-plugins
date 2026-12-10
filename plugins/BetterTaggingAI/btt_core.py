@@ -10104,7 +10104,7 @@ def run_tag_review(stash, plugin_dir, tag=None, limit=40, skip=(), fresh=False):
     with contextlib.suppress(Exception):
         prune_deleted(stash, plugin_dir, every=PRUNE_EVERY)
     cfg = settings(stash, plugin_dir)
-    _, excluded = tag_lookup(stash, cfg, plugin_dir)
+    live, excluded = tag_lookup(stash, cfg, plugin_dir)
     bg_note = ""
     try:
         found, names = _tag_review_candidates(stash, cfg, plugin_dir, excluded, fresh)
@@ -10230,6 +10230,8 @@ def run_tag_review(stash, plugin_dir, tag=None, limit=40, skip=(), fresh=False):
         del near_only[:1]
         picks += pose_only[:1]
         del pose_only[:1]
+    # (the saved suggestions can be older than a tag you've deleted since)
+    picks = [p for p in picks if p[3] in live]
     # a scene's markers first: when one of its markers is suggested the same
     # tag, the card is that marker's (a clearer idea of what's going on, and
     # tagging the marker tags the scene too - marker_tags_to_scene)
@@ -15274,7 +15276,7 @@ def run_marker_tag_review(stash, plugin_dir, tag=None, limit=40, skip=(), fresh=
     look-alikes and the positions seen in it. Same answers as Tags →
     Suggested (No is remembered). Best first; one card per marker and tag."""
     cfg = settings(stash, plugin_dir)
-    _, excluded = tag_lookup(stash, cfg, plugin_dir)
+    live, excluded = tag_lookup(stash, cfg, plugin_dir)
     ai_tag = ai_marker_tag(stash, create=False)[0]
     markers = all_markers(stash, MARKER_REVIEW_FIELDS)
     if not markers:
@@ -15296,7 +15298,7 @@ def run_marker_tag_review(stash, plugin_dir, tag=None, limit=40, skip=(), fresh=
         key = f"marker:{mid}"
         have = {x["id"] for x in m.get("tags") or []} | {m["primary_tag"]["id"]}
         tname = names.get(t, "").strip()
-        if t in excluded or t == ai_tag or tname.lower() in BODY_TAG_NAMES or MARKER_SKIP_TAGS.search(tname):
+        if t not in live or t in excluded or t == ai_tag or tname.lower() in BODY_TAG_NAMES or MARKER_SKIP_TAGS.search(tname):
             continue
         if t in have or have & position_kin.get(t, set()) or t in nots.get(key, ()) or f"{key}:{t}" in skip:
             continue
@@ -15629,12 +15631,12 @@ def run_pose_review(stash, plugin_dir, tag=None, limit=40, skip=(), fresh=False)
     shapes and looks of the ones you've tagged. Same answers as Tags →
     Suggested (No is remembered, and counts against the pose next time)."""
     cfg = settings(stash, plugin_dir)
-    _, excluded = tag_lookup(stash, cfg, plugin_dir)
+    live, excluded = tag_lookup(stash, cfg, plugin_dir)
     found, names, few = _pose_candidates(stash, cfg, plugin_dir, excluded, fresh)
     with locked_tag_review_not(plugin_dir) as nots:
         nots = {k: set(v) for k, v in nots.items()}
     skip, want = set(skip or ()), (str(tag) if tag else None)
-    picks = sorted((x for x in found if (not want or x[1] == want) and x[1] not in nots.get(x[0], ())
+    picks = sorted((x for x in found if x[1] in live and (not want or x[1] == want) and x[1] not in nots.get(x[0], ())
                     and f"{x[0]}:{x[1]}" not in skip), key=lambda x: (-x[2], -x[5]))
     out = []
     for at in range(0, len(picks), 150):
