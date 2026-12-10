@@ -1609,6 +1609,14 @@
     window.history.pushState({}, "", path);
     window.dispatchEvent(new PopStateEvent("popstate"));
   };
+  // (links to Stash pages in Review are real links: a plain click opens the page here (Back comes back to Review);
+  // cmd / ctrl / shift-click, a middle click or "Open in new tab" are left to the browser - asked on the forum,
+  // 2026-12-10. plainClick: true when it's a plain click, which it then takes over.)
+  const plainClick = (e) => {
+    if (e.defaultPrevented || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return false;
+    e.preventDefault();
+    return true;
+  };
   const FACE_ICON =
     '<svg class="svg-inline--fa nav-menu-icon d-block d-xl-inline mb-2 mb-xl-0" viewBox="0 0 24 24" width="1em" height="1em" ' +
     'fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
@@ -2203,7 +2211,7 @@
     };
     const chips = (list, path, empty) => list && list.length
       ? h("div", { className: "bta-zoom-chips" }, list.map((x) =>
-          h("button", { key: x.id, type: "button", className: "bta-zoom-chip", onClick: () => open(`/${path}/${x.id}`) }, x.name || x.title || "Gallery")))
+          h("a", { key: x.id, href: `/${path}/${x.id}`, className: "bta-zoom-chip", onClick: (e) => plainClick(e) && open(`/${path}/${x.id}`) }, x.name || x.title || "Gallery")))
       : h("div", { className: "bta-zoom-none" }, empty);
     const f = info && ((info.files || info.visual_files || [])[0] || {});
     const size = f && f.width ? `${f.width}×${f.height}` : "";
@@ -2620,15 +2628,15 @@
     const it = shownIt.type === "tagsub" && swapped
       ? { ...shownIt, child: shownIt.parent, parent: shownIt.child, reasons: ["Switched from the suggestion (tap ⇅ again to switch back)"] } : shownIt;
     const t = it.type;
-    const tagPic = (x, big) => h("button", {
-      type: "button", className: "bta-fr-avatar-btn", title: `See ${x.name}'s page`,
-      onPointerDown: (e) => e.stopPropagation(), onClick: () => onPage(`/tags/${x.id}`),
+    const tagPic = (x, big) => h("a", {
+      href: `/tags/${x.id}`, className: "bta-fr-avatar-btn", title: `See ${x.name}'s page`, draggable: false,
+      onPointerDown: (e) => e.stopPropagation(), onClick: (e) => plainClick(e) && onPage(`/tags/${x.id}`),
     }, h("img", { className: "bta-fr-avatar bta-fr-avatar-tag" + (big ? " bta-tt-big" : ""), src: `/tag/${x.id}/image`, alt: "", draggable: false }),
       h("span", { className: "bta-fr-avatar-hint" }, "View"));
     const items = (n) => `${n} item${n === 1 ? "" : "s"}`;
-    const perfPic = (x) => h("button", {
-      type: "button", className: "bta-fr-avatar-btn", title: `See ${x.name}'s page`,
-      onPointerDown: (e) => e.stopPropagation(), onClick: () => onPage(`/performers/${x.id}`),
+    const perfPic = (x) => h("a", {
+      href: `/performers/${x.id}`, className: "bta-fr-avatar-btn", title: `See ${x.name}'s page`, draggable: false,
+      onPointerDown: (e) => e.stopPropagation(), onClick: (e) => plainClick(e) && onPage(`/performers/${x.id}`),
     }, h("img", { className: "bta-fr-avatar bta-tt-big", src: `/performer/${x.id}/image`, alt: "", draggable: false }),
       h("span", { className: "bta-fr-avatar-hint" }, "View"));
     let top, body, labels;
@@ -2726,7 +2734,7 @@
   }
 
   // "New tag for these?" → "…or add them to a tag you already have"
-  function PickTag({ it, using, onCancel, onPick }) {
+  function PickTag({ it, using, onCancel, onPick, title, nearLabel }) {
     const [q, setQ] = React.useState("");
     const [list, setList] = React.useState([]);
     const [chosen, setChosen] = React.useState(null);
@@ -2756,21 +2764,21 @@
     return h("div", { className: "bta-confirm", onClick: (e) => e.target === e.currentTarget && onCancel() },
       h(DialogBox, { className: "bta-confirm-box bta-cf bta-pick", role: "dialog", "aria-modal": true, "aria-label": "Add them to a tag you already have" },
         h("div", { className: "bta-cf-scroll" },
-          h("div", { className: "bta-confirm-title" }, chosen ? `Tag them ${chosen.name}?` : "Add them to a tag you already have"),
+          h("div", { className: "bta-confirm-title" }, chosen ? `Tag ${using === 1 ? "it" : "them"} ${chosen.name}?` : title || "Add them to a tag you already have"),
           chosen
-            ? h("div", { className: "bta-confirm-text" }, `Adds ${chosen.name} to ${using === 1 ? "this item" : `these ${using} items`} (the ones that don't have it yet).`)
+            ? h("div", { className: "bta-confirm-text" }, `Adds ${chosen.name} to ${using === 1 ? "this one" : `these ${using} items`}${using === 1 ? "." : " (the ones that don't have it yet)."}`)
             : h(React.Fragment, null,
                 h("input", { ref: box, className: "bta-np-name", type: "search", value: q, placeholder: "Search your tags…", onChange: (e) => setQ(e.target.value) }),
                 q.trim().length >= 2 && h("div", { className: "bta-pick-list" },
                   list.length === 0 && h("div", { className: "bta-confirm-text" }, "No tag by that name"), list.map(row)),
-                h("div", { className: "bta-cf-label" }, "Already on some of them"),
+                h("div", { className: "bta-cf-label" }, nearLabel || "Already on some of them"),
                 h("div", { className: "bta-pick-list" },
                   (it.near || []).length === 0 && h("div", { className: "bta-confirm-text" }, "None"),
                   (it.near || []).map(row)))),
         h("div", { className: "bta-confirm-actions" },
           h("button", { type: "button", className: "btn btn-secondary bta-fr-btn bta-fr-btn-skip", onClick: () => (chosen ? setChosen(null) : onCancel()) }, chosen ? "Back" : "Cancel"),
           h("button", { type: "button", className: "btn btn-success bta-fr-btn bta-fr-btn-yes", disabled: !chosen, onClick: () => onPick(chosen) },
-            chosen ? `✓ Tag them ${chosen.name}` : "Pick a tag"))));
+            chosen ? `✓ Tag ${using === 1 ? "it" : "them"} ${chosen.name}` : "Pick a tag"))));
   }
 
   // Galleries tab: add photos to a gallery, add the performers / studio most
@@ -2786,9 +2794,9 @@
       key: c.key, type: "button", className: "bta-np-idea" + (out.has(c.key) ? "" : " active"),
       title: out.has(c.key) ? "Left out - tap to add it" : "Tap to leave it out", onClick: () => toggle(c.key),
     }, (out.has(c.key) ? "" : "✓ ") + (c.kind === "studio" ? "Studio: " : "") + c.label)));
-    const cover = it.gallery && h("button", {
-      type: "button", className: "bta-fr-avatar-btn", title: `See ${it.gallery.name}`,
-      onPointerDown: (e) => e.stopPropagation(), onClick: () => onPage(`/galleries/${it.gallery.id}`),
+    const cover = it.gallery && h("a", {
+      href: `/galleries/${it.gallery.id}`, className: "bta-fr-avatar-btn", title: `See ${it.gallery.name}`, draggable: false,
+      onPointerDown: (e) => e.stopPropagation(), onClick: (e) => plainClick(e) && onPage(`/galleries/${it.gallery.id}`),
     }, h("img", { className: "bta-fr-avatar bta-st-logo bta-gal-cover", src: `/gallery/${it.gallery.id}/cover`, alt: "", draggable: false }),
       h("span", { className: "bta-fr-avatar-hint" }, "View"));
     const labels = {
@@ -2853,9 +2861,9 @@
       s.count - s.scenes - s.photos > 0 ? plural(s.count - s.scenes - s.photos, "gallery").replace("gallerys", "galleries") : ""]
       .filter(Boolean).join(", ") || "nothing in it";
     const t = it.type;
-    const logo = (s) => h("button", {
-      type: "button", className: "bta-fr-avatar-btn", title: `See ${s.name}'s page`,
-      onPointerDown: (e) => e.stopPropagation(), onClick: () => onPage(`/studios/${s.id}`),
+    const logo = (s) => h("a", {
+      href: `/studios/${s.id}`, className: "bta-fr-avatar-btn", title: `See ${s.name}'s page`, draggable: false,
+      onPointerDown: (e) => e.stopPropagation(), onClick: (e) => plainClick(e) && onPage(`/studios/${s.id}`),
     }, h("img", { className: "bta-fr-avatar bta-st-logo", src: `/studio/${s.id}/image`, alt: "", draggable: false }),
       h("span", { className: "bta-fr-avatar-hint" }, "View"));
     const thumbs = (list) => h("div", { className: "bta-st-thumbs" + (t === "delete" ? " big" : "") },
@@ -3029,6 +3037,10 @@
     const [studioPick, setStudioPick] = React.useState({}); // Studios tab: sig -> {keep, off: Set of studio ids}
     const [pickStudio, setPickStudio] = React.useState(null); // "New studio?" card: add to one you have instead
     const [pickTag, setPickTag] = React.useState(null); // "New tag?" card: add to a tag you have instead
+    // Markers: after No, "What is it instead?" - the marker you said No to, and its picker (asked on the forum,
+    // 2026-12-10: the tag you give it is what the next suggestions learn from)
+    const [instead, setInstead] = React.useState(null);
+    const [pickInstead, setPickInstead] = React.useState(false);
     const batchFresh = React.useRef(false);
     const groupsFor = React.useRef(""); // which tab (and filter) the groups belong to
     const [confirmNew, setConfirmNew] = React.useState(null); // { it, name }: "Create a new performer?"
@@ -3276,6 +3288,8 @@
       try {
         if (kind === "yes") await M.yes(one);
         else if (kind === "no") await M.no(one);
+        if (kind === "no" && one.kind === "marker" && tabKey === "tags_markers") setInstead(one);
+        else if (instead && one.kind === "marker" && one.id === instead.id) setInstead(null);
         setUndo((u) => [...u.slice(-19), { kind, it: one }]);
         setCounts((c) => ({ ...c, [kind]: c[kind] + 1 }));
         setQueue((q) => q.filter((x) => keyOf(x) !== k));
@@ -3307,6 +3321,23 @@
       (counts.skip > 0 || (inBatch && (groups || []).length > 0)) &&
         h("button", { type: "button", className: "btn btn-secondary", onClick: () => startOver(false) }, "Show the skipped ones again"));
 
+    async function tagInstead(t) {
+      const one = instead;
+      setPickInstead(false);
+      if (!one) return;
+      try {
+        await setOnKeys([`marker:${one.id}`], "tag_ids", t.id, "ADD");
+        setUndo((u) => [...u.slice(-19), { kind: "instead", it: one, tag: t }]);
+        setCounts((c) => ({ ...c, yes: c.yes + 1 }));
+        // (any card still suggesting that tag for it is answered)
+        setQueue((q) => q.filter((x) => !(x.kind === "marker" && x.id === one.id && String(x.tag) === String(t.id))));
+        setInstead(null);
+        setState((st) => ({ ...st, note: `✓ Tagged that marker ${t.name} - the next suggestions learn from it.` }));
+      } catch (e) {
+        setState((st) => ({ ...st, note: "Couldn't tag it: " + e.message }));
+      }
+    }
+
     async function takeBack() {
       const last = undo[undo.length - 1];
       if (!last || busy) return;
@@ -3331,6 +3362,13 @@
           setUndo((u) => u.slice(0, -1));
           setCounts((c) => ({ ...c, yes: c.yes - b0.added.length, no: c.no - b0.rejected.length }));
           setBatchKey((k) => k + 1); // load that group again
+          return;
+        }
+        if (last.kind === "instead") {   // (the tag given after No comes off the marker again)
+          await setOnKeys([`marker:${last.it.id}`], "tag_ids", last.tag.id, "REMOVE");
+          setUndo((u) => u.slice(0, -1));
+          setCounts((c) => ({ ...c, yes: c.yes - 1 }));
+          setInstead(last.it);
           return;
         }
         const it = last.it;
@@ -3558,8 +3596,9 @@
             h("span", { className: "bta-fr-stamp bta-fr-no", style: { opacity: Math.max(0, -tint) } }, "NO")),
           h("div", { className: "bta-fr-who" },
             assign
-              ? h("button", { type: "button", className: "bta-fr-avatar-btn", title: `See ${cur.performer.name}'s page`,
-                  onClick: () => { reviewReturn = `/performers/${cur.performer.id}`; goTo(`/performers/${cur.performer.id}`); } },
+              ? h("a", { href: `/performers/${cur.performer.id}`, className: "bta-fr-avatar-btn", title: `See ${cur.performer.name}'s page`, draggable: false,
+                  onPointerDown: (e) => e.stopPropagation(),
+                  onClick: (e) => { if (plainClick(e)) { reviewReturn = `/performers/${cur.performer.id}`; goTo(`/performers/${cur.performer.id}`); } } },
                   h("img", { className: "bta-fr-avatar", src: `/performer/${cur.performer.id}/image`, alt: "", draggable: false }),
                   h("span", { className: "bta-fr-avatar-hint" }, "View"))
               : h("span", { className: "bta-np-new", "aria-hidden": true }, "+"),
@@ -3704,8 +3743,8 @@
               h("button", { type: "button", className: "bta-fr-tile-pic", title: "See it big", onClick: () => setZoom({ ...it, picture: picOf(it) }) },
                 h("img", { src: picOf(it), alt: "", loading: "lazy", draggable: false }),
                 (it.kind === "scene" || it.kind === "marker") && h("span", { className: "bta-fr-tile-kind" }, it.kind === "marker" ? "▶ Marker " + clock(it.start) : "▶ Scene")),
-              h("button", { type: "button", className: "bta-fr-tile-who", title: `See ${it.name}'s page`,
-                onClick: () => { reviewReturn = M.page(it); goTo(M.page(it)); } },
+              h("a", { href: M.page(it), className: "bta-fr-tile-who", title: `See ${it.name}'s page`, draggable: false,
+                onClick: (e) => { if (plainClick(e)) { reviewReturn = M.page(it); goTo(M.page(it)); } } },
                 h("img", { className: tab === "tags" || (tab === "check" && it.what !== "p") ? "bta-fr-avatar-tag" : "", src: M.avatar(it), alt: "", loading: "lazy" }),
                 h("span", { className: "bta-fr-tile-name" }, it.name)),
               h("div", { className: "bta-fr-tile-meta" },
@@ -3735,10 +3774,10 @@
             h("span", { className: "bta-fr-stamp bta-fr-yes", style: { opacity: Math.max(0, tint) } }, M.yesStamp || "YES"),
             h("span", { className: "bta-fr-stamp bta-fr-no", style: { opacity: Math.max(0, -tint) } }, M.noStamp)),
           h("div", { className: "bta-fr-who" },
-            h("button", {
-              type: "button", className: "bta-fr-avatar-btn", title: `See ${cur.name}'s page`,
+            h("a", {
+              href: M.page(cur), className: "bta-fr-avatar-btn", title: `See ${cur.name}'s page`, draggable: false,
               onPointerDown: (e) => e.stopPropagation(),
-              onClick: () => { reviewReturn = M.page(cur); goTo(M.page(cur)); },
+              onClick: (e) => { if (plainClick(e)) { reviewReturn = M.page(cur); goTo(M.page(cur)); } },
             },
               h("img", { className: "bta-fr-avatar" + (tab === "tags" || (tab === "check" && cur.what !== "p") ? " bta-fr-avatar-tag" : ""), src: M.avatar(cur), alt: "", draggable: false }),
               h("span", { className: "bta-fr-avatar-hint" }, "View")),
@@ -3799,6 +3838,11 @@
           only && h("button", { type: "button", className: "bta-fr-chip", onClick: () => goTo(`${REVIEW_PAGE}?mode=${tabKey}` + (favOnly ? "&fav=1" : "")) },
             tab === "faces" ? "All performers" : "All tags"))),
       state.note && h("div", { className: "bta-fr-note" }, state.note),
+      instead && tabKey === "tags_markers" && h("div", { className: "bta-instead" },
+        h("img", { src: instead.picture, alt: "", className: "bta-instead-pic" }),
+        h("span", { className: "bta-instead-text" }, "Not ", h("b", null, instead.name), " - what is it?"),
+        h("button", { type: "button", className: "btn btn-primary btn-sm", onClick: () => setPickInstead(true) }, "Pick a tag"),
+        h("button", { type: "button", className: "bta-fr-chip", "aria-label": "Never mind", title: "Never mind", onClick: () => setInstead(null) }, "✕")),
       bodyEl,
       allOf && h(AllItems, {
         it: allOf, out: leftOut[allOf.sig] || new Set(),
@@ -3825,6 +3869,15 @@
           ? { off: (leftOut[zoom._sig] || new Set()).has(zoom.key),
               toggle: () => setLeftOut((lo) => { const n0 = new Set(lo[zoom._sig] || []); if (n0.has(zoom.key)) n0.delete(zoom.key); else n0.add(zoom.key); return { ...lo, [zoom._sig]: n0 }; }) }
           : null,
+      }),
+      pickInstead && instead && h(PickTag, {
+        it: { near: queue.filter((x) => x.kind === "marker" && x.id === instead.id && String(x.tag) !== String(instead.tag))
+          .map((x) => ({ id: x.tag, name: x.name })) },
+        using: 1,
+        title: "What is this marker?",
+        nearLabel: "Also suggested for it",
+        onCancel: () => setPickInstead(false),
+        onPick: tagInstead,
       }),
       pickTag && h(PickTag, {
         it: pickTag,
