@@ -1,6 +1,6 @@
 name: Better Organizing AI Add-on (local AI)
 description: Local AI for Stash - nothing leaves your computer. Tags scenes and images from your own tag list (checked against the items you've already tagged that look most alike), writes titles, recognises performers' faces, finds a scene's studio from the account in its watermark, adds body tags and hair / eye colour, and tidies up studios and galleries. A Review page to accept or undo suggestions with a swipe, "Ask AI" buttons while editing, and tasks for the whole library or new items. Runs on Ollama and a small local helper, on a Mac or any ordinary computer, with no NVIDIA graphics card or online service needed. An add-on for Better Organizing Tools that also works on its own.
-version: "1.9.8"
+version: "1.11.0"
 url: https://github.com/OpenSourceLuffy/stash-plugins/tree/main/plugins/BetterTaggingAI
 exec:
   - python
@@ -158,6 +158,11 @@ tasks:
     description: "Writes the tags each scene would get from its markers to the log. Changes nothing."
     defaultArgs:
       mode: "marker_tags_to_scenes_preview"
+  # --- Search ---
+  - name: "Search: fingerprint scenes' scrubber thumbnails (for search by picture)"
+    description: "Search → By picture finds which video a contact sheet or still is from by comparing it with frames of your scenes. Scenes AI markers looked at have them; this adds them for the rest, from Stash's scrubber thumbnails (Generate → Scrubber sprites). About a second per scene; done scenes are skipped."
+    defaultArgs:
+      mode: "sprite_frames"
   # --- Titles ---
   - name: "Titles: title scenes without one (file name, else AI)"
     description: "Gives scenes without a title one - from the file name if it makes a good one, else from the AI. Existing titles are never changed."
@@ -363,6 +368,10 @@ settings:
     displayName: "Tags: look-alike suggestions on the edit page from (%)"
     description: "On the edit page, show a look-alike tag when at least this share of the most alike items have it. Default 20. The tasks only add a tag at 50% or more - this doesn't change that."
     type: NUMBER
+  tagSkipTags:
+    displayName: "Tags: skip items with these tags"
+    description: "Tag names, separated by commas (e.g. Comics, Drawn). Scenes and images with one of these tags or a child tag, and the images in galleries that have one, are left out of look-alike tags: they aren't learned from, aren't given look-alike suggestions or Check flags, and don't count towards the most used tags the AI model chooses from. Their own tags stay as they are."
+    type: STRING
   tagSynonyms:
     displayName: "Tags: synonyms"
     description: "Words that mean the same, for Review \u2192 Tags \u2192 Similar. Separate with ; - \"Oral = Blowjob\" (the same), \"Blowjob < Oral\" (under it). Common ones are built in."
@@ -393,6 +402,10 @@ settings:
     displayName: "Markers: tag for AI markers"
     description: "The tag AI markers get. Default Scene Shift (made if you don't have it)."
     type: STRING
+  aiMarkerNoStart:
+    displayName: "Markers: no marker at the very start"
+    description: "On: AI markers don't add one at 0:00 (it only marks where the video begins). Markers already added stay - the task \"Markers: redo AI markers with the newest method\" redoes them."
+    type: BOOLEAN
   markerTagsStayOnMarker:
     displayName: "Markers: don't add a marker's tags to its scene"
     description: "Off: a tag you give a marker that its scene doesn't have is added to the scene too."

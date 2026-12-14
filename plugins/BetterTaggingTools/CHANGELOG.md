@@ -4,6 +4,16 @@ Newest first. Versions are what Stash shows under Settings → Plugins. Better O
 [Better Organizing AI Add-on](../BetterTaggingAI) share their code (`btt_core.py`), so some versions
 only bring the other plugin's changes.
 
+## 2.6.8 (2026-12-14)
+
+- Shared code only: markers you've told the AI Add-on what they are get no more suggestions the new "Markers: no marker at the very start" setting, and search by picture (AI Add-on 1.11.0).
+  Nothing changes in Tools itself.
+
+## 2.6.7 (2026-12-14)
+
+- Shared code only: the AI Add-on's new "Tags: skip items with these tags" (AI Add-on 1.10.0). Nothing changes in
+  Tools itself.
+
 ## 2.6.6 (2026-12-14)
 
 - Shared code only: the AI Add-on's Faces → New shows only new people; adding a performer you have is on Faces →

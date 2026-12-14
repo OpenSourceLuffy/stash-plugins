@@ -3957,6 +3957,262 @@ def run_ai_search(stash, plugin_dir, text, kinds=None, limit=60, min_aesthetic=N
     return {"items": items, "weak": weak}
 
 
+# --- search by picture (AI add-on): which video a contact sheet or a still is from
+# The page splits a contact sheet (a grid of frames from one video, often with
+# an info bar on top) into its pictures; each is compared with every frame the
+# add-on keeps (video_frames/: a frame every 8 s or so of each scene AI markers
+# looked at), every AI marker's picture and every scene's and photo's look-alike
+# fingerprint. A scene scores the average, over the sheet's pictures, of how
+# alike its closest frame is - so the video that has all of them wins, not one
+# that happens to have a single close frame. (Asked on the forum, 2026-12-14.)
+# The fingerprints are kept in the face helper (/knn_put, under PICSEARCH_NAME)
+# until they change; each search adds its pictures to the end and compares only
+# those (/knn_stored), so a search sends a few pictures, not the library.
+PICSEARCH_NAME = "picsearch"
+PICSEARCH_MAP = "picture_search_map.json"
+PICSEARCH_K = 600          # closest fingerprints kept per picture
+PICSEARCH_MAX_TILES = 64
+PICSEARCH_SCALE = 127 * 127  # (int8 fingerprints: a dot of this = identical)
+
+
+def _picsearch_version(plugin_dir):
+    """Changes when any kept fingerprint changes (new frames, a scan)."""
+    parts = []
+    for sub in ("video_frames", SPRITE_FOLDER):
+        with contextlib.suppress(OSError):
+            st = [e.stat() for e in os.scandir(os.path.join(plugin_dir, sub)) if e.name.endswith(".json")]
+            parts.append(f"{sub}{len(st)}-{max((x.st_mtime_ns for x in st), default=0)}")
+    for n in ("look_items.json", "marker_looks.json"):
+        with contextlib.suppress(OSError):
+            parts.append(str(os.stat(os.path.join(plugin_dir, n)).st_mtime_ns))
+    return hashlib.sha1("|".join(parts).encode()).hexdigest()[:16]
+
+
+def _picsearch_build(stash, plugin_dir, version):
+    """Every fingerprint to compare with, and what each one is: (vectors,
+    [[kind, id, seconds or None], ...])."""
+    vectors, where = [], []
+    folder = os.path.join(plugin_dir, "video_frames")
+    with contextlib.suppress(OSError):
+        for e in os.scandir(folder):
+            if not e.name.endswith(".json"):
+                continue
+            with contextlib.suppress(OSError, ValueError, KeyError, TypeError):
+                with open(e.path) as f:
+                    d = json.load(f)
+                sid = e.name[:-5]
+                for row, c in zip(d.get("f") or [], d.get("c") or []):
+                    if c:
+                        vectors.append(c)
+                        where.append(["scene", sid, round(float(row[0]))])
+    with contextlib.suppress(OSError):
+        for e in os.scandir(os.path.join(plugin_dir, SPRITE_FOLDER)):
+            if not e.name.endswith(".json"):
+                continue
+            with contextlib.suppress(OSError, ValueError, KeyError, TypeError):
+                with open(e.path) as f:
+                    d = json.load(f)
+                sid = e.name[:-5]
+                for t, c in zip(d.get("t") or [], d.get("c") or []):
+                    vectors.append(c)
+                    where.append(["scene", sid, round(float(t))])
+    for k, ent in LookCache(plugin_dir).data.items():
+        kind, _, iid = k.partition(":")
+        if (ent or {}).get("e") and kind in ("scene", "image"):
+            vectors.append(ent["e"])
+            where.append([kind, iid, None])
+    with contextlib.suppress(OSError, ValueError):
+        with open(os.path.join(plugin_dir, "marker_looks.json")) as f:
+            looks = json.load(f)
+        if looks:
+            for m in all_markers(stash, "id seconds scene { id }"):
+                ent = looks.get(m["id"])
+                if (ent or {}).get("e"):
+                    vectors.append(ent["e"])
+                    where.append(["scene", m["scene"]["id"], round(float(m["seconds"]))])
+    if not vectors:
+        raise NotReady('nothing to compare with yet - run "Tags: scan scenes and images for look-alikes (do this first)", '
+                       'and AI markers on scenes for frame-by-frame matching')
+    tmp = os.path.join(plugin_dir, f"{PICSEARCH_MAP}.{os.getpid()}.tmp")
+    with open(tmp, "w") as f:
+        json.dump({"version": version, "where": where}, f, separators=(",", ":"))
+    _replace(tmp, os.path.join(plugin_dir, PICSEARCH_MAP))
+    return vectors, where
+
+
+def _picsearch_send(cfg, version, vectors):
+    for at in range(0, len(vectors), KNN_PART):
+        got = _knn_post(cfg, "/knn_put", {"name": PICSEARCH_NAME, "version": version,
+                                          "vectors": vectors[at:at + KNN_PART], "append": at > 0})
+        if got is None:
+            raise RuntimeError("the face helper is too old for search by picture - run face-helper/setup.sh again")
+        if got.get("count") != min(len(vectors), at + KNN_PART):
+            raise RuntimeError("the face helper lost the pictures it was sent (did it restart?) - try again")
+
+
+# Scenes AI markers never looked at have no kept frames, only one overall
+# look - too little to tell which video a contact sheet is from. Stash's
+# scrubber thumbnails (the sprite: 81 small frames across the whole video,
+# made by Generate) fill that in: each is fingerprinted once, into
+# sprite_frames/<scene>.json. (Tested 2026-12-14: a scene without frames came
+# 3rd from a 16-picture sheet and 13th from one still.)
+SPRITE_FOLDER = "sprite_frames"
+
+
+def _parse_vtt(text):
+    """Stash's thumbs.vtt: [(start seconds, [x, y, w, h])]."""
+    out, start = [], None
+    for line in text.splitlines():
+        m = re.match(r"\s*(\d+):(\d+):(\d+(?:\.\d+)?)\s*-->", line)
+        if m:
+            start = int(m.group(1)) * 3600 + int(m.group(2)) * 60 + float(m.group(3))
+            continue
+        m = re.search(r"#xywh=(\d+),(\d+),(\d+),(\d+)", line)
+        if m and start is not None:
+            out.append((start, [int(x) for x in m.groups()]))
+            start = None
+    return out
+
+
+def run_sprite_frames(stash, plugin_dir, limit=None):
+    """Task: fingerprint the scrubber thumbnails of scenes without kept frames,
+    so search by picture can match them frame by frame. Done scenes are
+    skipped; stop and run it again to carry on."""
+    cfg = settings(stash, plugin_dir)
+    have = set()
+    with contextlib.suppress(OSError):
+        have = {f[:-5] for f in os.listdir(os.path.join(plugin_dir, "video_frames")) if f.endswith(".json")}
+    folder = os.path.join(plugin_dir, SPRITE_FOLDER)
+    os.makedirs(folder, exist_ok=True)
+    done = {f[:-5] for f in os.listdir(folder) if f.endswith(".json")}
+    scenes = stash.call("{ findScenes(filter: {per_page: -1}) { scenes { id paths { sprite vtt } } } }")["findScenes"]["scenes"]
+    todo = [x for x in scenes if x["id"] not in have and x["id"] not in done]
+    if limit:
+        todo = todo[:int(limit)]
+    log("info", f"Search by picture: {len(todo)} scene(s) to fingerprint ({len(have)} have AI markers' frames, "
+        f"{len(done)} done before).")
+    made, missing, started = 0, 0, time.time()
+    for n, x in enumerate(todo):
+        progress(n / max(len(todo), 1))
+        try:
+            vtt = stash.fetch(x["paths"]["vtt"])[0].decode("utf-8", "replace")
+            cells = _parse_vtt(vtt)
+            sprite = stash.fetch(x["paths"]["sprite"])[0] if cells else None
+        except Exception:
+            cells, sprite = [], None
+        if not cells or not sprite:
+            missing += 1
+            continue
+        got = picture_helper(cfg, [sprite], boxes=[[c for _, c in cells]])[0] or []
+        rows, clips = [], []
+        for (t, _), e in zip(cells, got):
+            nrm = math.sqrt(sum(v * v for v in e or [])) or 0
+            if nrm:
+                rows.append(round(t, 1))
+                clips.append(q8([v / nrm for v in e]))
+        tmp = os.path.join(folder, f"{x['id']}.json.{os.getpid()}.tmp")
+        with open(tmp, "w") as f:
+            json.dump({"t": rows, "c": clips}, f, separators=(",", ":"))
+        _replace(tmp, os.path.join(folder, f"{x['id']}.json"))
+        made += 1
+    progress(1)
+    log("info", f"Done: {made} scene(s) fingerprinted in {time.time() - started:.0f}s"
+        + (f"; {missing} have no scrubber thumbnails yet (Stash's Generate → Scrubber sprites makes them)" if missing else "") + ".")
+
+
+def run_picture_search(stash, plugin_dir, pictures, limit=40):
+    """Search page → By picture: the scenes (and, for one picture, photos) the
+    pictures come from, best first. pictures: base64 JPEGs - a contact sheet's
+    tiles, or one still."""
+    pictures = [p for p in (pictures or []) if p][:PICSEARCH_MAX_TILES]
+    if not pictures:
+        return {"items": []}
+    cfg = settings(stash, plugin_dir)
+    embs = picture_helper(cfg, [base64.b64decode(p) for p in pictures])
+    tiles = []
+    for e in embs:
+        n = math.sqrt(sum(x * x for x in e or [])) or 0
+        if n:
+            tiles.append(q8([x / n for x in e]))
+    if not tiles:
+        raise RuntimeError("the face helper couldn't read those pictures")
+    version = _picsearch_version(plugin_dir)
+    where = None
+    with contextlib.suppress(OSError, ValueError):
+        with open(os.path.join(plugin_dir, PICSEARCH_MAP)) as f:
+            saved = json.load(f)
+        if saved.get("version") == version:
+            where = saved["where"]
+    n = len(where) if where else 0
+    got = None
+    if where:  # (the face helper may still have them: add this search's pictures to the end)
+        put = _knn_post(cfg, "/knn_put", {"name": PICSEARCH_NAME, "version": version, "vectors": tiles, "append": True})
+        if put and put.get("count", 0) > n:
+            lo = put["count"] - len(tiles)
+            got = _knn_post(cfg, "/knn_stored", {"name": PICSEARCH_NAME, "version": version, "lo": lo, "hi": lo + len(tiles),
+                                                 "base": list(range(n)), "k": PICSEARCH_K})
+            if got and got.get("missing"):
+                got = None
+    if got is None:  # (first search since a change, or the face helper restarted: send them all)
+        vectors, where = _picsearch_build(stash, plugin_dir, version)
+        n = len(where)
+        _picsearch_send(cfg, version, vectors + tiles)
+        got = _knn_post(cfg, "/knn_stored", {"name": PICSEARCH_NAME, "version": version, "lo": n, "hi": n + len(tiles),
+                                             "base": list(range(n)), "k": PICSEARCH_K}) or {}
+    results = got.get("results") or []
+    if len(results) != len(tiles):
+        raise RuntimeError("the face helper couldn't compare the pictures - try again")
+    # per picture: each scene's / photo's closest fingerprint (and where in the video)
+    best = []    # [{(kind, id): (likeness, seconds)}]
+    floors = []  # a picture's k-th likeness: what anything not in its list is at most
+    for near in results:
+        b = {}
+        for j, dot in near:
+            kind, iid, sec = where[j]
+            v = dot / PICSEARCH_SCALE
+            if v > b.get((kind, iid), (-9, None))[0]:
+                b[(kind, iid)] = (v, sec)
+        best.append(b)
+        floors.append(near[-1][1] / PICSEARCH_SCALE if near else 0.0)
+    keys = set().union(*[set(b) for b in best])
+    if len(tiles) > 1:
+        keys = {k for k in keys if k[0] == "scene"}
+    top_of = [max(b, key=lambda k: b[k][0]) if b else None for b in best]
+    ranked = []
+    for key in keys:
+        vals = [b.get(key, (fl, None))[0] for b, fl in zip(best, floors)]
+        score = sum(vals) / len(vals)
+        hits = sorted((b[key] for b in best if key in b and b[key][1] is not None), key=lambda x: -x[0])
+        secs = sorted({sec for _, sec in hits})
+        # (the link opens the video where the closest match is)
+        ranked.append((score, key, sum(1 for t in top_of if t == key), secs, hits[0][1] if hits else None))
+    ranked.sort(key=lambda x: -x[0])
+    ranked = ranked[:int(limit)]
+    info = {}
+    sids = [r[1][1] for r in ranked if r[1][0] == "scene"]
+    iids = [r[1][1] for r in ranked if r[1][0] == "image"]
+    if sids:
+        for x in find_by_ids(stash, "findScenes", "scenes", sids, "id title paths { screenshot } files { basename duration }"):
+            f0 = (x.get("files") or [{}])[0] or {}
+            info[("scene", x["id"])] = (x.get("title") or f0.get("basename") or "", x["paths"]["screenshot"], f"/scenes/{x['id']}",
+                                        f0.get("duration"))
+    if iids:
+        for x in find_by_ids(stash, "findImages", "images", iids, "id title paths { thumbnail } visual_files { ... on BaseFile { basename } }"):
+            info[("image", x["id"])] = (x.get("title") or ((x.get("visual_files") or [{}])[0] or {}).get("basename") or "",
+                                        x["paths"]["thumbnail"], f"/images/{x['id']}", None)
+    items = []
+    for score, key, firsts, secs, at in ranked:
+        got_info = info.get(key)
+        if not got_info:
+            continue  # (deleted since)
+        title, picture, link, dur = got_info
+        items.append({"kind": key[0], "id": key[1], "title": title, "picture": re.sub(r"^https?://[^/]+", "", picture or ""),
+                      "link": link + (f"?t={at}" if at is not None and key[0] == "scene" else ""), "score": round(score, 3),
+                      "firsts": firsts, "times": secs[:12], **({"duration": dur} if dur else {})})
+    frames_scenes = len({w[1] for w in where if w[0] == "scene" and w[2] is not None})
+    return {"items": items, "pictures": len(tiles), "frame_scenes": frames_scenes}
+
+
 # --- most typical tag pictures (AI add-on) ----------------------------------
 # A tag's "typical look" is the average picture fingerprint (look_items.json)
 # of the scenes and photos that carry it - leaving out ones where the add-on
@@ -5441,6 +5697,7 @@ def ai_settings(s):
         # items (and galleries' images) with these tags or their child tags
         # are left out of face matching: CG art, drawings, look-alike sets
         "face_skip_tags": [n.strip().lower() for n in (s.get("faceSkipTags") or "").split(",") if n.strip()],
+        "tag_skip_tags": [n.strip().lower() for n in (s.get("tagSkipTags") or "").split(",") if n.strip()],
         # new items: quick steps right away, AI model steps once at night
         "nightly": bool(s.get("aiNightly")),
         # the body tags task (items not checked yet) as part of the night run
@@ -5668,8 +5925,14 @@ def ai_vocabulary(stash, cfg, plugin_dir):
         f"{{ findTags(filter: {{per_page: -1}}) {{ tags {{ id name {TAG_USES_FIELDS} child_count }} }} }}"
     )["findTags"]["tags"]
     _, excluded = tag_lookup(stash, cfg, plugin_dir)
-    usable = [t for t in tags if t["id"] not in excluded and uses(t) > 0]
-    usable.sort(key=lambda t: -uses(t))
+    skipped = Counter()   # ("Tags: skip items with these tags": their tags don't count towards the most used)
+    skip = tag_skip_keys(stash, cfg)
+    if skip:
+        with contextlib.suppress(Exception):
+            skipped = Counter(t for k, ts in all_item_tags(stash).items() if k in skip for t in ts)
+    use = {t["id"]: uses(t) - skipped.get(t["id"], 0) for t in tags}
+    usable = [t for t in tags if t["id"] not in excluded and use[t["id"]] > 0]
+    usable.sort(key=lambda t: -use[t["id"]])
     if len(usable) < cfg["ai"]["vocab_size"]:
         # (a new library: tags made but not on anything yet still count, after the used ones)
         usable += sorted((t for t in tags if t["id"] not in excluded and not uses(t)), key=lambda t: t["name"].lower())
@@ -6476,8 +6739,11 @@ class LookIndex:
         reviewed = organized_keys(stash)
         self.names = {t["id"]: t["name"] for t in stash.call("{ findTags(filter: {per_page: -1}) { tags { id name } } }")["findTags"]["tags"]
                       if t["id"] not in excluded}
+        self.skip = tag_skip_keys(stash, cfg)  # ("Tags: skip items with these tags")
         self.rows = []  # (key, fingerprint, tags you gave it)
         for key, ent in self.cache.data.items():
+            if key in self.skip:
+                continue
             t = tags.get(key)
             if t and ent.get("e"):
                 t = t - set(excluded) - (set() if key in reviewed else set(machine.get(key, [])))
@@ -6489,7 +6755,7 @@ class LookIndex:
 
     def scores(self, vec, skip=None):
         """{tag id: 0-1} from the LOOK_K most alike tagged items."""
-        if not vec or not self.rows:
+        if not vec or not self.rows or skip in self.skip:
             return {}
         best = heapq.nlargest(LOOK_K, ((sum(map(operator.mul, vec, r[1])), n) for n, r in enumerate(self.rows)
                                        if r[0] != skip))
@@ -6505,6 +6771,8 @@ class LookIndex:
         return {t: s / total for t, s in out.items() if t not in self.rejected}
 
     def for_item(self, stash, kind, item, compute=True):
+        if f"{kind}:{item['id']}" in self.skip:
+            return {}
         vec = self.cache.vector(stash, self.cfg, kind, item, compute=compute)
         out = self.scores(vec, skip=f"{kind}:{item['id']}") if vec else None
         if kind == "scene":
@@ -9745,20 +10013,19 @@ FACE_ITEM_FIELDS = {
 _FACE_SKIP = {}
 
 
-def face_skip_keys(stash, cfg):
-    """The items left out of face matching (setting "Faces: skip items with
-    these tags"): {"scene:1", "image:2", ...} - those with one of the tags or
-    a child tag, and the images in galleries that have one."""
-    names = tuple(cfg["ai"].get("face_skip_tags") or ())
+def _skip_keys(stash, names, what, memo):
+    """The items "<what>: skip items with these tags" covers: {"scene:1", "image:2", ...} - those with one of the
+    tags or a child tag, and the images in galleries that have one."""
+    names = tuple(sorted(names or ()))
     if not names:
         return frozenset()
-    if names in _FACE_SKIP:
-        return _FACE_SKIP[names]
+    if names in memo:
+        return memo[names]
     tags = stash.call("{ findTags(filter: {per_page: -1}) { tags { id name } } }")["findTags"]["tags"]
     ids = [t["id"] for t in tags if t["name"].strip().lower() in names]
     missing = set(names) - {t["name"].strip().lower() for t in tags if t["id"] in ids}
     if missing:
-        log("warning", f"Faces: tags to skip not found: {', '.join(sorted(missing))}")
+        log("warning", f"{what}: tags to skip not found: {', '.join(sorted(missing))}")
     keys = set()
     if ids:
         has = {"value": ids, "modifier": "INCLUDES", "depth": -1}
@@ -9775,8 +10042,24 @@ def face_skip_keys(stash, cfg):
             keys |= {f"image:{x['id']}" for x in stash.call(
                 "query($g: [ID!]) { findImages(image_filter: {galleries: {value: $g, modifier: INCLUDES}}, filter: {per_page: -1}) "
                 "{ images { id } } }", {"g": gals})["findImages"]["images"]}
-    _FACE_SKIP[names] = frozenset(keys)
-    return _FACE_SKIP[names]
+    memo[names] = frozenset(keys)
+    return memo[names]
+
+
+def face_skip_keys(stash, cfg):
+    """The items left out of face matching (setting "Faces: skip items with these tags")."""
+    return _skip_keys(stash, cfg["ai"].get("face_skip_tags"), "Faces", _FACE_SKIP)
+
+
+_TAG_SKIP = {}
+
+
+def tag_skip_keys(stash, cfg):
+    """The items left out of look-alike tags (setting "Tags: skip items with these tags"): not learned from, given
+    no look-alike suggestions or Check flags, and not counted for the AI model's most used tags. For e.g. comic
+    pages: drawn, and each one with its whole comic's tags - they were 40% of what the look-alikes learned from,
+    and every photo's closest look-alikes were then pages with tags they don't show (2026-12-14)."""
+    return _skip_keys(stash, cfg["ai"].get("tag_skip_tags"), "Tags", _TAG_SKIP)
 
 
 class FaceCache:
@@ -10165,7 +10448,7 @@ def _tag_review_compute(stash, cfg, plugin_dir, excluded, progress_cb=None):
     looks = LookIndex(stash, cfg, plugin_dir, excluded)
     if not looks.ready():
         raise NotReady('not enough look-alikes yet - run "Tags: scan scenes and images for look-alikes (do this first)" first')
-    keys = [k for k, ent in looks.cache.data.items() if ent.get("e")]
+    keys = [k for k, ent in looks.cache.data.items() if ent.get("e") and k not in looks.skip]
     pos = {k: i for i, k in enumerate(keys)}
     rows = {pos[r[0]]: r for r in looks.rows if r[0] in pos}
     nn = look_knn(cfg, [looks.cache.data[k]["e"] for k in keys], sorted(rows), LOOK_K, progress_cb)
@@ -10188,11 +10471,11 @@ def _tag_review_compute(stash, cfg, plugin_dir, excluded, progress_cb=None):
     return found, looks.names, len(keys)
 
 
-def _tag_review_save(plugin_dir, found, names, n, sig, secs):
+def _tag_review_save(plugin_dir, found, names, n, sig, secs, skip=()):
     path = os.path.join(plugin_dir, "tag_review_cache.json")
     tmp = f"{path}.{os.getpid()}.tmp"  # (two requests at once mustn't share it)
     with open(tmp, "w") as f:
-        json.dump({"at": time.time(), "found": found, "names": names, "n": n, "big": n > KNN_PART,
+        json.dump({"at": time.time(), "found": found, "names": names, "n": n, "big": n > KNN_PART, "skip": sorted(skip),
                    "sig": sig, "secs": round(secs)}, f)
     _replace(tmp, path)
 
@@ -10240,7 +10523,7 @@ def tag_review_job_main(plugin_dir):
         _, excluded = tag_lookup(stash, cfg, plugin_dir)
         sig = scans_sig(plugin_dir, "look_items.json")
         found, names, n = _tag_review_compute(stash, cfg, plugin_dir, excluded, progress_cb)
-        _tag_review_save(plugin_dir, found, names, n, sig, time.time() - started)
+        _tag_review_save(plugin_dir, found, names, n, sig, time.time() - started, cfg["ai"]["tag_skip_tags"])
         note(progress=1.0, pid=0, error=None, done=time.time())
         print(time.strftime("%Y-%m-%d %H:%M:%S"), f"tag review: done - {len(found)} suggestion(s) for {n} picture(s) "
               f"in {round(time.time() - started)} s", flush=True)
@@ -10261,6 +10544,8 @@ def _tag_review_candidates(stash, cfg, plugin_dir, excluded, fresh=False):
             saved = json.load(f)
     if saved is not None and not ("found" in saved and "names" in saved):
         saved = None
+    if saved is not None and saved.get("skip", []) != sorted(cfg["ai"]["tag_skip_tags"]):
+        saved = None  # ("Tags: skip items with these tags" changed: they're worked out again)
     sig = scans_sig(plugin_dir, "look_items.json")
     if saved and not fresh:
         if time.time() - saved.get("at", 0) < TAG_REVIEW_CACHE_SECONDS or (saved.get("big") and saved.get("sig") == sig):
@@ -10269,7 +10554,7 @@ def _tag_review_candidates(stash, cfg, plugin_dir, excluded, fresh=False):
     if n <= KNN_PART:  # (seconds: worked out while you wait)
         started = time.time()
         found, names, n = _tag_review_compute(stash, cfg, plugin_dir, excluded)
-        _tag_review_save(plugin_dir, found, names, n, sig, time.time() - started)
+        _tag_review_save(plugin_dir, found, names, n, sig, time.time() - started, cfg["ai"]["tag_skip_tags"])
         return found, names
     err = None
     with contextlib.suppress(OSError, ValueError):
@@ -11013,7 +11298,8 @@ def _check_candidates(stash, cfg, plugin_dir, excluded, fresh=False):
         with contextlib.suppress(OSError, ValueError, KeyError):
             with open(path) as f:
                 saved = json.load(f)
-            if time.time() - saved.get("at", 0) < TAG_REVIEW_CACHE_SECONDS:
+            if time.time() - saved.get("at", 0) < TAG_REVIEW_CACHE_SECONDS and \
+                    saved.get("skip", []) == sorted(cfg["ai"]["tag_skip_tags"]):
                 return saved["found"], saved["names"]
     found = []
     have = all_item_tags(stash)
@@ -11024,7 +11310,8 @@ def _check_candidates(stash, cfg, plugin_dir, excluded, fresh=False):
         examples = Counter(t for r in looks.rows for t in r[2])
         judged = {t for t, n in examples.items() if n >= CHECK_TAG_EXAMPLES
                   and names.get(t, "").strip().lower() not in BODY_TAG_NAMES}
-        keys = [k for k, ent in looks.cache.data.items() if ent.get("e") and have.get(k, set()) & judged]
+        keys = [k for k, ent in looks.cache.data.items() if ent.get("e") and have.get(k, set()) & judged
+                and k not in looks.skip]
         vecs, idx = [], {}
         for k in set(keys) | {r[0] for r in looks.rows}:
             if looks.cache.data.get(k, {}).get("e"):
@@ -11081,7 +11368,7 @@ def _check_candidates(stash, cfg, plugin_dir, excluded, fresh=False):
                     found.append([key, "p", p["id"], round(best, 3), len(faces)])
     tmp = f"{path}.{os.getpid()}.tmp"  # (two requests at once mustn't share it)
     with open(tmp, "w") as f:
-        json.dump({"at": time.time(), "found": found, "names": names}, f)
+        json.dump({"at": time.time(), "found": found, "names": names, "skip": sorted(cfg["ai"]["tag_skip_tags"])}, f)
     _replace(tmp, path)
     return found, names
 
@@ -14910,6 +15197,10 @@ def run_video_markers(stash, plugin_dir, scene_id, fresh=False, pictures=True):
     card = content_end(stash, f)
     if card < dur - min(VIDEO_END_SKIP, dur * 0.1) - 0.01:
         shifts = [dict(m, end=min(m["end"], round(card))) for m in shifts if m["start"] < card - 1]
+    # the setting "Markers: no marker at the very start": the one at 0:00 is
+    # left out (it only says where the video begins - asked on the forum, 2026-12-14)
+    if plugin_settings(stash, plugin_dir, AI_ID).get("aiMarkerNoStart"):
+        shifts = [m for m in shifts if m["start"] >= 1]
     # the picture: a moment into the new part, so it shows what it shifted to
     pics = (_marker_pictures(stash, A, f["path"], [min(m["end"] - 1, m["start"] + step * 1.5) for m in shifts],
                              [m["start"] for m in shifts])
@@ -15517,6 +15808,14 @@ def _marker_tag_candidates(stash, cfg, plugin_dir, excluded, markers, ai_tag, fr
     return found, names
 
 
+# A marker you said No to and then told what it is (Review → Tags → Markers,
+# "Not X - what is it?"): no more tag suggestions for it (asked on the forum,
+# 2026-12-14 - its other suggestions kept coming back). Kept in
+# tag_review_not.json as this entry in the marker's list, so Undo is the
+# same "tag_review_answer" with no=false.
+MARKER_TOLD = "*"
+
+
 def run_marker_tag_review(stash, plugin_dir, tag=None, limit=40, skip=(), fresh=False):
     """Review page, Tags → Markers: tags for markers, from the marker's own
     look-alikes and the positions seen in it. Same answers as Tags →
@@ -15542,6 +15841,8 @@ def run_marker_tag_review(stash, plugin_dir, tag=None, limit=40, skip=(), fresh=
         if not m or (want and t != want):
             continue
         key = f"marker:{mid}"
+        if MARKER_TOLD in nots.get(key, ()):
+            continue
         have = {x["id"] for x in m.get("tags") or []} | {m["primary_tag"]["id"]}
         tname = names.get(t, "").strip()
         if t not in live or t in excluded or t == ai_tag or tname.lower() in BODY_TAG_NAMES or MARKER_SKIP_TAGS.search(tname):
@@ -15563,7 +15864,7 @@ def run_marker_tag_review(stash, plugin_dir, tag=None, limit=40, skip=(), fresh=
         if not m or (want and t != want) or (mid, t) in merged:
             continue
         have = {x["id"] for x in m.get("tags") or []} | {m["primary_tag"]["id"]}
-        if t in have or t in nots.get(key, ()) or f"{key}:{t}" in skip:
+        if t in have or t in nots.get(key, ()) or MARKER_TOLD in nots.get(key, ()) or f"{key}:{t}" in skip:
             continue
         names.setdefault(t, pose_names.get(t, t))
         merged[(mid, t)] = {"sc": sc, "n": 0, "frames": 0, "looked": 0, "why": why}
@@ -15883,7 +16184,7 @@ def run_pose_review(stash, plugin_dir, tag=None, limit=40, skip=(), fresh=False)
         nots = {k: set(v) for k, v in nots.items()}
     skip, want = set(skip or ()), (str(tag) if tag else None)
     picks = sorted((x for x in found if x[1] in live and (not want or x[1] == want) and x[1] not in nots.get(x[0], ())
-                    and f"{x[0]}:{x[1]}" not in skip), key=lambda x: (-x[2], -x[5]))
+                    and MARKER_TOLD not in nots.get(x[0], ()) and f"{x[0]}:{x[1]}" not in skip), key=lambda x: (-x[2], -x[5]))
     out = []
     for at in range(0, len(picks), 150):
         chunk = picks[at:at + 150]

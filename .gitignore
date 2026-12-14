@@ -50,3 +50,5 @@ plugins/StashBoxSubmit/refresh_last.json
 plugins/BetterTaggingAI/studio_perf_no.json
 plugins/StashBoxSubmit/rate_*.txt
 plugins/*/*.broken.json
+plugins/*/picture_search_map.json
+plugins/*/sprite_frames/

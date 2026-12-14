@@ -531,8 +531,12 @@ body.mlt-tab-on .mlt-tab-item {
 
 /* (a narrow column: no side padding, and smaller cards) */
 :is(.mlt-tab-host, .mlt-side) > :is(.mlt-related, .mlt-similar, .mlt-perf-similar) {
+  /* (in the row, flex 0 0 100% means full width; in this column it would
+     mean full height, leaving a panel-high gap under short sections) */
+  flex: 0 0 auto;
   padding-left: 0;
   padding-right: 0;
+  padding-bottom: 16px;
 }
 
 :is(.mlt-tab-host, .mlt-side) > .mlt-related {
