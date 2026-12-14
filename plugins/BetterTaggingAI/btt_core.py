@@ -298,6 +298,107 @@ def find_by_ids(stash, query, field, ids, fields):
     return stash.call(q, {"ids": ids})[query][field] if ids else []
 
 
+# --- going through a big library ------------------------------------------
+# Tasks over every scene / image list ids (and the few fields needed to pick
+# them) a page at a time, then fetch the items they'll work on in small
+# batches; caches and "done" records are saved every SAVE_SECS, not after
+# every few items (the files get big, and each save rewrites the whole file).
+ITEM_KINDS = {"scene": ("findScenes", "scenes", "scene_filter", "SceneFilterType"),
+              "image": ("findImages", "images", "image_filter", "ImageFilterType")}
+LIST_PAGE = 1000   # items per listing page
+FETCH_BATCH = 200  # items fetched whole at once
+SAVE_SECS = 60     # long tasks save their progress this often (and when they stop)
+
+
+def iter_items(stash, kind, flt=None, fields="id"):
+    """Every scene / image matching the filter, a page at a time - newest
+    first, by id (cheap and steady to page through while the library
+    changes)."""
+    query, field, farg, ftype = ITEM_KINDS[kind]
+    q = f"query($p: {ftype}, $f: FindFilterType) {{ {query}({farg}: $p, filter: $f) {{ {field} {{ {fields} }} }} }}"
+    page = 1
+    while True:
+        items = stash.call(q, {"p": flt or {}, "f": {"page": page, "per_page": LIST_PAGE,
+                                                      "sort": "id", "direction": "DESC"}})[query][field]
+        yield from items
+        if len(items) < LIST_PAGE:
+            return
+        page += 1
+
+
+def fetch_items(stash, ids_by_kind, fields):
+    """(kind, item, n) for the ids listed ({kind: [id]}), fetched whole
+    FETCH_BATCH at a time with fields[kind]. n: how many ids come before
+    this one, counting any deleted since they were listed or skipped (for
+    progress). A batch that can't be fetched is skipped; three in a row,
+    and it stops."""
+    n = failed = 0
+    for kind, ids in ids_by_kind.items():
+        query, field, *_ = ITEM_KINDS[kind]
+        ids = list(ids or [])
+        for at in range(0, len(ids), FETCH_BATCH):
+            chunk = ids[at:at + FETCH_BATCH]
+            try:
+                items = find_by_ids(stash, query, field, chunk, fields[kind])
+                failed = 0
+            except Exception as e:
+                failed += 1
+                if failed >= 3:  # (Stash itself is likely down: stop, don't log every batch)
+                    raise
+                log("warning", f"Couldn't fetch {len(chunk)} {kind}(s) ({e}); skipped this run.")
+                n += len(chunk)
+                continue
+            n += len(chunk) - len(items)  # (deleted since listed)
+            for item in items:
+                yield kind, item, n
+                n += 1
+
+
+def sample_ids(ids_by_kind, limit):
+    """`limit` random ids across the kinds, still {kind: [id]}."""
+    import random  # noqa: PLC0415
+    pairs = [(k, i) for k, v in ids_by_kind.items() for i in v]
+    out = {k: [] for k in ids_by_kind}
+    for k, i in random.sample(pairs, min(limit, len(pairs))):
+        out[k].append(i)
+    return out
+
+
+def save_by_time(cache, saved):
+    """Save the cache if SAVE_SECS have gone by since `saved`; the time of
+    the last save."""
+    if time.monotonic() - saved < SAVE_SECS:
+        return saved
+    cache.save()
+    return time.monotonic()
+
+
+class DoneRecord:
+    """Ids a long task has finished ({key: [id]} in a JSON file), written
+    every SAVE_SECS and by save() - not once per item. `sort`: keep each
+    list sorted by id."""
+
+    def __init__(self, path, sort=False):
+        self.path, self.sort = path, sort
+        self.new = defaultdict(list)
+        self.saved = time.monotonic()
+
+    def add(self, key, item_id):
+        self.new[key].append(item_id)
+        self.saved = save_by_time(self, self.saved)
+
+    def save(self):
+        if not self.new:
+            return
+        with locked_json(self.path) as d:
+            for key, ids in self.new.items():
+                cur = list(d.get(key, []))
+                have = set(cur)
+                cur += [i for i in dict.fromkeys(ids) if i not in have]
+                d[key] = sorted(cur, key=int) if self.sort else cur
+        self.new = defaultdict(list)
+
+
 # Scenes and images deleted from Stash stay in the add-on's records (the faces
 # and looks found in them) until pruned; Review then counted suggestions for
 # them that could never be shown (a Batch group of 374 that loaded nothing).
@@ -5944,28 +6045,26 @@ def ai_check(cfg):
         raise RuntimeError(f'Ollama doesn\'t have the model "{ai["model"]}" - run: ollama pull {ai["model"]}')
 
 
-def ai_targets(stash, cfg, only_untagged, done):
-    """(kind, item) pairs still to do."""
-    out = []
-    for kind, (query, field, farg, ftype) in (("scene", ("findScenes", "scenes", "scene_filter", "SceneFilterType")),
-                                             ("image", ("findImages", "images", "image_filter", "ImageFilterType"))):
-        f = {}
-        if not cfg["ai"]["include_organized"]:
-            f["organized"] = False
-        if only_untagged:
-            f["tag_count"] = {"value": 0, "modifier": "EQUALS"}
-        page = 1
+def ai_targets(stash, cfg, only_untagged, done, kinds=("scene", "image")):
+    """The ids still to do, {kind: [id]} (ids only: fetch_items gets the
+    items, a batch at a time)."""
+    f = {}
+    if not cfg["ai"]["include_organized"]:
+        f["organized"] = False
+    if only_untagged:
+        f["tag_count"] = {"value": 0, "modifier": "EQUALS"}
+    out = {}
+    for kind in kinds:
         skip = set(done.get(kind + "s", []))
-        while True:
-            items = stash.call(
-                f"query($p: {ftype}, $f: FindFilterType) {{ {query}({farg}: $p, filter: $f) {{ {field} {{ {AI_ITEM_FIELDS[kind]} }} }} }}",
-                {"p": f, "f": {"page": page, "per_page": 500, "sort": "created_at", "direction": "DESC"}},
-            )[query][field]
-            out += [(kind, i) for i in items if i["id"] not in skip]
-            if len(items) < 500:
-                break
-            page += 1
+        out[kind] = [i["id"] for i in iter_items(stash, kind, f) if i["id"] not in skip]
     return out
+
+
+def ai_still_wanted(cfg, item, only_untagged):
+    """False for an item tagged (or marked organized) since it was listed."""
+    if only_untagged and item.get("tags"):
+        return False
+    return cfg["ai"]["include_organized"] or not item.get("organized")
 
 
 def item_kinds(value):
@@ -5983,9 +6082,10 @@ def kinds_note(kinds, setting):
     return "" if len(kinds) == 2 else f" (only {kinds[0]}s - setting \"{setting}\")"
 
 
-def run_ai(stash, plugin_dir, only_untagged=False, preview=False, targets=None):
+def run_ai(stash, plugin_dir, only_untagged=False, preview=False, targets=None, ids=None):
     """Task: AI-tag scenes and images. `preview`: 10 random items, nothing
-    saved. `targets`: specific (kind, item) pairs (the automatic job)."""
+    saved. `targets`: specific (kind, item) pairs; `ids`: specific items,
+    {kind: [id]} (the automatic job), fetched a batch at a time."""
     cfg = settings(stash)
     ai_check(cfg)
     vocab, names = ai_vocabulary(stash, cfg, plugin_dir)
@@ -5993,16 +6093,23 @@ def run_ai(stash, plugin_dir, only_untagged=False, preview=False, targets=None):
         log("warning", "No tags to choose from yet: the AI picks from your tags. Make some under Tags (or tag a few "
                        "items), then run this again.")
         return
-    if targets is None:
+    if targets is None and ids is not None:
+        total = sum(len(v) for v in ids.values())
+        targets = ((kind, item) for kind, item, _ in fetch_items(stash, ids, AI_ITEM_FIELDS))
+    elif targets is None:
         with locked_ai_done(plugin_dir) as done:
             done = dict(done)
-        targets = ai_targets(stash, cfg, only_untagged, {} if preview else done)
-        targets = [t for t in targets if t[0] in cfg["ai"]["tag_kinds"]]
+        ids = ai_targets(stash, cfg, only_untagged, {} if preview else done,
+                         [k for k in ("scene", "image") if k in cfg["ai"]["tag_kinds"]])
         if preview:
-            import random
-            targets = random.sample(targets, min(10, len(targets)))
+            ids = sample_ids(ids, 10)
+        total = sum(len(v) for v in ids.values())
+        targets = ((kind, item) for kind, item, _ in fetch_items(stash, ids, AI_ITEM_FIELDS)
+                   if ai_still_wanted(cfg, item, only_untagged))
+    else:
+        total = len(targets)
     what = "Preview" if preview else "AI tagging"
-    log("info", f"{what}: {len(targets)} item(s){kinds_note(cfg['ai']['tag_kinds'], 'Tags: scenes, images or both (AI model)')}, "
+    log("info", f"{what}: {total} item(s){kinds_note(cfg['ai']['tag_kinds'], 'Tags: scenes, images or both (AI model)')}, "
         f"choosing from your {len(names)} most used tags with {cfg['ai']['model']}")
     _, excluded = tag_lookup(stash, cfg, plugin_dir)
     looks = load_look_index(stash, cfg, plugin_dir, excluded)
@@ -6020,6 +6127,34 @@ def run_ai(stash, plugin_dir, only_untagged=False, preview=False, targets=None):
     if limit:
         log("info", f"Skipping the AI model for items with more than {limit} tags already (setting \"Tags: skip items with more tags than (AI model)\")")
     started = time.time()
+    record = DoneRecord(os.path.join(plugin_dir, "ai_done.json"))
+    if looks:
+        looks.cache.save_every = None  # saved by time, in _run_ai_items
+    counts = Counter()
+    try:
+        _run_ai_items(stash, cfg, plugin_dir, targets, total, preview, vocab, names, looks, body, index, limit,
+                      record, counts)
+    finally:
+        record.save()
+        if looks:
+            looks.cache.save()
+    added, tagged, from_names, well_tagged = (counts[k] for k in ("added", "tagged", "from_names", "well_tagged"))
+    took = time.time() - started
+    per = f" ({took / max(total, 1):.1f}s each)" if total else ""
+    names_note = f" Auto tag (file names) {'would add' if preview else 'added'} to {from_names} item(s)." if index is not None else ""
+    if well_tagged:
+        names_note += f" {well_tagged} item(s) already had more than {limit} tags, so the AI model skipped them."
+    if preview:
+        log("info", f"Preview done{per}: {tagged} of {total} items would get new AI tags.{names_note} Nothing was saved.")
+    else:
+        log("info", f"Done{per}: AI added {added} tag(s) to {tagged} of {total} item(s).{names_note}")
+
+
+def _run_ai_items(stash, cfg, plugin_dir, targets, total, preview, vocab, names, looks, body, index, limit,
+                  record, counts):
+    """run_ai's loop over the items; `counts`: added, tagged, from_names,
+    well_tagged."""
+    saved = time.monotonic()
     for n, (kind, item) in enumerate(targets):
         label = f'{kind} {item["id"]}' + (f' "{item["title"]}"' if item.get("title") else "")
         pre_tags = set()
@@ -6030,12 +6165,12 @@ def run_ai(stash, plugin_dir, only_untagged=False, preview=False, targets=None):
                 log("warning", f"{label}: auto tag failed: {e}")
                 pre = []
             if pre:
-                from_names += 1
+                counts["from_names"] += 1
                 log("info", f"{label}: from the file name {'would add' if preview else '+'} {', '.join(pre)}")
         have = ({t["id"] for t in item.get("tags") or []} | set(pre_tags)) - gallery_only_tag_ids(stash, plugin_dir)
         try:
             if limit and len(have) > limit:
-                well_tagged += 1
+                counts["well_tagged"] += 1
                 picked = []  # already well tagged: no AI model step (body tags below still run)
             else:
                 picked = ai_tag_item(stash, cfg, vocab, names, kind, item, apply=not preview, have_too=pre_tags,
@@ -6059,41 +6194,25 @@ def run_ai(stash, plugin_dir, only_untagged=False, preview=False, targets=None):
         if picked is None:
             log("debug", f"{label}: nothing to look at, skipped")
         elif picked:
-            tagged += 1
-            added += len(picked)
+            counts["tagged"] += 1
+            counts["added"] += len(picked)
             log("info", f"{label}: {'would add' if preview else '+'} {', '.join(picked)}")
         else:
             log("debug", f"{label}: no new tags")
         if not preview and picked is not None:
-            with locked_ai_done(plugin_dir) as done:
-                done.setdefault(kind + "s", []).append(item["id"])
-        progress((n + 1) / max(len(targets), 1))
-    if looks:
-        looks.cache.save()
-    took = time.time() - started
-    per = f" ({took / max(len(targets), 1):.1f}s each)" if targets else ""
-    names_note = f" Auto tag (file names) {'would add' if preview else 'added'} to {from_names} item(s)." if index is not None else ""
-    if well_tagged:
-        names_note += f" {well_tagged} item(s) already had more than {limit} tags, so the AI model skipped them."
-    if preview:
-        log("info", f"Preview done{per}: {tagged} of {len(targets)} items would get new AI tags.{names_note} Nothing was saved.")
-    else:
-        log("info", f"Done{per}: AI added {added} tag(s) to {tagged} of {len(targets)} item(s).{names_note}")
+            record.add(kind + "s", item["id"])
+        if looks:
+            saved = save_by_time(looks.cache, saved)
+        progress((n + 1) / max(total, 1))
 
 
 def run_ai_queued(stash, plugin_dir, scene_ids, image_ids):
     """Background job: AI-tag scenes/images that were just added (the kinds
     "Tags: scenes, images or both (AI model)" says)."""
     kinds = settings(stash, plugin_dir)["ai"]["tag_kinds"]
-    targets = []
-    for kind, ids in (("scene", scene_ids), ("image", image_ids)):
-        if not ids or kind not in kinds:
-            continue
-        query, field = ("findScenes", "scenes") if kind == "scene" else ("findImages", "images")
-        items = find_by_ids(stash, query, field, ids, f"{AI_ITEM_FIELDS[kind]}")
-        targets += [(kind, i) for i in items]
-    if targets:
-        run_ai(stash, plugin_dir, targets=targets)
+    ids = {kind: [str(i) for i in v] for kind, v in (("scene", scene_ids), ("image", image_ids)) if v and kind in kinds}
+    if ids:
+        run_ai(stash, plugin_dir, ids=ids)
 
 
 NEW_IDEAS_MAX = 6
@@ -6545,84 +6664,33 @@ def load_look_index(stash, cfg, plugin_dir, excluded=frozenset(), quiet=False):
     return looks
 
 
-LOOK_KINDS = (("scene", "findScenes", "scenes", "scene_filter", "SceneFilterType"),
-              ("image", "findImages", "images", "image_filter", "ImageFilterType"))
 # just enough of an item to tell whether its fingerprint is up to date (item_path)
 LOOK_KEY_FIELDS = {
     "scene": "id files { path }",
     "image": "id visual_files { ... on ImageFile { path } ... on VideoFile { path } }",
 }
-LOOK_PAGE = 1000       # items per listing page
-LOOK_FETCH = 200       # items fetched whole at once for fingerprinting
-LOOK_SAVE_SECS = 60    # a scan saves its fingerprints this often (and when it stops)
 
 
 def _iter_look_targets(stash, cfg, only_untagged, fields=None, kinds=("scene", "image")):
     """(kind, item) for every scene and image (or just the untagged ones), a
-    page at a time - newest first, by id (cheap and steady to page through
-    while the library changes). `fields`: {kind: GraphQL fields}, default
+    page at a time (iter_items). `fields`: {kind: GraphQL fields}, default
     LOOK_ITEM_FIELDS."""
     fields = fields or LOOK_ITEM_FIELDS
-    for kind, query, field, farg, ftype in LOOK_KINDS:
-        if kind not in kinds:
-            continue
-        f = {}
-        if only_untagged:
-            f["tag_count"] = {"value": 0, "modifier": "EQUALS"}
-            if not cfg["ai"]["include_organized"]:
-                f["organized"] = False
-        q = f"query($p: {ftype}, $f: FindFilterType) {{ {query}({farg}: $p, filter: $f) {{ {field} {{ {fields[kind]} }} }} }}"
-        page = 1
-        while True:
-            items = stash.call(q, {"p": f, "f": {"page": page, "per_page": LOOK_PAGE,
-                                                  "sort": "id", "direction": "DESC"}})[query][field]
-            for i in items:
-                yield kind, i
-            if len(items) < LOOK_PAGE:
-                break
-            page += 1
-
-
-def _fetch_look_items(stash, ids_by_kind):
-    """(kind, item, n) for the ids listed ({kind: [id]}), fetched whole
-    LOOK_FETCH at a time. n: how many ids come before this one, counting
-    any deleted since they were listed or skipped (for progress). A batch
-    that can't be fetched is skipped; three in a row, and it stops."""
-    n = failed = 0
-    for kind, query, field, *_ in LOOK_KINDS:
-        ids = ids_by_kind.get(kind) or []
-        for at in range(0, len(ids), LOOK_FETCH):
-            chunk = ids[at:at + LOOK_FETCH]
-            try:
-                items = find_by_ids(stash, query, field, chunk, LOOK_ITEM_FIELDS[kind])
-                failed = 0
-            except Exception as e:
-                failed += 1
-                if failed >= 3:  # (Stash itself is likely down: stop, don't log every batch)
-                    raise
-                log("warning", f"Couldn't fetch {len(chunk)} {kind}(s) ({e}); skipped this run.")
-                n += len(chunk)
-                continue
-            n += len(chunk) - len(items)  # (deleted since listed)
-            for item in items:
-                yield kind, item, n
-                n += 1
-
-
-def _save_by_time(cache, saved):
-    """Save the cache if LOOK_SAVE_SECS have gone by since `saved`; the time
-    of the last save."""
-    if time.monotonic() - saved < LOOK_SAVE_SECS:
-        return saved
-    cache.save()
-    return time.monotonic()
+    f = {}
+    if only_untagged:
+        f["tag_count"] = {"value": 0, "modifier": "EQUALS"}
+        if not cfg["ai"]["include_organized"]:
+            f["organized"] = False
+    for kind in kinds:
+        for i in iter_items(stash, kind, f, fields[kind]):
+            yield kind, i
 
 
 def run_look_scan(stash, plugin_dir):
     """Task: a picture fingerprint for every scene and image (once; changed
     files again). Built for big libraries: it first lists only ids and file
     paths, then fetches the items still to do in small batches, and saves
-    every LOOK_SAVE_SECS (not every few items: the file gets big)."""
+    every SAVE_SECS (not every few items: the file gets big)."""
     with contextlib.suppress(Exception):
         prune_deleted(stash, plugin_dir, every=0)  # (a scan: always)
     cfg = settings(stash, plugin_dir)
@@ -6631,22 +6699,22 @@ def run_look_scan(stash, plugin_dir):
     cache.save_every = None  # saved here, by time
 
     # 1. what's left to do: ids only, so a big library costs little memory
-    left, total = {kind: [] for kind, *_ in LOOK_KINDS}, 0
+    left, total = {kind: [] for kind in ITEM_KINDS}, 0
     for kind, item in _iter_look_targets(stash, cfg, False, fields=LOOK_KEY_FIELDS):
         total += 1
         if not cache.has(kind, item):
             left[kind].append(item["id"])
-        if total % (LOOK_PAGE * 20) == 0:
+        if total % (LIST_PAGE * 20) == 0:
             log("info", f"Listed {total} scene(s)/image(s)...")
     todo = sum(len(v) for v in left.values())
     log("info", f"Fingerprinting {todo} of {total} scene(s)/image(s) ({total - todo} done before). "
         "Well under a second each; you can cancel and run it again to carry on.")
 
-    # 2. fingerprint them, fetching LOOK_FETCH at a time
+    # 2. fingerprint them, fetching FETCH_BATCH at a time
     done = 0
     saved = time.monotonic()
     try:
-        for kind, item, n in _fetch_look_items(stash, left):
+        for kind, item, n in fetch_items(stash, left, LOOK_ITEM_FIELDS):
             progress(n / max(todo, 1))
             try:
                 done += cache.vector(stash, cfg, kind, item) is not None
@@ -6654,7 +6722,7 @@ def run_look_scan(stash, plugin_dir):
                 raise  # the helper is gone: stop (what's done is saved below)
             except Exception as e:
                 log("debug", f"{kind} {item['id']}: {e}")
-            saved = _save_by_time(cache, saved)
+            saved = save_by_time(cache, saved)
     finally:
         cache.save()
     progress(1)
@@ -6672,7 +6740,7 @@ def look_picks(scores, have, names_by_id, limit):
 def run_looks(stash, plugin_dir, preview=False, limit=None):
     """Task: items with no tags get the tags their look-alikes are sure of.
     Like the scan, it lists ids only, then fetches the items in small
-    batches, and saves new fingerprints every LOOK_SAVE_SECS."""
+    batches, and saves new fingerprints every SAVE_SECS."""
     cfg = settings(stash, plugin_dir)
     _, excluded = tag_lookup(stash, cfg, plugin_dir)
     looks = load_look_index(stash, cfg, plugin_dir, excluded)
@@ -6680,15 +6748,11 @@ def run_looks(stash, plugin_dir, preview=False, limit=None):
         return
     names = looks.names
     # ids only, so a big library costs little memory
-    ids = {kind: [] for kind, *_ in LOOK_KINDS}
+    ids = {kind: [] for kind in ITEM_KINDS}
     for kind, item in _iter_look_targets(stash, cfg, True, fields={kind: "id" for kind in ids}):
         ids[kind].append(item["id"])
     if limit:
-        import random
-        pairs = [(k, i) for k, v in ids.items() for i in v]
-        ids = {kind: [] for kind in ids}
-        for k, i in random.sample(pairs, min(limit, len(pairs))):
-            ids[k].append(i)
+        ids = sample_ids(ids, limit)
     total = sum(len(v) for v in ids.values())
     log("info", f"{'Preview: ' if preview else ''}{total} item(s) with no tags; learning from "
         f"{len(looks.rows)} item(s) you've tagged" + (" (nothing is saved)" if preview else ""))
@@ -6699,7 +6763,7 @@ def run_looks(stash, plugin_dir, preview=False, limit=None):
     looks.cache.save_every = None  # saved here, by time
     saved = time.monotonic()
     try:
-        for kind, item, n in _fetch_look_items(stash, ids):
+        for kind, item, n in fetch_items(stash, ids, LOOK_ITEM_FIELDS):
             progress(n / max(total, 1))
             # (tagged or organized since it was listed: leave it be)
             if item.get("tags") or (item.get("organized") and not cfg["ai"]["include_organized"]):
@@ -6707,7 +6771,7 @@ def run_looks(stash, plugin_dir, preview=False, limit=None):
             t, a = _look_tag_item(stash, plugin_dir, cfg, looks, kind, item, preview)
             tagged += t
             added += a
-            saved = _save_by_time(looks.cache, saved)
+            saved = save_by_time(looks.cache, saved)
     finally:
         looks.cache.save()
     progress(1)
@@ -7398,26 +7462,19 @@ def run_body(stash, plugin_dir, preview=False, limit=None, redo=False):
     with locked_json(done_path) as done:
         done = {k: set(v) for k, v in done.items() if isinstance(v, list)}
     skip = (lambda kind: done.get("redo_" + kind + "s", set())) if redo else (lambda kind: done.get(kind + "s", set()))
-    targets = []
+    # ids only, so a big library costs little memory (the items are fetched a batch at a time)
+    all_org = redo or cfg["ai"]["include_organized"]
+    ids = {}
     for kind in ("scene", "image"):
-        query, field = ("findScenes", "scenes") if kind == "scene" else ("findImages", "images")
-        f = {} if (redo or cfg["ai"]["include_organized"]) else {"organized": False}
-        page = 1
-        while True:
-            items = stash.call(f"query($p: {kind.capitalize()}FilterType, $f: FindFilterType) {{ {query}({kind}_filter: $p, filter: $f) "
-                               f"{{ {field} {{ {BODY_ITEM_FIELDS[kind]} }} }} }}",
-                               {"p": f, "f": {"page": page, "per_page": 500, "sort": "created_at", "direction": "DESC"}})[query][field]
-            targets += [(kind, i) for i in items if preview or i["id"] not in skip(kind)]
-            if len(items) < 500:
-                break
-            page += 1
+        ids[kind] = [i["id"] for i in iter_items(stash, kind, {} if all_org else {"organized": False})
+                     if preview or i["id"] not in skip(kind)]
     if limit:
-        import random
-        targets = random.sample(targets, min(limit, len(targets)))
+        ids = sample_ids(ids, limit)
+    total = sum(len(v) for v in ids.values())
     if redo and not preview:
         log("info", "Checking every scene and image again (organized ones too, and ones done before). "
             "Items without performers get what's shown but no sizes.")
-    if not targets and not preview:
+    if not total and not preview:
         # nothing left: say why, so a run that ends straight away isn't a mystery
         org = "" if (redo or cfg["ai"]["include_organized"]) else " that isn't marked organized"
         log("info", f"Nothing to do: every scene and image{org} has had body tags already "
@@ -7425,45 +7482,60 @@ def run_body(stash, plugin_dir, preview=False, limit=None, redo=False):
             + ("" if org == "" else "Organized items are left out unless \"AI - include organized items\" is on; ")
             + "\"Tags: redo body tags on all scenes and images\" goes through everything, organized ones too.")
         return
-    log("info", f"{'Preview: ' if preview else ''}body tags for {len(targets)} item(s); sizes known for "
+    log("info", f"{'Preview: ' if preview else ''}body tags for {total} item(s); sizes known for "
         f"{len(body.traits)} performer(s) from your tags" + (" (nothing is saved)" if preview else
                                                                ". Scenes take a few seconds, images under one; cancel and run again to carry on."))
     tagged = added = had = failed = 0
-    for n, (kind, item) in enumerate(targets):
-        progress(n / max(len(targets), 1))
-        label = f'{kind} {item["id"]}' + (f' "{item["title"]}"' if item.get("title") else "")
-        try:
-            if not redo and has_body_tags(item):
+    record = DoneRecord(done_path)
+    try:
+        for kind, item, n in fetch_items(stash, ids, BODY_ITEM_FIELDS):
+            progress(n / max(total, 1))
+            if not all_org and item.get("organized"):
+                continue  # (marked organized since it was listed)
+            res = _body_one(stash, cfg, body, kind, item, preview, redo, plugin_dir, rejected, failed)
+            if res == "failed":
+                failed += 1
+                continue
+            if res == "had":
                 had += 1
-                picks = []
-            else:
-                picks = body_item(stash, cfg, body, kind, item, apply=not preview, plugin_dir=plugin_dir, rejected=rejected)
-        except RuntimeError:
-            raise
-        except Exception as e:
-            failed += 1
-            log("warning" if failed <= 3 else "debug", f"{label}: couldn't check it ({e})")
-            continue
-        if picks:
-            tagged += 1
-            added += len(picks)
-            log("info", f"{label}: {'would add' if preview else '+'} " + ", ".join(f"{name} ({why})" for _, name, why in picks))
-        if not preview:
-            with locked_json(done_path) as d:
-                if item["id"] not in d.setdefault(kind + "s", []):
-                    d[kind + "s"].append(item["id"])
+            elif res:
+                tagged += 1
+                added += len(res)
+            if not preview:
+                record.add(kind + "s", item["id"])
                 if redo:
-                    d.setdefault("redo_" + kind + "s", []).append(item["id"])
+                    record.add("redo_" + kind + "s", item["id"])
+    finally:
+        record.save()
     if redo and not preview:
         # the round is finished: next time starts over
         with locked_json(done_path) as d:
             d.pop("redo_scenes", None)
             d.pop("redo_images", None)
     progress(1)
-    log("info", f"{'Preview done' if preview else 'Done'}: {tagged} of {len(targets)} item(s) "
+    log("info", f"{'Preview done' if preview else 'Done'}: {tagged} of {total} item(s) "
         f"{'would get' if preview else 'got'} {added} body tag(s)."
         + (f" {had} already had body tags and were skipped." if had else "")
         + (f" {failed} couldn't be checked (see the warnings above)." if failed else ""))
+
+
+def _body_one(stash, cfg, body, kind, item, preview, redo, plugin_dir, rejected, failed):
+    """run_body for one item: the tags it picked, "had" (it has body tags
+    already), or "failed". `failed`: how many failed before (the first few
+    are warnings)."""
+    label = f'{kind} {item["id"]}' + (f' "{item["title"]}"' if item.get("title") else "")
+    if not redo and has_body_tags(item):
+        return "had"
+    try:
+        picks = body_item(stash, cfg, body, kind, item, apply=not preview, plugin_dir=plugin_dir, rejected=rejected)
+    except RuntimeError:
+        raise
+    except Exception as e:
+        log("warning" if failed < 3 else "debug", f"{label}: couldn't check it ({e})")
+        return "failed"
+    if picks:
+        log("info", f"{label}: {'would add' if preview else '+'} " + ", ".join(f"{name} ({why})" for _, name, why in picks))
+    return picks
 
 
 # --- new items: quick steps now, AI model steps at night ---------------------
@@ -8535,41 +8607,28 @@ def run_ai_titles(stash, plugin_dir, kinds, preview=False, limit=None, ids=None)
     ai_check(cfg)
     _, excluded = tag_lookup(stash, cfg, plugin_dir)
     names = title_names(stash)
-    todo = []
+    todo = {}
     for kind in kinds:
-        query, field, farg, ftype = {"scene": ("findScenes", "scenes", "scene_filter", "SceneFilterType"),
-                                     "image": ("findImages", "images", "image_filter", "ImageFilterType")}[kind]
+        if ids is not None:  # just these (e.g. new from a scan; ones with a title are left out when fetched)
+            todo[kind] = [str(i) for i in ids.get(kind) or []]
+            continue
         # (organized items too: an empty title is only filled in, never changed - "Tags: include organized" is
         #  about tags, and it used to keep organized scenes untitled without saying so, 2026-12-13)
         f = {"title": {"value": "", "modifier": "IS_NULL"}}
-        page = 1
-        while True:
-            if ids is not None:  # just these (e.g. new from a scan)
-                if not ids.get(kind):
-                    break
-                items = stash.call(
-                    f"query($ids: [ID!]) {{ {query}(ids: $ids, filter: {{per_page: -1}}) {{ {field} {{ {TITLE_ITEM_FIELDS[kind]} }} }} }}",
-                    {"ids": ids[kind]})[query][field]
-                todo += [(kind, i) for i in items if not (i.get("title") or "").strip()]
-                break
-            items = stash.call(
-                f"query($p: {ftype}, $f: FindFilterType) {{ {query}({farg}: $p, filter: $f) {{ {field} {{ {TITLE_ITEM_FIELDS[kind]} }} }} }}",
-                {"p": f, "f": {"page": page, "per_page": 500, "sort": "created_at", "direction": "DESC"}},
-            )[query][field]
-            todo += [(kind, i) for i in items if not (i.get("title") or "").strip()]
-            if len(items) < 500:
-                break
-            page += 1
+        todo[kind] = [i["id"] for i in iter_items(stash, kind, f, "id title") if not (i.get("title") or "").strip()]
     if limit:
-        import random
-        todo = random.sample(todo, min(limit, len(todo)))
+        todo = sample_ids(todo, limit)
+    total = sum(len(v) for v in todo.values())
     what = " and ".join(k + "s" for k in kinds)
-    log("info", f"{len(todo)} {what} without a title" + (" (preview, nothing is saved)" if preview else "")
+    log("info", f"{total} {what} {'to check for' if ids is not None else 'without'} a title"
+        + (" (preview, nothing is saved)" if preview else "")
         + (". The AI takes a few seconds each, so this can take a while; you can cancel it under Settings → Tasks."
-           if len(todo) > 50 else "."))
+           if total > 50 else "."))
     from_file = from_ai = failed = 0
-    for n, (kind, item) in enumerate(todo):
-        progress(n / max(len(todo), 1))
+    for kind, item, n in fetch_items(stash, todo, TITLE_ITEM_FIELDS):
+        progress(n / max(total, 1))
+        if (item.get("title") or "").strip():
+            continue  # (has a title now)
         name = os.path.basename(item_path(kind, item)) or f"{kind} {item['id']}"
         title = title_from_path(item_path(kind, item), names, cfg["spellings"], cfg["titles_keep_names"])
         source = "file name"
@@ -8593,7 +8652,7 @@ def run_ai_titles(stash, plugin_dir, kinds, preview=False, limit=None, ids=None)
             from_file += 1
         log("info", f'{"Would set" if preview else "Set"} {name} → "{title}" ({source})')
     progress(1)
-    log("info", f"{'Preview: ' if preview else 'Done: '}{from_file + from_ai} of {len(todo)} {what} "
+    log("info", f"{'Preview: ' if preview else 'Done: '}{from_file + from_ai} of {total} {what} "
         + ("would get" if preview else "got") + f" a title ({from_file} from the file name, {from_ai} from the AI)"
         + (f"; {failed} had nothing to show the AI or failed" if failed else "")
         + (". Nothing was saved." if preview else "."))
@@ -9549,58 +9608,53 @@ def run_photo_studios(stash, plugin_dir, in_galleries=False, preview=False, limi
     flt = {"studios": {"modifier": "IS_NULL"}}
     if not in_galleries:
         flt["galleries"] = {"modifier": "IS_NULL"}
-    photos, page = [], 1
-    while True:
-        got = stash.call(
-            f"query($p: ImageFilterType, $f: FindFilterType) {{ findImages(image_filter: $p, filter: $f) {{ images {{ {HANDLE_IMAGE_FIELDS} }} }} }}",
-            {"p": flt, "f": {"page": page, "per_page": 500, "sort": "created_at", "direction": "DESC"}})["findImages"]["images"]
-        photos += [x for x in got if not x.get("studio")]
-        if len(got) < 500:
-            break
-        page += 1
     done_path = os.path.join(plugin_dir, "handle_scan.json")
     try:
         with open(done_path) as fh:
-            saved = json.load(fh)
+            done = set(json.load(fh).get("images", []))
     except (OSError, ValueError):
-        saved = {}
-    done = set(saved.get("images", []))
-    if limit:
-        import random
-        photos = random.sample(photos, min(limit, len(photos)))
-    else:
-        photos = [x for x in photos if x["id"] not in done]
+        done = set()
+    # ids only, so a big library costs little memory (the photos are fetched a batch at a time)
+    photos = [x["id"] for x in iter_items(stash, "image", flt, "id studio { id }")
+              if not x.get("studio") and (limit or x["id"] not in done)]
+    del done
+    todo = sample_ids({"image": photos}, limit) if limit else {"image": photos}
+    total = len(todo["image"])
     ctx = accounts_context(stash, plugin_dir)
-    log("info", f"Reading watermarks in {len(photos)} photo(s) without a studio"
+    log("info", f"Reading watermarks in {total} photo(s) without a studio"
         + ("" if in_galleries else " (not in a gallery)") + (" (preview, nothing is saved)" if preview else "")
         + (". A few seconds each, so this takes a while; you can cancel it under Settings → Tasks and run it again to carry on."
-           if len(photos) > 20 else "."))
-    assigned = created = failed = 0
-    for n, ph in enumerate(photos):
-        progress(n / max(len(photos), 1))
-        name = os.path.basename(item_path("image", ph)) or f"image {ph['id']}"
-        try:
-            line, new = process_scene_accounts(stash, cfg, ctx, ph, apply=not preview, kind="image")
-        except RuntimeError:
-            raise
-        except Exception as e:
-            failed += 1
-            log("warning" if failed <= 3 else "debug", f"{name}: skipped ({e})")
-            continue
-        if line:
-            log("info", line)
-            assigned += 1
-            created += new
-        if (n + 1) % 50 == 0:
-            log("info", f"Read {n + 1} of {len(photos)} photo(s): {assigned} got a studio so far ({created} new), "
-                f"{len(ctx['pending'])} account name(s) waiting to be seen a second time")
-        if not preview and not limit:
-            done.add(ph["id"])
-            if n % 10 == 9 or n == len(photos) - 1:
-                with locked_json(done_path) as d:
-                    d["images"] = sorted(set(d.get("images", [])) | done, key=int)
+           if total > 20 else "."))
+    assigned = created = failed = read = 0
+    record = DoneRecord(done_path, sort=True)
+    try:
+        for _, ph, n in fetch_items(stash, todo, {"image": HANDLE_IMAGE_FIELDS}):
+            progress(n / max(total, 1))
+            if ph.get("studio"):
+                continue  # (got one since it was listed)
+            name = os.path.basename(item_path("image", ph)) or f"image {ph['id']}"
+            read += 1
+            try:
+                line, new = process_scene_accounts(stash, cfg, ctx, ph, apply=not preview, kind="image")
+            except RuntimeError:
+                raise
+            except Exception as e:
+                failed += 1
+                log("warning" if failed <= 3 else "debug", f"{name}: skipped ({e})")
+                continue
+            if line:
+                log("info", line)
+                assigned += 1
+                created += new
+            if read % 50 == 0:
+                log("info", f"Read {read} of {total} photo(s): {assigned} got a studio so far ({created} new), "
+                    f"{len(ctx['pending'])} account name(s) waiting to be seen a second time")
+            if not preview and not limit:
+                record.add("images", ph["id"])
+    finally:
+        record.save()
     progress(1)
-    log("info", f"{'Preview: ' if preview else 'Done: '}{assigned} of {len(photos)} photo(s) "
+    log("info", f"{'Preview: ' if preview else 'Done: '}{assigned} of {total} photo(s) "
         + ("would get" if preview else "got") + f" a studio and/or performers from a watermark ({created} new studio(s))"
         + (f"; {failed} couldn't be read" if failed else "") + (". Nothing was saved." if preview else "."))
 
@@ -9610,55 +9664,49 @@ def run_handle_studios(stash, plugin_dir, preview=False, limit=None, use_ai=True
     cfg = settings(stash, plugin_dir)
     if use_ai:
         ai_check(cfg)
-    scenes = []
-    page = 1
-    while True:
-        items = stash.call(
-            f"query($p: SceneFilterType, $f: FindFilterType) {{ findScenes(scene_filter: $p, filter: $f) {{ scenes {{ {HANDLE_SCENE_FIELDS} }} }} }}",
-            {"p": {"studios": {"value": [], "modifier": "IS_NULL"}},
-             "f": {"page": page, "per_page": 500, "sort": "created_at", "direction": "DESC"}},
-        )["findScenes"]["scenes"]
-        scenes += [s_ for s_ in items if not s_.get("studio")]
-        if len(items) < 500:
-            break
-        page += 1
     done_path = os.path.join(plugin_dir, "handle_scan.json")
-    try:
-        with open(done_path) as fh:
-            done = set(json.load(fh).get("scenes", []))
-    except (OSError, ValueError):
-        done = set()
-    if limit:
-        import random
-        scenes = random.sample(scenes, min(limit, len(scenes)))
-    elif use_ai:  # the AI pass skips scenes it has already looked at
-        scenes = [s_ for s_ in scenes if s_["id"] not in done]
+    done = set()
+    if use_ai and not limit:  # the AI pass skips scenes it has already looked at
+        try:
+            with open(done_path) as fh:
+                done = set(json.load(fh).get("scenes", []))
+        except (OSError, ValueError):
+            pass
+    # ids only, so a big library costs little memory (the scenes are fetched a batch at a time)
+    scenes = [x["id"] for x in iter_items(stash, "scene", {"studios": {"value": [], "modifier": "IS_NULL"}}, "id studio { id }")
+              if not x.get("studio") and x["id"] not in done]
+    del done
+    todo = sample_ids({"scene": scenes}, limit) if limit else {"scene": scenes}
+    total = len(todo["scene"])
     ctx = accounts_context(stash, plugin_dir)
-    log("info", f"Looking for OnlyFans / Fansly / Patreon / Instagram / TikTok accounts and studio watermarks in {len(scenes)} scene(s) without a studio"
+    log("info", f"Looking for OnlyFans / Fansly / Patreon / Instagram / TikTok accounts and studio watermarks in {total} scene(s) without a studio"
         + (" (preview, nothing is saved)" if preview else "")
         + (". The AI reads up to 6 frames of each, so this takes a while; you can cancel it under Settings → Tasks and run it again to carry on."
-           if use_ai and len(scenes) > 20 else "."))
+           if use_ai and total > 20 else "."))
     assigned = created = 0
-    for n, sc in enumerate(scenes):
-        progress(n / max(len(scenes), 1))
-        name = os.path.basename(item_path("scene", sc)) or f"scene {sc['id']}"
-        try:
-            line, new = process_scene_accounts(stash, cfg, ctx, sc, apply=not preview, use_ai=use_ai)
-        except Exception as e:
-            log("warning", f"{name}: skipped ({e})")
-            continue
-        if line:
-            log("info", line)
-            assigned += 1
-            created += new
-        if not preview and not limit and use_ai:
-            done.add(sc["id"])
-            if n % 10 == 9 or n == len(scenes) - 1:
-                # (merged: the photo task keeps its own list in the same file)
-                with locked_json(done_path) as d:
-                    d["scenes"] = sorted(set(d.get("scenes", [])) | done, key=int)
+    # (merged into the file: the photo task keeps its own list in it)
+    record = DoneRecord(done_path, sort=True)
+    try:
+        for _, sc, n in fetch_items(stash, todo, {"scene": HANDLE_SCENE_FIELDS}):
+            progress(n / max(total, 1))
+            if sc.get("studio"):
+                continue  # (got one since it was listed)
+            name = os.path.basename(item_path("scene", sc)) or f"scene {sc['id']}"
+            try:
+                line, new = process_scene_accounts(stash, cfg, ctx, sc, apply=not preview, use_ai=use_ai)
+            except Exception as e:
+                log("warning", f"{name}: skipped ({e})")
+                continue
+            if line:
+                log("info", line)
+                assigned += 1
+                created += new
+            if not preview and not limit and use_ai:
+                record.add("scenes", sc["id"])
+    finally:
+        record.save()
     progress(1)
-    log("info", f"{'Preview: ' if preview else 'Done: '}{assigned} of {len(scenes)} scene(s) "
+    log("info", f"{'Preview: ' if preview else 'Done: '}{assigned} of {total} scene(s) "
         + ("would get" if preview else "got") + f" a studio and/or performers from an account or watermark ({created} new studio(s))"
         + (". Nothing was saved." if preview else "."))
 
@@ -9885,6 +9933,7 @@ class FaceCache:
         except (OSError, ValueError):
             self.data = {}
         self.new = {}
+        self.save_every = 25  # new results between saves (None: only when save() is called)
         self.skip = face_skip_keys(stash, cfg) if stash is not None and cfg is not None else frozenset()
         self._hide()
 
@@ -9922,7 +9971,7 @@ class FaceCache:
                 if "t" in entry and len(old.get("t", [])) == len(old["f"]):
                     entry["t"] += old["t"][n0:]
         self.new[key] = entry
-        if len(self.new) >= 25:
+        if self.save_every and len(self.new) >= self.save_every:
             self.save()
         return groups
 
@@ -9974,7 +10023,7 @@ class FaceCache:
         else:
             entry.pop("t", None)
         self.new[key] = entry
-        if len(self.new) >= 25:
+        if self.save_every and len(self.new) >= self.save_every:
             self.save()
         return len(todo)
 
@@ -11674,26 +11723,6 @@ def add_performers(stash, kind, item, ids):
                {"i": {"ids": [item["id"]], "performer_ids": {"ids": sorted(set(ids) - have, key=int), "mode": "ADD"}}})
 
 
-def _face_items(stash, kind, item_filter=None, ids=None):
-    query, field, farg, ftype = {"scene": ("findScenes", "scenes", "scene_filter", "SceneFilterType"),
-                                 "image": ("findImages", "images", "image_filter", "ImageFilterType")}[kind]
-    if ids is not None:
-        if not ids:
-            return []
-        return stash.call(
-            f"query($ids: [ID!]) {{ {query}(ids: $ids, filter: {{per_page: -1}}) {{ {field} {{ {FACE_ITEM_FIELDS[kind]} }} }} }}",
-            {"ids": ids})[query][field]
-    out, page = [], 1
-    while True:
-        items = stash.call(
-            f"query($p: {ftype}, $f: FindFilterType) {{ {query}({farg}: $p, filter: $f) {{ {field} {{ {FACE_ITEM_FIELDS[kind]} }} }} }}",
-            {"p": item_filter or {}, "f": {"page": page, "per_page": 500, "sort": "created_at", "direction": "DESC"}})[query][field]
-        out += items
-        if len(items) < 500:
-            return out
-        page += 1
-
-
 def run_faces(stash, plugin_dir, kinds, preview=False, limit=None, ids=None):
     """Task: find who's in scenes / images without performers. Confident
     matches are added when "Faces: add confident matches automatically" is
@@ -11707,50 +11736,64 @@ def run_faces(stash, plugin_dir, kinds, preview=False, limit=None, ids=None):
     targets = face_targets(stash, cfg)  # (only these are added; faces are compared with everyone)
     if targets is not None and ids is None:
         log("info", f"Faces: only {face_targets_text(cfg)} are added ({len(targets)} of them) - see the Faces settings.")
-    todo = []
+    # ids only, so a big library costs little memory (the items are fetched a batch at a time)
+    todo = {}
     for kind in kinds:
         if ids is not None:
-            todo += [(kind, i) for i in _face_items(stash, kind, ids=ids.get(kind) or [])]
+            todo[kind] = [str(i) for i in ids.get(kind) or []]
         else:
-            todo += [(kind, i) for i in _face_items(stash, kind, {"performer_count": {"value": 0, "modifier": "EQUALS"}})]
+            todo[kind] = [i["id"] for i in iter_items(stash, kind, {"performer_count": {"value": 0, "modifier": "EQUALS"}})]
     if limit:
-        import random
-        todo = random.sample(todo, min(limit, len(todo)))
+        todo = sample_ids(todo, limit)
+    total = sum(len(v) for v in todo.values())
     if ids is None:
-        log("info", f"Looking for known faces in {len(todo)} item(s) without performers"
+        log("info", f"Looking for known faces in {total} item(s) without performers"
             + (" (preview, nothing is saved)" if preview else "" if apply else
                " - only writing suggestions to the log, as \"Faces: add confident matches automatically\" is off"))
     cache = FaceCache(plugin_dir, stash, cfg)
+    cache.save_every = None  # saved here, by time
     added = found = 0
-    for n, (kind, item) in enumerate(todo):
-        if ids is None:
-            progress(n / max(len(todo), 1))
-        name = os.path.basename(item_path(kind, item)) or f"{kind} {item['id']}"
-        try:
-            cands = face_candidates(stash, cfg, index, kind, item, cache)
-        except RuntimeError:
-            cache.save()
-            raise
-        except Exception as e:
-            log("warning", f"{name}: skipped ({e})")
-            continue
-        if not cands:
-            continue
-        found += 1
-        sure = [c for c in cands if confident(cfg, kind, c, cands) and (targets is None or c["id"] in targets)]
-        text = ", ".join(f'{c["name"]} {round(c["score"] * 100)}%' + (f' in {c["pictures"]} frames' if kind == "scene" else "")
-                         for c in cands[:3])
-        if sure and apply:
-            add_performers(stash, kind, item, [c["id"] for c in sure])
-            added += 1
-            log("info", f'{name}: added {", ".join(c["name"] for c in sure)} (looks like: {text})')
-        else:
-            log("info", f'{name}: looks like {text}' + (f' - would add {", ".join(c["name"] for c in sure)}' if sure else ""))
-    cache.save()
+    saved = time.monotonic()
+    try:
+        for kind, item, n in fetch_items(stash, todo, FACE_ITEM_FIELDS):
+            if ids is None:
+                progress(n / max(total, 1))
+                if item.get("performers"):
+                    continue  # (got performers since it was listed)
+            res = _face_one(stash, cfg, index, kind, item, cache, targets, apply)
+            found += res is not None
+            added += bool(res)
+            saved = save_by_time(cache, saved)
+    finally:
+        cache.save()
     if ids is None:
         progress(1)
-        log("info", f"{'Preview: ' if preview else 'Done: '}found a likeness in {found} of {len(todo)} item(s)"
+        log("info", f"{'Preview: ' if preview else 'Done: '}found a likeness in {found} of {total} item(s)"
             + (f"; added performers to {added}" if apply else "") + ("." if apply else ". Nothing was saved."))
+
+
+def _face_one(stash, cfg, index, kind, item, cache, targets, apply):
+    """run_faces for one item: None (no likeness, or it failed), else
+    whether performers were added."""
+    name = os.path.basename(item_path(kind, item)) or f"{kind} {item['id']}"
+    try:
+        cands = face_candidates(stash, cfg, index, kind, item, cache)
+    except RuntimeError:
+        raise  # the helper is gone: stop (run_faces saves what's done)
+    except Exception as e:
+        log("warning", f"{name}: skipped ({e})")
+        return None
+    if not cands:
+        return None
+    sure = [c for c in cands if confident(cfg, kind, c, cands) and (targets is None or c["id"] in targets)]
+    text = ", ".join(f'{c["name"]} {round(c["score"] * 100)}%' + (f' in {c["pictures"]} frames' if kind == "scene" else "")
+                     for c in cands[:3])
+    if sure and apply:
+        add_performers(stash, kind, item, [c["id"] for c in sure])
+        log("info", f'{name}: added {", ".join(c["name"] for c in sure)} (looks like: {text})')
+        return True
+    log("info", f'{name}: looks like {text}' + (f' - would add {", ".join(c["name"] for c in sure)}' if sure else ""))
+    return False
 
 
 def run_face_scan(stash, plugin_dir, kinds=("scene", "image")):
@@ -11762,45 +11805,59 @@ def run_face_scan(stash, plugin_dir, kinds=("scene", "image")):
     cfg = settings(stash, plugin_dir)
     face_helper(cfg, [])  # fails early if the helper isn't running
     cache = FaceCache(plugin_dir, stash, cfg)
-    todo = [(k, i) for k in kinds for i in _face_items(stash, k)]
-    skipped = sum(1 for k, i in todo if f"{k}:{i['id']}" in cache.skip)
-    todo = [(k, i) for k, i in todo if f"{k}:{i['id']}" not in cache.skip]
-    left = [(k, i) for k, i in todo if cache.groups(stash, cfg, k, i, compute=False) is None]
-    log("info", f"Scanning {len(left)} of {len(todo)} scene(s)/image(s) for faces ({len(todo) - len(left)} done before). "
+    cache.save_every = None  # saved here, by time
+    # 1. what's left to do: ids and file paths only, so a big library costs little memory
+    left, scene_ids, total, skipped = {k: [] for k in kinds}, set(), 0, 0
+    for kind in kinds:
+        for item in iter_items(stash, kind, None, LOOK_KEY_FIELDS[kind]):
+            if f"{kind}:{item['id']}" in cache.skip:
+                skipped += 1
+                continue
+            total += 1
+            if kind == "scene":
+                scene_ids.add(item["id"])
+            if cache.groups(stash, cfg, kind, item, compute=False) is None:
+                left[kind].append(item["id"])
+    todo = sum(len(v) for v in left.values())
+    log("info", f"Scanning {todo} of {total} scene(s)/image(s) for faces ({total - todo} done before). "
         "Scenes take a few seconds each, images well under one; you can cancel and run it again to carry on."
         + (f" {skipped} item(s) with the \"Faces: skip items with these tags\" tags are left out." if skipped else ""))
+    # 2. scan them, fetching a batch at a time
     faces = 0
-    for n, (kind, item) in enumerate(left):
-        progress(0.8 * n / max(len(left), 1) if "scene" in kinds else n / max(len(left), 1))
-        try:
-            faces += sum(len(g) for g in cache.groups(stash, cfg, kind, item))
-        except RuntimeError:
-            cache.save()
-            raise
-        except Exception as e:
-            log("debug", f"{kind} {item['id']}: {e}")
-    cache.save()
-    if "scene" in kinds:
-        # markers' pictures: a clear frame of every part of a scene
-        by_scene = defaultdict(list)
-        for m in all_markers(stash, "id seconds screenshot scene { id }"):
-            by_scene[m["scene"]["id"]].append(m)
-        scenes = {i["id"]: i for k, i in todo if k == "scene" and i["id"] in by_scene}
-        looked = 0
-        for n, (sid, item) in enumerate(scenes.items()):
-            progress(0.8 + 0.2 * n / max(len(scenes), 1))
+    share = 0.8 if "scene" in kinds else 1.0
+    saved = time.monotonic()
+    try:
+        for kind, item, n in fetch_items(stash, left, FACE_ITEM_FIELDS):
+            progress(share * n / max(todo, 1))
             try:
-                looked += cache.add_markers(stash, cfg, item, by_scene[sid])
+                faces += sum(len(g) for g in cache.groups(stash, cfg, kind, item))
             except RuntimeError:
-                cache.save()
-                raise
+                raise  # the helper is gone: stop (what's done is saved below)
             except Exception as e:
-                log("debug", f"scene {sid} markers: {e}")
+                log("debug", f"{kind} {item['id']}: {e}")
+            saved = save_by_time(cache, saved)
+        if "scene" in kinds:
+            # 3. markers' pictures: a clear frame of every part of a scene
+            by_scene = defaultdict(list)
+            for m in all_markers(stash, "id seconds screenshot scene { id }"):
+                if m["scene"]["id"] in scene_ids:
+                    by_scene[m["scene"]["id"]].append(m)
+            looked = 0
+            for _, item, n in fetch_items(stash, {"scene": list(by_scene)}, {"scene": "id files { path duration }"}):
+                progress(0.8 + 0.2 * n / max(len(by_scene), 1))
+                try:
+                    looked += cache.add_markers(stash, cfg, item, by_scene[item["id"]])
+                except RuntimeError:
+                    raise
+                except Exception as e:
+                    log("debug", f"scene {item['id']} markers: {e}")
+                saved = save_by_time(cache, saved)
+            if looked:
+                log("info", f"Looked at {looked} marker picture(s) for faces.")
+    finally:
         cache.save()
-        if looked:
-            log("info", f"Looked at {looked} marker picture(s) for faces.")
     progress(1)
-    log("info", f"Done: scanned {len(left)} item(s), {faces} face(s) found.")
+    log("info", f"Done: scanned {todo} item(s), {faces} face(s) found.")
 
 
 def run_face_learn_tagged(stash, plugin_dir):
@@ -11810,29 +11867,38 @@ def run_face_learn_tagged(stash, plugin_dir):
     index = update_face_index(stash, cfg, plugin_dir)
     base = {pid: v["embs"] for pid, v in index.items() if v.get("embs")}
     cache = FaceCache(plugin_dir, stash, cfg)
+    cache.save_every = None  # saved here, by time
     solo = {"performer_count": {"value": 1, "modifier": "EQUALS"}}
-    todo = [(k, i) for k in ("scene", "image") for i in _face_items(stash, k, solo)]
-    todo = [(k, i) for k, i in todo if i["performers"] and i["performers"][0]["id"] in base]
-    log("info", f"Learning from {len(todo)} scene(s)/image(s) where a known performer is the only one"
+    # ids only, so a big library costs little memory (the items are fetched a batch at a time)
+    todo = {k: [i["id"] for i in iter_items(stash, k, solo, "id performers { id }")
+                if i["performers"] and i["performers"][0]["id"] in base]
+            for k in ("scene", "image")}
+    total = sum(len(v) for v in todo.values())
+    log("info", f"Learning from {total} scene(s)/image(s) where a known performer is the only one"
         " (items not scanned for faces yet are scanned now)")
     found = defaultdict(list)  # performer id -> [(likeness, fingerprint)]
-    for n, (kind, item) in enumerate(todo):
-        progress(n / max(len(todo), 1))
-        pid = item["performers"][0]["id"]
-        try:
-            groups = cache.groups(stash, cfg, kind, item)
-        except RuntimeError:
-            cache.save()
-            raise
-        except Exception as e:
-            log("debug", f"{kind} {item['id']}: {e}")
-            continue
-        for faces in groups:
-            for emb in faces:
-                score = max(_dot(emb, e) for e in base[pid])
-                if score >= FACE_SAME_AS_PROFILE:
-                    found[pid].append((score, emb))
-    cache.save()
+    saved = time.monotonic()
+    try:
+        for kind, item, n in fetch_items(stash, todo, FACE_ITEM_FIELDS):
+            progress(n / max(total, 1))
+            if len(item.get("performers") or []) != 1 or item["performers"][0]["id"] not in base:
+                continue  # (its performers changed since it was listed)
+            pid = item["performers"][0]["id"]
+            try:
+                groups = cache.groups(stash, cfg, kind, item)
+            except RuntimeError:
+                raise  # the helper is gone: stop (what's done is saved below)
+            except Exception as e:
+                log("debug", f"{kind} {item['id']}: {e}")
+                continue
+            for faces in groups:
+                for emb in faces:
+                    score = max(_dot(emb, e) for e in base[pid])
+                    if score >= FACE_SAME_AS_PROFILE:
+                        found[pid].append((score, emb))
+            saved = save_by_time(cache, saved)
+    finally:
+        cache.save()
     grew = 0
     with locked_face_index(plugin_dir) as idx:
         for pid, faces in found.items():
