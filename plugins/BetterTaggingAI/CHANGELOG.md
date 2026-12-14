@@ -4,6 +4,12 @@ Newest first. Versions are what Stash shows under Settings → Plugins. The add-
 (`btt_core.py`) with [Better Organizing Tools](../BetterTaggingTools), so some versions only bring
 that plugin's changes.
 
+## 1.9.9 (2026-12-14)
+
+- **The name in a Review card opens its page**, like the picture next to it: "Is this **Melissa M**?" opens the
+  performer, "Tag it **Blowjob**?" the tag. A plain click opens it here (Back returns to the same card); cmd / ctrl
+  / middle-click opens a new tab.
+
 ## 1.9.8 (2026-12-14)
 
 - **Review → Faces → New only shows new people now.** Its "It's [performer]?" cards - items in a performer's own

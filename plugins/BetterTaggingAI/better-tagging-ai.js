@@ -1690,7 +1690,15 @@
   // (links to Stash pages in Review are real links: a plain click opens the page here (Back comes back to Review);
   // cmd / ctrl / shift-click, a middle click or "Open in new tab" are left to the browser - asked on the forum,
   // 2026-12-10. plainClick: true when it's a plain click, which it then takes over.)
-  const plainClick = (e) => {
+  // (the name in a Review card's question - "Is this <b>Melissa M</b>?" - links to its page, like the picture next to it)
+const linkName = (parts, href) => parts.map((x, i) => (href && x && x.type === "b"
+  ? h("a", {
+      key: "qn" + i, href, className: "bta-fr-q-name", title: "See their page", draggable: false,
+      onPointerDown: (e) => e.stopPropagation(),
+      onClick: (e) => { if (plainClick(e)) { reviewReturn = href; goTo(href); } },
+    }, x)
+  : x));
+const plainClick = (e) => {
     if (e.defaultPrevented || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return false;
     e.preventDefault();
     return true;
@@ -3863,7 +3871,7 @@
               h("img", { className: "bta-fr-avatar" + (tab === "tags" || (tab === "check" && cur.what !== "p") ? " bta-fr-avatar-tag" : ""), src: M.avatar(cur), alt: "", draggable: false }),
               h("span", { className: "bta-fr-avatar-hint" }, "View")),
             h("div", { className: "bta-fr-text" },
-              h("div", { className: "bta-fr-q" }, ...M.question(cur)),
+              h("div", { className: "bta-fr-q" }, ...linkName(M.question(cur), M.page && M.page(cur))),
               h("div", { className: "bta-fr-meta" }, M.meta(cur, pct)),
               h("div", { className: "bta-fr-meta" },
                 h("a", { href: cur.kind === "marker" ? `/scenes/${cur.scene}?t=${Math.round(cur.start || 0)}` : `/${cur.kind}s/${cur.id}`,

@@ -2174,3 +2174,14 @@ div.bta-tp-tap { cursor: default; }
 }
 .bta-instead-pic { width: 56px; height: 32px; object-fit: cover; border-radius: 5px; flex: none; }
 .bta-instead-text { flex: 1; min-width: 140px; }
+
+/* Review card: the name in the question links to its page */
+a.bta-fr-q-name,
+a.bta-fr-q-name:hover {
+  color: inherit;
+  text-decoration: none;
+}
+a.bta-fr-q-name:hover b,
+a.bta-fr-q-name:focus-visible b {
+  text-decoration: underline;
+}
