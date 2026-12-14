@@ -1722,7 +1722,10 @@
       avatar: (it) => `/performer/${it.performer}/image`,
       page: (it) => `/performers/${it.performer}`,
       question: (it) => ["Is this ", h("b", null, it.name), "?"],
-      meta: (it, pct) => `${pct(it.score)} alike` +
+      // (besides face matches: items a performer you have is most likely in for another reason - their account's
+      //  studio, a group of look-alikes they're on - with why, and a face score only when there's a face to compare)
+      meta: (it, pct) => it.why ? [it.score != null ? `${pct(it.score)} alike` : "", it.why].filter(Boolean).join(" · ") :
+        `${pct(it.score)} alike` +
         (it.kind === "scene"
           ? (it.times && it.times.length ? ` · seen at ${it.times.map(clock).join(", ")}`
              : ` · best match in ${it.pictures} frame${it.pictures === 1 ? "" : "s"}`)

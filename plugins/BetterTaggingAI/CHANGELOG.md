@@ -4,6 +4,15 @@ Newest first. Versions are what Stash shows under Settings → Plugins. The add-
 (`btt_core.py`) with [Better Organizing Tools](../BetterTaggingTools), so some versions only bring
 that plugin's changes.
 
+## 1.9.8 (2026-12-14)
+
+- **Review → Faces → New only shows new people now.** Its "It's [performer]?" cards - items in a performer's own
+  account studio with nobody on them, or a group of look-alike faces they're already on - suggested adding a
+  performer you already have, which isn't new. They're on **Faces → Suggested** now, one card per photo or scene
+  ("Is this Melissa M?"), first, with why: "in their studio "melimtx" with nobody on it · has the studio's account
+  link", and the face likeness when there's a face to compare. Yes adds them and learns the face; "Not them" is
+  remembered, and groups you'd turned down on New stay turned down.
+
 ## 1.9.7 (2026-12-13)
 
 - **AI details for scenes.** The AI model writes a short description (2-4 sentences) from what's known about a

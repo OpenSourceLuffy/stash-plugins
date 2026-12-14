@@ -4,6 +4,11 @@ Newest first. Versions are what Stash shows under Settings → Plugins. Better O
 [Better Organizing AI Add-on](../BetterTaggingAI) share their code (`btt_core.py`), so some versions
 only bring the other plugin's changes.
 
+## 2.6.6 (2026-12-14)
+
+- Shared code only: the AI Add-on's Faces → New shows only new people; adding a performer you have is on Faces →
+  Suggested (AI Add-on 1.9.8). Nothing changes in Tools itself.
+
 ## 2.6.5 (2026-12-13)
 
 - Shared code only: the AI Add-on's new AI details for scenes (AI Add-on 1.9.7). Nothing changes in Tools itself.

@@ -10603,7 +10603,7 @@ def new_perf_names(xs, n, studios, studio_names, folders, tag_uses, path_of, tag
     return [{"name": c["name"], "why": c["why"], **({"url": c["url"]} if c.get("url") else {})} for c in out[:3]]
 
 
-def run_new_performers(stash, plugin_dir, limit=30, skip=(), fresh=False):
+def run_new_performers(stash, plugin_dir, limit=30, skip=(), fresh=False, assign_only=False):
     """Review page, "New" tab: people seen in several scenes / photos whose
     face matches none of your performers. A group where a quarter or more of
     the items already have the same performer becomes "It's [them]?" (add them to the rest, learn the
@@ -10776,8 +10776,13 @@ def run_new_performers(stash, plugin_dir, limit=30, skip=(), fresh=False):
     # the account is (Review -> Faces -> New, with the face groups above)
     with contextlib.suppress(Exception):
         out += studio_new_cards(stash, plugin_dir, items, out, turned_down, skip)
-    # "It's ..." first (more to go on), then the most items
-    out.sort(key=lambda x: (x["type"] != "assign", -x["count"]))
+    # a performer you already have ("It's [them]?") is a suggestion, not someone new: those are on Faces ->
+    # Suggested, a card for each item (they were cards here too, which was confusing - 2026-12-14)
+    if assign_only:
+        out = [x for x in out if x["type"] == "assign"]
+        return {"items": out, "total": len(out)}
+    out = [x for x in out if x["type"] != "assign"]
+    out.sort(key=lambda x: -x["count"])
     return {"items": out[:limit], "total": len(out)}
 
 
@@ -11306,12 +11311,59 @@ def run_face_review(stash, plugin_dir, performer=None, limit=40, skip=(), favour
                 break
         if len(out) >= limit:
             break
+    extra = _face_review_extra(stash, plugin_dir, index, tagged, skip, want, favs, targets,
+                               {(f"{k}:{i}", p) for _, k, i, p, _ in strong})
+    out = (extra + out)[:limit]
     # the Batch view: how many there are for each performer, biggest first
-    per = Counter(pid for _, _, _, pid, _ in strong)
+    per = Counter([pid for _, _, _, pid, _ in strong] + [x["performer"] for x in extra])
     groups = [{"id": pid, "name": (index.get(pid) or {}).get("name", pid), "count": c} for pid, c in per.most_common()]
     limited = face_targets_text(cfg)
-    return {"items": out, "total": len(strong), "groups": groups,
+    return {"items": out, "total": len(strong) + len(extra), "groups": groups,
             **({"note": f"Only {limited} (Faces settings)."} if limited else {})}
+
+
+def _face_review_extra(stash, plugin_dir, index, tagged, skip, want, favs, targets, seen):
+    """Faces -> Suggested, besides face matches: items a performer you have most likely is in for another
+    reason - in their account's studio with nobody on them, or in a group of look-alike faces that already
+    has them on a good share - one card per item, with why. ("Not them" is remembered like a face match's.)"""
+    out = []
+    no = set()   # (items of groups you turned down on Faces -> New, when these were cards there)
+    with contextlib.suppress(OSError, ValueError, TypeError):
+        with open(os.path.join(plugin_dir, "new_perf_not.json")) as f:
+            no = {k for g in json.load(f).get("groups", []) for k in g}
+
+    def ok(key, pid):
+        return not ((want and pid != want) or (favs is not None and pid not in favs) or (targets is not None and pid not in targets)
+                    or key in no or key in (index.get(pid) or {}).get("not", []) or f"{key}:{pid}" in skip
+                    or key not in tagged or tagged.get(key) or (key, pid) in seen)
+    host = lambda u: re.sub(r"^https?://[^/]+", "", u or "")  # noqa: E731
+    with contextlib.suppress(Exception):
+        for it in run_studio_perf_review(stash, plugin_dir, limit=100000)["items"]:
+            key, pid = f"{it['kind']}:{it['id']}", str(it.get("performer") or "")
+            if it.get("create") or not pid or not ok(key, pid):
+                continue
+            seen = seen | {(key, pid)}
+            why = [f'in their studio "{it["studio"]}" with nobody on it', it.get("why") or ""]
+            out.append(dict(it, performer=pid, picture=host(it.get("picture")), others=0,
+                            why=" · ".join(w for w in why if w)))
+    with contextlib.suppress(Exception):
+        for g in run_new_performers(stash, plugin_dir, limit=100000, assign_only=True)["items"]:
+            if str(g.get("sig", "")).startswith("studio|"):
+                continue  # (the account studio ones: above, item by item, with their own face score)
+            pid = str(g["performer"]["id"])
+            pics = {a["key"]: a for a in g.get("all") or []}
+            why = " · ".join(r for r in g.get("reasons") or [] if r)
+            for key in g.get("missing") or []:
+                if not ok(key, pid):
+                    continue
+                seen = seen | {(key, pid)}
+                kind, iid = key.split(":")
+                a = pics.get(key, {})
+                out.append({"kind": kind, "id": iid, "performer": pid, "name": g["performer"]["name"], "score": None,
+                            "rival": 0, "pictures": 0, "emb": None, "times": [], "best_at": None, "others": 0,
+                            "title": a.get("title", ""), "picture": host(a.get("picture")), "why": why})
+    out.sort(key=lambda x: -(x["score"] if x.get("score") is not None else -1))
+    return out
 
 
 # --- Review -> Faces -> From studio: items in an account's studio with nobody on them -----
