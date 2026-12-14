@@ -92,6 +92,8 @@
 
   // ---- "Ask AI for tags" under the Tags box ---------------------------------
   const ITEM_PAGE = /^\/(scenes|images)\/(\d+)/;
+  // (a marker you've told what it is: no more suggestions for it - btt_core's MARKER_TOLD)
+  const MARKER_TOLD = "*";
 
   function lookList(out) {
     return (out || []).map((t) => ({ id: String(t.id), name: t.name, aliases: [], score: t.score, sure: t.sure }));
@@ -1293,6 +1295,8 @@
        "Markers: scan scenes for positions (for Review)",
        "Markers: preview AI markers on 5 scenes (no changes)",
        "Markers: preview adding their tags to scenes (no changes)"]],
+    ["ai-search", "Search", "Search → By picture: which video a contact sheet or a still is from",
+      ["Search: fingerprint scenes' scrubber thumbnails (for search by picture)"]],
     ["ai-titles", "Titles", "Titles from the AI model for scenes and images without one",
       ["Titles: title scenes without one (file name, else AI)",
        "Titles: title images without one (file name, else AI)",
@@ -1524,9 +1528,9 @@
     ["Setup", ["aiOllamaUrl", "aiModel", "faceHelperUrl", "welcomeOff"]],
     ["Top bar", ["hideNavReview", "hideNavSearch"]],
     ["New items", ["aiAuto", "aiNewAll", "aiTitleKinds", "aiNewDetails", "aiNewPhotoStudios", "aiNightly"]],
-    ["Tags", ["aiTagKinds", "aiTagCount", "aiMaxTags", "aiSkipTagged", "aiIncludeOrganized", "aiNoAutoTag", "aiLookSuggest", "tagSynonyms"]],
+    ["Tags", ["aiTagKinds", "aiTagCount", "aiMaxTags", "aiSkipTagged", "aiIncludeOrganized", "aiNoAutoTag", "aiLookSuggest", "tagSkipTags", "tagSynonyms"]],
     ["Faces", ["faceAutoAssign", "faceOnlyFavourites", "faceMinItems", "faceSkipTags", "faceAutoMin", "faceSuggestMin"]],
-    ["Markers & poses", ["aiMarkerTag", "markerTagsStayOnMarker", "poseTags"]],
+    ["Markers & poses", ["aiMarkerTag", "aiMarkerNoStart", "markerTagsStayOnMarker", "poseTags"]],
     ["Scene covers", ["coverReplaceScraped", "coverReplacePicked", "coverReplaceOrganized"]],
   ];
   const SETTINGS_ON_JOBS_PAGE = ["aiNightTime", "aiTimeZone", "nightJobs", "afterScanJobs"];
@@ -3416,12 +3420,15 @@ const plainClick = (e) => {
       if (!one) return;
       try {
         await setOnKeys([`marker:${one.id}`], "tag_ids", t.id, "ADD");
-        setUndo((u) => [...u.slice(-19), { kind: "instead", it: one, tag: t }]);
+        // you've said what it is: no more suggestions for that marker (forum, 2026-12-14)
+        await ask({ mode: "tag_review_answer", key: `marker:${one.id}`, tag: MARKER_TOLD, no: true });
+        const dropped = queue.filter((x) => x.kind === "marker" && x.id === one.id);
+        setUndo((u) => [...u.slice(-19), { kind: "instead", it: one, tag: t, dropped }]);
         setCounts((c) => ({ ...c, yes: c.yes + 1 }));
-        // (any card still suggesting that tag for it is answered)
-        setQueue((q) => q.filter((x) => !(x.kind === "marker" && x.id === one.id && String(x.tag) === String(t.id))));
+        setQueue((q) => q.filter((x) => !(x.kind === "marker" && x.id === one.id)));
         setInstead(null);
-        setState((st) => ({ ...st, note: `✓ Tagged that marker ${t.name} - the next suggestions learn from it.` }));
+        const others = dropped.filter((x) => String(x.tag) !== String(t.id)).length;
+        setState((st) => ({ ...st, note: `✓ Tagged that marker ${t.name}${others ? ` - its other ${others} suggestion${others === 1 ? " is" : "s are"} gone` : ""}, and it won't get more. The next suggestions learn from it.` }));
       } catch (e) {
         setState((st) => ({ ...st, note: "Couldn't tag it: " + e.message }));
       }
@@ -3455,8 +3462,10 @@ const plainClick = (e) => {
         }
         if (last.kind === "instead") {   // (the tag given after No comes off the marker again)
           await setOnKeys([`marker:${last.it.id}`], "tag_ids", last.tag.id, "REMOVE");
+          await ask({ mode: "tag_review_answer", key: `marker:${last.it.id}`, tag: MARKER_TOLD, no: false });
           setUndo((u) => u.slice(0, -1));
           setCounts((c) => ({ ...c, yes: c.yes - 1 }));
+          if (last.dropped && last.dropped.length) setQueue((q) => [...last.dropped, ...q]);
           setInstead(last.it);
           return;
         }
@@ -4654,6 +4663,223 @@ const plainClick = (e) => {
   const SEARCH_KINDS = [["image", "Photos"], ["scene", "Scenes"], ["marker", "Markers"]];
   const SEARCH_LOOKS = [[0, "Any look"], [55, "Decent+"], [65, "Good+"], [75, "Great+"]];
 
+  // ---- Search by picture: which video a contact sheet (or a still) is from --
+  // The sheet is split here into its pictures (the grid is found from the
+  // background showing between them; an info bar on top is left out), and the
+  // add-on compares each with the frames it keeps of every scene.
+  const PIC_MAX = 1600;   // the picture is looked at this wide at most
+  const TILE_SIDE = 320;  // each piece is sent this big at most
+  function detectGrid(cv) {
+    const W = cv.width, H = cv.height;
+    if (W < 40 || H < 40) return null;
+    const d = cv.getContext("2d").getImageData(0, 0, W, H).data;
+    // the background: the commonest colour round the edge
+    const cnt = new Map();
+    const add = (x, y) => { const i = (y * W + x) * 4; const k = ((d[i] >> 4) << 8) | ((d[i + 1] >> 4) << 4) | (d[i + 2] >> 4); cnt.set(k, (cnt.get(k) || 0) + 1); };
+    for (let x = 0; x < W; x += 2) { add(x, 0); add(x, 1); add(x, H - 1); add(x, H - 2); }
+    for (let y = 0; y < H; y += 2) { add(0, y); add(1, y); add(W - 1, y); add(W - 2, y); }
+    let bg = 0, most = -1;
+    cnt.forEach((v, k) => { if (v > most) { most = v; bg = k; } });
+    const R = ((bg >> 8) & 15) * 16 + 8, G = ((bg >> 4) & 15) * 16 + 8, B = (bg & 15) * 16 + 8;
+    const isBg = (x, y) => { const i = (y * W + x) * 4; return Math.abs(d[i] - R) + Math.abs(d[i + 1] - G) + Math.abs(d[i + 2] - B) < 60; };
+    // runs of "not background" in a profile: [start, end)
+    const runs = (frac, thr, minLen) => {
+      const out = []; let a = -1;
+      for (let i = 0; i <= frac.length; i++) {
+        const on = i < frac.length && frac[i] < thr;
+        if (on && a < 0) a = i;
+        if (!on && a >= 0) { if (i - a >= minLen) out.push([a, i]); a = -1; }
+      }
+      return out;
+    };
+    const usual = (rs) => {   // only the pieces of the usual size (not an info bar or a logo)
+      if (rs.length < 2) return rs;
+      const sz = rs.map((r) => r[1] - r[0]).sort((a, b) => a - b);
+      const med = sz[Math.floor(sz.length / 2)];
+      return rs.filter((r) => Math.abs(r[1] - r[0] - med) <= med * 0.2);
+    };
+    const colFrac = new Float32Array(W);
+    for (let x = 0; x < W; x++) { let n = 0, b = 0; for (let y = 0; y < H; y += 2) { n++; if (isBg(x, y)) b++; } colFrac[x] = b / n; }
+    const cols = usual(runs(colFrac, 0.75, W * 0.04));
+    if (cols.length < 1) return edgeGrid(d, W, H);
+    const rowFrac = new Float32Array(H);
+    for (let y = 0; y < H; y++) {
+      let n = 0, b = 0;
+      for (const [a, e] of cols) for (let x = a; x < e; x += 2) { n++; if (isBg(x, y)) b++; }
+      rowFrac[y] = n ? b / n : 1;
+    }
+    const rows = usual(runs(rowFrac, 0.92, H * 0.03));
+    if (cols.length * rows.length < 2) return edgeGrid(d, W, H);
+    const cells = [];
+    rows.forEach(([y0, y1]) => cols.forEach(([x0, x1]) => cells.push({ x: x0, y: y0, w: x1 - x0, h: y1 - y0 })));
+    return { cells, cols: cols.length, rows: rows.length, top: rows[0][0] / H };
+  }
+  // A sheet with no gaps between its pictures: the cuts are straight lines
+  // where the picture jumps. Each possible number of columns (and of rows,
+  // below an info bar) is scored by how much stronger the jump is on its cut
+  // lines than elsewhere; the most pieces whose every cut is clear wins.
+  function edgeGrid(d, W, H) {
+    const lum = (x, y) => { const i = (y * W + x) * 4; return d[i] * 0.3 + d[i + 1] * 0.59 + d[i + 2] * 0.11; };
+    const ev = new Float32Array(W), eh = new Float32Array(H);
+    for (let x = 1; x < W; x++) { let t = 0, n = 0; for (let y = 0; y < H; y += 3) { t += Math.abs(lum(x, y) - lum(x - 1, y)); n++; } ev[x] = t / n; }
+    for (let y = 1; y < H; y++) { let t = 0, n = 0; for (let x = 0; x < W; x += 3) { t += Math.abs(lum(x, y) - lum(x, y - 1)); n++; } eh[y] = t / n; }
+    const med = (a, lo, hi) => { const v = Array.from(a.slice(lo, hi)).sort((p, q) => p - q); return v[Math.floor(v.length / 2)] || 1e-6; };
+    const at = (a, p) => Math.max(a[p - 1] || 0, a[p] || 0, a[p + 1] || 0);
+    // the weakest cut of n pieces between lo and hi, against the usual jump
+    const cutScore = (a, lo, hi, n) => {
+      const m = med(a, lo, hi); let worst = Infinity;
+      for (let k = 1; k < n; k++) worst = Math.min(worst, at(a, Math.round(lo + (hi - lo) * k / n)) / m);
+      return worst;
+    };
+    const pick = (a, lo, hi, maxN) => {
+      let best = 1;
+      for (let n = 2; n <= maxN; n++) if ((hi - lo) / n >= 40 && cutScore(a, lo, hi, n) >= 4) best = n;
+      return best;
+    };
+    const cols = pick(ev, 0, W, 10);
+    if (cols < 2) return null;
+    // the info bar's bottom: the strongest straight line in the top 30% (or none)
+    let top = 0, topS = 0;
+    const m = med(eh, 0, H);
+    for (let y = 4; y < H * 0.3; y++) if (eh[y] / m > Math.max(6, topS)) { topS = eh[y] / m; top = y; }
+    const tryRows = (y0) => { const n = pick(eh, y0, H, 12); return { n, y0 }; };
+    let r = tryRows(0);
+    if (top) { const r2 = tryRows(top); if (r2.n >= 2 && (r.n < 2 || Math.abs((H - top) / r2.n / (W / cols) - 0.56) < Math.abs(H / Math.max(r.n, 1) / (W / cols) - 0.56))) r = r2; }
+    if (r.n < 1 || cols * r.n < 2) return null;
+    const cells = [], cw = W / cols, ch = (H - r.y0) / r.n;
+    for (let i = 0; i < r.n; i++) for (let j = 0; j < cols; j++)
+      cells.push({ x: Math.round(j * cw), y: Math.round(r.y0 + i * ch), w: Math.round(cw), h: Math.round(ch) });
+    return { cells, cols, rows: r.n, top: r.y0 / H };
+  }
+  function evenGrid(W, H, cols, rows, skipTop) {
+    const y0 = Math.round(H * skipTop), cw = W / cols, ch = (H - y0) / rows, cells = [];
+    for (let r = 0; r < rows; r++) for (let c = 0; c < cols; c++)
+      cells.push({ x: Math.round(c * cw), y: Math.round(y0 + r * ch), w: Math.round(cw), h: Math.round(ch) });
+    return cells;
+  }
+  function cutTiles(cv, cells) {
+    return cells.map((c) => {
+      const ix = c.w * 0.03, iy = c.h * 0.03;  // (a little in from the edges: no borders or gaps)
+      const w = c.w - 2 * ix, hh = c.h - 2 * iy, sc = Math.min(1, TILE_SIDE / Math.max(w, hh));
+      const t = document.createElement("canvas");
+      t.width = Math.max(1, Math.round(w * sc)); t.height = Math.max(1, Math.round(hh * sc));
+      t.getContext("2d").drawImage(cv, c.x + ix, c.y + iy, w, hh, 0, 0, t.width, t.height);
+      return t.toDataURL("image/jpeg", 0.88).split(",")[1];
+    });
+  }
+  const picClock = (s) => { s = Math.max(0, Math.round(s)); const hh = Math.floor(s / 3600), m = Math.floor(s % 3600 / 60), ss = s % 60;
+    return (hh ? hh + ":" + String(m).padStart(2, "0") : m) + ":" + String(ss).padStart(2, "0"); };
+
+  function PictureSearch({ Link }) {
+    const [pic, setPic] = React.useState(null);     // { url, cv, auto }
+    const [manual, setManual] = React.useState(null); // { cols, rows, skip }
+    const [st, setSt] = React.useState({ state: "idle", items: [] });
+    const [drag, setDrag] = React.useState(false);
+    const fileRef = React.useRef(null);
+    const runId = React.useRef(0);
+
+    const load = React.useCallback((file) => {
+      if (!file || !/^image\//.test(file.type || "image/")) return;
+      // (read as a data: address - Stash's page rules may not allow blob: pictures)
+      const reader = new FileReader();
+      reader.onerror = () => setSt({ state: "error", items: [], message: "couldn't read that file" });
+      reader.onload = () => open(String(reader.result));
+      reader.readAsDataURL(file);
+    }, []);
+    const open = (url) => {
+      const img = new Image();
+      img.onload = () => {
+        const sc = Math.min(1, PIC_MAX / img.naturalWidth);
+        const cv = document.createElement("canvas");
+        cv.width = Math.round(img.naturalWidth * sc); cv.height = Math.round(img.naturalHeight * sc);
+        cv.getContext("2d").drawImage(img, 0, 0, cv.width, cv.height);
+        let auto = null;
+        try { auto = detectGrid(cv); } catch (e) { auto = null; }
+        setManual(null);
+        setPic({ url, cv, auto });
+      };
+      img.onerror = () => setSt({ state: "error", items: [], message: "that file isn't a picture this browser can open" });
+      img.src = url;
+    };
+    // paste a picture anywhere on the page
+    React.useEffect(() => {
+      const onPaste = (e) => {
+        const f = [...((e.clipboardData && e.clipboardData.files) || [])].find((x) => /^image\//.test(x.type));
+        if (f) { e.preventDefault(); load(f); }
+      };
+      document.addEventListener("paste", onPaste);
+      return () => document.removeEventListener("paste", onPaste);
+    }, [load]);
+
+    const cells = !pic ? [] : manual ? evenGrid(pic.cv.width, pic.cv.height, manual.cols, manual.rows, manual.skip)
+      : pic.auto ? pic.auto.cells : [{ x: 0, y: 0, w: pic.cv.width, h: pic.cv.height }];
+    const cellsKey = JSON.stringify(cells);
+    // look as soon as the picture (or the grid) is there
+    React.useEffect(() => {
+      if (!pic || !cells.length) return;
+      const id = ++runId.current;
+      setSt({ state: "loading", items: [] });
+      const pictures = cutTiles(pic.cv, cells);
+      ask({ mode: "picture_search", pictures, limit: 40 })
+        .then((r) => { if (id === runId.current) setSt({ state: "done", items: (r && r.items) || [], n: (r && r.pictures) || pictures.length, frames: r && r.frame_scenes }); })
+        .catch((e) => { if (id === runId.current) setSt({ state: "error", items: [], message: e.message }); });
+    }, [pic, cellsKey]);
+
+    const W = pic ? pic.cv.width : 1, H = pic ? pic.cv.height : 1;
+    const grid = manual || (pic && pic.auto ? { cols: pic.auto.cols, rows: pic.auto.rows, skip: Math.round(pic.auto.top * 1000) / 1000 } : { cols: 1, rows: 1, skip: 0 });
+    const setGrid = (k, v) => setManual({ ...grid, [k]: v });
+    const nums = (n) => Array.from({ length: n }, (_, i) => i + 1);
+    const card = (it) => {
+      const inner = [
+        h("div", { className: "bta-search-pic", key: "p" }, h("img", { src: it.picture, loading: "lazy", alt: "" }),
+          h("span", { className: "bta-search-kind" }, it.kind === "image" ? "Photo" : "Scene")),
+        h("div", { className: "bta-search-meta", key: "m" },
+          h("div", { className: "bta-search-title" }, it.title || ""),
+          h("div", { className: "bta-search-sub" }, `match ${Math.round(it.score * 100)}`
+            + (st.n > 1 ? ` · best for ${it.firsts} of ${st.n}` : "")
+            + (it.times && it.times.length ? ` · at ${it.times.slice(0, 4).map(picClock).join(", ")}${it.times.length > 4 ? "…" : ""}` : ""))),
+      ];
+      return Link ? h(Link, { to: it.link, className: "bta-search-card", key: it.kind + it.id }, ...inner)
+        : h("a", { href: it.link, className: "bta-search-card", key: it.kind + it.id }, ...inner);
+    };
+    return h("div", null,
+      h("div", {
+        className: "bta-pics-drop" + (drag ? " over" : ""),
+        onDragOver: (e) => { e.preventDefault(); setDrag(true); },
+        onDragLeave: () => setDrag(false),
+        onDrop: (e) => { e.preventDefault(); setDrag(false); load([...(e.dataTransfer.files || [])][0]); },
+      },
+        h("input", { ref: fileRef, type: "file", accept: "image/*", style: { display: "none" },
+          onChange: (e) => { load(e.target.files[0]); e.target.value = ""; } }),
+        h("button", { type: "button", className: "btn btn-primary", onClick: () => fileRef.current && fileRef.current.click() },
+          pic ? "Choose another picture" : "Choose a picture"),
+        h("span", { className: "bta-pics-or" }, "…or drop or paste one here")),
+      !pic && h("p", { className: "bta-search-help" },
+        "A contact sheet (a grid of frames from a video, with or without an info bar on top) or a single still. Each frame is compared with the frames the add-on keeps of your scenes (one every few seconds), and the scene that has most of them comes first. A sheet finds its video far more surely than one still, which only matches well if it's close to a kept frame."),
+      pic && h("div", { className: "bta-pics-view" },
+        h("div", { className: "bta-pics-img" },
+          h("img", { src: pic.url, alt: "" }),
+          cells.map((c, i) => h("span", { key: i, className: "bta-pics-cell",
+            style: { left: (c.x / W * 100) + "%", top: (c.y / H * 100) + "%", width: (c.w / W * 100) + "%", height: (c.h / H * 100) + "%" } }))),
+        h("div", { className: "bta-pics-grid" },
+          h("div", null, cells.length > 1 ? `Split into ${cells.length} pictures (${grid.cols} × ${grid.rows})` + (manual ? "" : " - found by itself") : "Looked at as one picture"),
+          h("div", { className: "bta-pics-ctl" },
+            h("label", null, "Columns ", h("select", { className: "form-control", value: grid.cols, onChange: (e) => setGrid("cols", +e.target.value) }, nums(10).map((n) => h("option", { key: n, value: n }, n)))),
+            h("label", null, "Rows ", h("select", { className: "form-control", value: grid.rows, onChange: (e) => setGrid("rows", +e.target.value) }, nums(12).map((n) => h("option", { key: n, value: n }, n)))),
+            h("label", null, "Info bar on top ", h("select", { className: "form-control", value: grid.skip, onChange: (e) => setGrid("skip", +e.target.value) },
+              [...new Set([0, 0.05, 0.1, 0.15, 0.2, 0.25, 0.3, grid.skip])].sort((a, b) => a - b)
+                .map((v) => h("option", { key: v, value: v }, v ? Math.round(v * 100) + "%" : "none")))),
+            manual && pic.auto && h("button", { type: "button", className: "bta-fr-chip", onClick: () => setManual(null) }, "Back to the found grid")))),
+      st.state === "loading" && h("div", { className: "bta-fr-empty" }, "Comparing with your scenes' frames… (the first search after a scan takes a little longer)"),
+      st.state === "error" && h("div", { className: "bta-fr-empty" }, "Couldn't search: " + st.message),
+      st.state === "done" && !st.items.length && h("div", { className: "bta-fr-empty" }, "Nothing found."),
+      st.state === "done" && st.items.length > 0 && h("p", { className: "bta-search-help" },
+        st.items[0].firsts >= Math.max(2, Math.ceil(st.n * 0.5)) || (st.n === 1 && st.items[0].score >= 0.9)
+          ? "The first one is very likely it."
+          : "No clear match - these look closest. If the scene isn't in your library or has no frames kept yet, it can't be found: run \"Search: fingerprint scenes' scrubber thumbnails (for search by picture)\" under Settings → Tasks."),
+      st.items.length > 0 && h("div", { className: "bta-search-grid" }, st.items.map(card)));
+  }
+
   function AISearch() {
     const cz = useCaps();
     const winPC = cz.windows || (cz.docker && /Windows/i.test(navigator.userAgent)); // (Windows: the PowerShell commands)
@@ -4663,6 +4889,16 @@ const plainClick = (e) => {
     const [looks, setLooks] = React.useState(Number(params.get("looks") || 0));
     const [st, setSt] = React.useState({ state: "idle", items: [] });
     const Link = api.libraries && api.libraries.ReactRouterDOM && api.libraries.ReactRouterDOM.Link;
+    const [by, setBy] = React.useState(params.get("by") === "picture" ? "picture" : "text");
+    const switchBy = (b) => {
+      setBy(b);
+      const u = new URL(window.location.href);
+      if (b === "picture") u.searchParams.set("by", "picture"); else u.searchParams.delete("by");
+      window.history.replaceState(null, "", u.pathname + u.search);
+    };
+    const byTabs = h("div", { className: "bta-fr-tabs bta-search-by", role: "tablist", "aria-label": "Search by" },
+      [["text", "By description"], ["picture", "By picture"]].map(([k, label]) => h("button", { key: k, type: "button", role: "tab",
+        "aria-selected": by === k, className: "bta-fr-tab" + (by === k ? " active" : ""), onClick: () => by !== k && switchBy(k) }, label)));
 
     const run = React.useCallback(async (q, ks, lk) => {
       if (!q.trim()) return;
@@ -4707,8 +4943,12 @@ const plainClick = (e) => {
           cz.text !== undefined && " · ",
           cz.text !== undefined && h("a", { href: "#", onClick: (e) => { e.preventDefault(); refreshCaps(true); } }, "Check again")));
     }
+    if (by === "picture") {
+      return h("div", { className: "bta-search" }, h("h2", null, "Search by picture"), byTabs, h(PictureSearch, { Link }));
+    }
     return h("div", { className: "bta-search" },
       h("h2", null, "Search by description"),
+      byTabs,
       h("form", { className: "bta-search-form", onSubmit: (e) => { e.preventDefault(); run(text, kinds, looks); } },
         h("input", { type: "search", className: "form-control", value: text, autoFocus: true, enterKeyHint: "search",
           placeholder: "e.g. red dress at the beach, kneeling on a bed, black and white photo",

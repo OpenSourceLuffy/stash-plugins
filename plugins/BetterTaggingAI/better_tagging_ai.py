@@ -194,6 +194,10 @@ def main():
                                                                 args.get("title"), args.get("trim_prev", True) is not False)}))
         elif mode == "marker_add_undo":
             print(json.dumps({"output": c.run_marker_add_undo(stash, args.get("undo"))}))
+        elif mode == "sprite_frames":
+            c.run_sprite_frames(stash, plugin_dir, args.get("limit"))
+        elif mode == "picture_search":
+            print(json.dumps({"output": c.run_picture_search(stash, plugin_dir, args.get("pictures") or [], int(args.get("limit") or 40))}))
         elif mode == "marker_tag_review":
             print(json.dumps({"output": c.run_marker_tag_review(stash, plugin_dir, args.get("tag"), int(args.get("limit") or 40),
                                                                 args.get("skip") or [], bool(args.get("fresh")))}))

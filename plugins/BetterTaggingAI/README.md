@@ -95,6 +95,22 @@ together ("a photo of …", and "a photo of a woman, …" when no person is name
 pictures show once, and at most two results come from one scene, so one video doesn't fill the page.
 When nothing looks much like the words it says so. Poses are its weakest point.
 
+## Search by picture
+
+**Search → By picture** finds which of your videos a **contact sheet** (a grid of frames from one video,
+with or without an info bar on top) or a single still comes from. Choose a picture, drop it on the page
+or paste it. The sheet is split into its frames on your device - the grid is found by itself (from the
+gaps between the frames, or the straight cuts where there are none) and shown outlined; if it's wrong,
+set the columns, rows and info bar by hand. Each frame is compared with the frames the add-on keeps of
+your scenes, and a scene scores how alike its closest frame is to each of the sheet's frames, on
+average - so the video that has all of them comes first. Each result says how many of the frames it was
+the best match for, and opens the video where it matches best.
+
+Frames come from AI markers (a frame every few seconds of each scene they looked at) and, for the other
+scenes, from Stash's scrubber thumbnails (81 across each video): run **"Search: fingerprint scenes'
+scrubber thumbnails (for search by picture)"** once, and in your nightly jobs after AI markers. A sheet
+finds its video far more surely than one still, which only matches well when it's close to a kept frame.
+
 ## Review
 
 **Review** in Stash's menu (on a phone with [Modern UI](../ModernUI): **More → Review**). The top
@@ -707,6 +723,7 @@ Under **Settings → Plugins → Better Organizing AI Add-on (local AI)**:
 | Tags: don't auto tag from file names first | Skip the file-name matching before the AI looks at an item. |
 | Tags: include organized scenes and images | Also add AI, look-alike and body tags to items marked as organized. Titles aren't affected: an organized item with no title still gets one. |
 | Nightly jobs / After-scan jobs | Saved by the Nightly & after-scan jobs page (`/ai-nightly`); easier to change there. |
+| Tags: skip items with these tags | e.g. `Comics, Drawn`: items with one of them (or a child tag), and the images in galleries that have one, are left out of look-alike tags - not learned from, not suggested for, not counted for the AI's most used tags. Their tags stay. |
 | Tags: look-alike suggestions on the edit page from (%) | Edit page "Tags from look-alikes" cut-off (default 20). The tasks only add at 50%+. |
 | Tags: skip items with more tags than (AI model) | Items with more tags (default 5) skip the AI model; body tags still run. 0 never skips. |
 | New items: wait until night for the AI model steps | New items get the quick steps after a scan; the AI model's steps wait for the night. |
@@ -720,6 +737,7 @@ Under **Settings → Plugins → Better Organizing AI Add-on (local AI)**:
 | Faces: likeness needed to suggest (%) | Default 36. |
 | Setup: face helper address | Default `http://host.docker.internal:11535`. |
 | Markers: tag for AI markers | The tag markers added with **Markers → ✨ AI markers** get (Stash needs one). Default *Scene Shift*. |
+| Markers: no marker at the very start | On: AI markers don't add one at 0:00 (it only marks where the video begins). Off by default. |
 | Markers: don't add a marker's tags to its scene | Off (default): a tag you give a marker that its scene doesn't have goes on the scene too. |
 
 AI settings set in Better Organizing Tools before the AI had its own plugin still count until you

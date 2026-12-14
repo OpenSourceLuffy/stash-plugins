@@ -2,6 +2,12 @@
 
 Newest first.
 
+## 1.5.3 (2026-12-14)
+
+- **Refract: no more empty space in the Suggested tab.** Each section (Suggested, More with…, Similar
+  Performers) was stretched to the full height of Refract's side panel, so short rows left a big gap
+  before the next one. They now take only the room they need. Thanks detox22 for the report.
+
 ## 1.5.2 (2026-11-29)
 
 - **Works with the Refract theme:** on wide screens Refract shows scene and image pages side by side,
