@@ -4,6 +4,29 @@ Newest first. Versions are what Stash shows under Settings → Plugins. Better O
 [Better Organizing AI Add-on](../BetterTaggingAI) share their code (`btt_core.py`), so some versions
 only bring the other plugin's changes.
 
+## 2.6.5 (2026-12-13)
+
+- Shared code only: the AI Add-on's new AI details for scenes (AI Add-on 1.9.7). Nothing changes in Tools itself.
+
+## 2.6.4 (2026-12-13)
+
+Names that say what they do - your settings keep their values, and job lists with the old task names keep working.
+
+- **"Top tags: tags to ignore" is now "Tags: never add or suggest these"**: neither plugin adds or suggests these
+  tags anywhere - not just as top tags, but also in the AI add-on's tags, Review, titles and so on.
+- **"Top tags: don't refresh on edit" is now "Top tags: don't update performers' tags when you edit items"** - which
+  is what "refresh" meant: editing an item's tags updates its performers' top tags.
+- "Tag pictures: give every tag a new one (replaces yours)" -> **"(replaces earlier picks)"**: pictures you set
+  yourself are kept.
+- "Tag pictures: give tags without one a picture from your library" -> **"... (by tags)"**, to tell it from the AI
+  add-on's "(by look-alikes)" task.
+
+## 2.6.3 (2026-12-13)
+
+- Shared code only: the AI Add-on's AI titles now fill in empty titles on organized items too, and its requests to
+  the AI model are tried again when the model errors (AI Add-on 1.9.5).
+  Nothing changes in Tools itself.
+
 ## 2.6.2 (2026-12-10)
 
 - Shared code only: the AI Add-on's Review no longer suggests tags you've deleted (AI Add-on 1.9.4).

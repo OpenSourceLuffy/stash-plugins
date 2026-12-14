@@ -825,7 +825,7 @@ def run_hook(stash, plugin_dir, hook):
         if action == "Create" and kind in ("Scene", "Image"):
             cfg = settings(stash, plugin_dir)
             if cfg["ai"]["auto"] or cfg["ai"]["new_all"] or cfg["ai"]["face_auto"] or \
-                    (kind == "Image" and cfg["ai"]["photo_studios"]):
+                    (kind == "Image" and cfg["ai"]["photo_studios"]) or (kind == "Scene" and cfg["ai"]["new_details"]):
                 key = "ai_scenes" if kind == "Scene" else "ai_images"
                 enqueue(stash, plugin_dir, **{key: [str(hook["id"])]})
         return
@@ -1025,7 +1025,8 @@ def run_queued(stash, plugin_dir):
                     run_quick_new(stash, plugin_dir, cfg, new)
                 except Exception as e:
                     log("warning", f"Quick steps for new items skipped: {e}")
-            if ai["auto"] or ai["new_all"] or (ai["photo_studios"] and todo["ai_images"]):
+            if ai["auto"] or ai["new_all"] or (ai["photo_studios"] and todo["ai_images"]) or \
+                    (ai["new_details"] and todo["ai_scenes"]):
                 save_for_tonight(stash, plugin_dir, cfg, new)
         else:
             # tags, then a scene's studio and performers from accounts, then
@@ -1056,6 +1057,11 @@ def run_queued(stash, plugin_dir):
                 run_ai_titles(stash, plugin_dir, ["scene", "image"], ids=new)
             except Exception as e:
                 log("warning", f"AI titles for new items skipped: {e}")
+        if ai["new_details"] and not ai["nightly"] and new.get("scene"):   # (after the title: the details use it)
+            try:
+                run_ai_details(stash, plugin_dir, ids=new["scene"])
+            except Exception as e:
+                log("warning", f"AI details for new scenes skipped: {e}")
 
     work = [(o, todo[k]) for o, k in (("performers", "performers"), ("studios", "top_studios"),
                                       ("galleries", "top_galleries")) if todo[k]]
@@ -1474,7 +1480,7 @@ def run_studio_tags_to_items(stash, plugin_dir, preview=False, studio_ids=None, 
         log("info", f"Done: {changed} of {len(studios)} studios added their tags to {what} (tags added per item).")
 
 
-# --- "Top tags: tags to ignore" suggestions ----------------------------------------------
+# --- "Tags: never add or suggest these" suggestions ----------------------------------------------
 # Big tags that look like housekeeping rather than what's shown: their name
 # (process, review, categories, underscores...), that they group other tags,
 # or - with Better Organizing AI's picture fingerprints - that their items don't
@@ -5414,6 +5420,7 @@ def ai_settings(s):
         "skip_tagged": max(int(s.get("aiSkipTagged")), 0) if str(s.get("aiSkipTagged") or "").strip().lstrip("-").isdigit() else 5,
         "auto": bool(s.get("aiAuto")),
         "new_all": bool(s.get("aiNewAll")),
+        "new_details": bool(s.get("aiNewDetails")),
         # new photos: studio from the watermark the AI reads (like scenes)
         "photo_studios": bool(s.get("aiNewPhotoStudios")),
         # which items the AI model tags / titles: scenes, images or both
@@ -5525,13 +5532,19 @@ def _job_list_setting(raw):
 # The add-on's tasks were renamed (2026-11-24, 1.8): job lists saved with the
 # old names still find them.
 TASK_RENAMES = {
+    # (renamed 2026-12-13 so the names say what they do)
+    "Tag pictures: pick the most typical for every tag (replaces yours)": "Tag pictures: pick the most typical for every tag (replaces earlier picks)",
+    "Titles: title scenes without one (AI model)": "Titles: title scenes without one (file name, else AI)",
+    "Titles: title images without one (AI model)": "Titles: title images without one (file name, else AI)",
+    "Tags: tag all scenes and images not done yet (AI model)": "Tags: tag scenes and images not done yet (AI model, skips well-tagged ones)",
+    "Tag pictures: pick the most typical for tags without one": "Tag pictures: pick the most typical for tags without one (by look-alikes)",
     "Setup check: write a report to the log": "Setup: check everything and write a report",
     "Nightly jobs: run now": "Schedules: run the nightly jobs now",
     "After-scan jobs: run now": "Schedules: run the after-scan jobs now",
     "AI: run tonight's new items now": "Schedules: run tonight's waiting steps for new items now",
     "Look-alike tags: scan scenes and images": "Tags: scan scenes and images for look-alikes (do this first)",
     "AI tagging: items with no tags": "Tags: tag scenes and images with no tags (AI model)",
-    "AI tagging: everything not done yet": "Tags: tag all scenes and images not done yet (AI model)",
+    "AI tagging: everything not done yet": "Tags: tag scenes and images not done yet (AI model, skips well-tagged ones)",
     "Look-alike tags: items with no tags": "Tags: tag scenes and images with no tags (look-alikes)",
     "Body tags: scenes and images": "Tags: add body tags to scenes and images not done yet",
     "Body tags: clothing from the look (quick)": "Tags: add clothing tags from the look (quick)",
@@ -5551,8 +5564,8 @@ TASK_RENAMES = {
     "Positions in videos: look at scenes": "Markers: scan scenes for positions (for Review)",
     "AI markers: preview on 5 scenes (no changes)": "Markers: preview AI markers on 5 scenes (no changes)",
     "Markers: preview adding their tags to their scenes (no changes)": "Markers: preview adding their tags to scenes (no changes)",
-    "AI titles: scenes without a title": "Titles: title scenes without one (AI model)",
-    "AI titles: images without a title": "Titles: title images without one (AI model)",
+    "AI titles: scenes without a title": "Titles: title scenes without one (file name, else AI)",
+    "AI titles: images without a title": "Titles: title images without one (file name, else AI)",
     "AI titles: preview on 10 items (no changes)": "Titles: preview on 10 (AI model, no changes)",
     "Studios from accounts: also read watermarks with the AI": "Studios: find scenes' studios from accounts and watermarks",
     "Studios from watermarks: photos without a studio, not in a gallery": "Studios: find images' studios from watermarks (not in galleries)",
@@ -5560,8 +5573,8 @@ TASK_RENAMES = {
     "Links: add account and written links to scenes and photos": "Links: add account and written links to scenes and images",
     "Studios from accounts: preview on 10 scenes (no changes)": "Studios: preview on 10 scenes (no changes)",
     "Studios from watermarks: preview on 10 photos without a studio (no changes)": "Studios: preview on 10 images (no changes)",
-    "Tag pictures: most typical one for tags without a picture": "Tag pictures: pick the most typical for tags without one",
-    "Tag pictures: most typical one for every tag (replaces existing ones)": "Tag pictures: pick the most typical for every tag (replaces yours)",
+    "Tag pictures: most typical one for tags without a picture": "Tag pictures: pick the most typical for tags without one (by look-alikes)",
+    "Tag pictures: most typical one for every tag (replaces existing ones)": "Tag pictures: pick the most typical for every tag (replaces earlier picks)",
     "Pictures: replace blurry or dark tag pictures": "Tag pictures: replace blurry or dark ones (Mac)",
     "Pictures: replace blurry, dark or empty marker pictures": "Marker pictures: replace blurry, dark or empty ones (Mac)",
     "Pictures: aesthetic score and labels": "Image scores: add aesthetic scores and labels (Mac)",
@@ -5576,6 +5589,9 @@ TASK_RENAMES = {
 
 # ... and Better Organizing Tools' (2.4)
 TOOLS_TASK_RENAMES = {
+    # (renamed 2026-12-13 so the names say what they do)
+    "Tag pictures: give every tag a new one (replaces yours)": "Tag pictures: give every tag a new one (replaces earlier picks)",
+    "Tag pictures: give tags without one a picture from your library": "Tag pictures: give tags without one a picture from your library (by tags)",
     "Tag performers with their top tags": "Top tags: tag performers with their top tags",
     "Tag studios with their top tags": "Top tags: tag studios with their top tags",
     "Tag galleries with their top tags": "Top tags: tag galleries with their top tags",
@@ -5588,9 +5604,9 @@ TOOLS_TASK_RENAMES = {
     "Preview titles from file names (no changes)": "Titles: preview from file names (no changes)",
     "Preview dates from file names (no changes)": "Dates: preview from file names (no changes)",
     "Studios from accounts: from file names and links only": "Studios: find scenes' studios from file names and links",
-    "Give tags without a picture one from your library": "Tag pictures: give tags without one a picture from your library",
+    "Give tags without a picture one from your library": "Tag pictures: give tags without one a picture from your library (by tags)",
     "Give tags that share a picture their own": "Tag pictures: give tags that share a picture their own",
-    "Give every tag a new picture (replaces existing ones)": "Tag pictures: give every tag a new one (replaces yours)",
+    "Give every tag a new picture (replaces existing ones)": "Tag pictures: give every tag a new one (replaces earlier picks)",
     "Capitalise tag names": "Naming: capitalise tag names",
     "Preview naming conventions (no changes)": "Naming: preview (no changes)",
     "Fill in empty tag descriptions": "Tag descriptions: fill in empty ones",
@@ -5695,10 +5711,7 @@ def ollama_tags(cfg, pictures, names):
             "required": ["tags"],
         },
     }
-    req = urllib.request.Request(ai["url"] + "/api/chat", data=json.dumps(body).encode(),
-                                 headers={"Content-Type": "application/json"})
-    with urllib.request.urlopen(req, timeout=300) as resp:
-        reply = json.loads(resp.read())
+    reply = ollama_chat(ai["url"], body)
     content = (reply.get("message") or {}).get("content") or "{}"
     try:
         picked = json.loads(content).get("tags") or []
@@ -6108,9 +6121,7 @@ def ollama_new_tags(cfg, pictures):
         "messages": [{"role": "user", "content": prompt, "images": [base64.b64encode(p).decode() for p in pictures]}],
         "format": {"type": "object", "properties": {"tags": {"type": "array", "items": {"type": "string"}}}, "required": ["tags"]},
     }
-    req = urllib.request.Request(ai["url"] + "/api/chat", data=json.dumps(body).encode(), headers={"Content-Type": "application/json"})
-    with urllib.request.urlopen(req, timeout=300) as resp:
-        reply = json.loads(resp.read())
+    reply = ollama_chat(ai["url"], body)
     try:
         tags = json.loads((reply.get("message") or {}).get("content") or "{}").get("tags") or []
     except ValueError:
@@ -7093,7 +7104,7 @@ class BodyIndex:
 
 
 def body_excluded(stash, cfg):
-    """Only your "Top tags: tags to ignore" (gallery-name tags like "Tits" are fine
+    """Only your "Tags: never add or suggest these" (gallery-name tags like "Tits" are fine
     to add here: they're what's shown)."""
     tags = stash.call("{ findTags(filter: {per_page: -1}) { tags { id name } } }")["findTags"]["tags"]
     return {t["id"] for t in tags if t["name"].lower() in cfg["exclude"]}
@@ -7472,6 +7483,11 @@ def run_night(stash, plugin_dir):
         run_accounts_items(stash, plugin_dir, todo["image"], kind="image")
     if ai["new_all"]:
         run_ai_titles(stash, plugin_dir, ["scene", "image"], ids=todo)
+    if ai["new_details"] and todo["scene"]:
+        try:
+            run_ai_details(stash, plugin_dir, ids=todo["scene"])
+        except Exception as e:
+            log("warning", f"AI details for new scenes skipped: {e}")
     with locked_night(plugin_dir) as night:  # items added while this ran stay for next time
         for kind in ("scene", "image"):
             night[kind + "s"] = [i for i in night.get(kind + "s", []) if i not in todo[kind]]
@@ -7510,7 +7526,7 @@ STASH_NIGHT_ORDER = ["backup", "scan", "clean", "identify", "autotag", "generate
 # offered on the page as a start (this add-on's tasks that suit the night)
 NIGHT_SUGGESTED = [NIGHT_TASK, "Tags: scan scenes and images for look-alikes (do this first)", "Faces: scan scenes and images",
                    NIGHT_BODY_TASK, "Tags: scan images' body poses for pose suggestions (Mac)", "Image scores: add aesthetic scores and labels (Mac)",
-                   "Tag pictures: pick the most typical for tags without one", "Markers: add AI markers to scenes without markers",
+                   "Tag pictures: pick the most typical for tags without one (by look-alikes)", "Markers: add AI markers to scenes without markers",
                    "Scene covers: replace low-scoring ones (Mac)"]
 
 
@@ -8323,6 +8339,30 @@ def title_ideas_from_data(stash, plugin_dir, kind, item):
     return out[:6]
 
 
+OLLAMA_RETRY_WAITS = (5, 15)   # seconds before the 2nd and 3rd try
+
+
+def ollama_chat(url, body):
+    """One /api/chat request to Ollama, tried up to 3 times. Ollama answers 500 now and then - mostly while it
+    loads the model again after it was unloaded for being idle (keep_alive), when the first requests of a run
+    failed: 3 of 11 AI titles on 2026-12-13, 9-14 s in, while the same ones then worked 12 times out of 12 in
+    2-6 s. 1 s between tries was too short for the model to load."""
+    data = json.dumps(body).encode()
+    for attempt, wait in enumerate((0,) + OLLAMA_RETRY_WAITS):
+        if wait:
+            time.sleep(wait)
+        req = urllib.request.Request(url.rstrip("/") + "/api/chat", data=data, headers={"Content-Type": "application/json"})
+        try:
+            with urllib.request.urlopen(req, timeout=300) as resp:
+                return json.loads(resp.read())
+        except urllib.error.HTTPError as e:
+            if e.code < 500 or attempt == len(OLLAMA_RETRY_WAITS):
+                raise
+            with contextlib.suppress(Exception):
+                log("debug", f"Ollama answered {e.code} ({e.read()[:200].decode(errors='replace')}) - trying again in "
+                             f"{OLLAMA_RETRY_WAITS[attempt]} s")
+
+
 def ollama_titles(cfg, pictures, context):
     """Ask the model for a few short titles, given the pictures and what's
     known about the item."""
@@ -8345,17 +8385,7 @@ def ollama_titles(cfg, pictures, context):
         "format": {"type": "object", "properties": {"titles": {"type": "array", "items": {"type": "string"}}},
                    "required": ["titles"]},
     }
-    for attempt in (1, 2):  # Ollama now and then answers 500 once
-        req = urllib.request.Request(ai["url"] + "/api/chat", data=json.dumps(body).encode(),
-                                     headers={"Content-Type": "application/json"})
-        try:
-            with urllib.request.urlopen(req, timeout=300) as resp:
-                reply = json.loads(resp.read())
-            break
-        except urllib.error.HTTPError:
-            if attempt == 2:
-                raise
-            time.sleep(1)
+    reply = ollama_chat(ai["url"], body)
     try:
         titles = json.loads((reply.get("message") or {}).get("content") or "{}").get("titles") or []
     except ValueError:
@@ -8417,9 +8447,9 @@ def run_ai_titles(stash, plugin_dir, kinds, preview=False, limit=None, ids=None)
     for kind in kinds:
         query, field, farg, ftype = {"scene": ("findScenes", "scenes", "scene_filter", "SceneFilterType"),
                                      "image": ("findImages", "images", "image_filter", "ImageFilterType")}[kind]
+        # (organized items too: an empty title is only filled in, never changed - "Tags: include organized" is
+        #  about tags, and it used to keep organized scenes untitled without saying so, 2026-12-13)
         f = {"title": {"value": "", "modifier": "IS_NULL"}}
-        if not cfg["ai"]["include_organized"] and ids is None:
-            f["organized"] = False
         page = 1
         while True:
             if ids is not None:  # just these (e.g. new from a scan)
@@ -8475,6 +8505,182 @@ def run_ai_titles(stash, plugin_dir, kinds, preview=False, limit=None, ids=None)
         + ("would get" if preview else "got") + f" a title ({from_file} from the file name, {from_ai} from the AI)"
         + (f"; {failed} had nothing to show the AI or failed" if failed else "")
         + (". Nothing was saved." if preview else "."))
+
+
+# --- AI details (scenes): a short description written from what's known and a few frames -------------------
+DETAILS_RECORD = "ai_details.json"   # scene id -> the details the AI wrote (a later redo may only ever touch these)
+DETAILS_FIELDS = TITLE_ITEM_FIELDS["scene"] + " details scene_markers { seconds primary_tag { id name } tags { id name } }"
+# sentences that talk about the pictures or the file instead of the video (the model did, unasked: "shown in four
+# sequential frames", "The video lasts approximately 12 minutes", 2026-12-13)
+_DETAILS_META = re.compile(r"\b(frames?|grid|pictures?|images?|screenshots?|stills?|thumbnails?|lasts?|minutes?|"
+                           r"seconds?|length|duration|descriptions?|provided|based on|file name)\b", re.I)
+
+
+def ai_details_context(stash, cfg, plugin_dir, item, excluded=None):
+    """The pictures to show the model and what's known about a scene: its title, performers, studio, tags, file
+    name and - from markers with real tags (not AI markers' "Scene Shift") - what happens when."""
+    if excluded is None:
+        _, excluded = tag_lookup(stash, cfg, plugin_dir)
+    pictures, context = ai_title_context(stash, cfg, plugin_dir, "scene", item, excluded)
+    lines = []
+    if (item.get("title") or "").strip():
+        lines.append("Its title: " + item["title"].strip())
+    if context:
+        lines.append(context)
+    shift = None
+    with contextlib.suppress(Exception):
+        shift = ai_marker_tag(stash, create=False)[0]
+    marks = []
+    for m in sorted(item.get("scene_markers") or [], key=lambda m: m["seconds"]):
+        names = [t["name"] for t in [m.get("primary_tag") or {}] + (m.get("tags") or [])
+                 if t.get("id") and t["id"] != shift and t["id"] not in excluded]
+        names = list(dict.fromkeys(names))
+        if names:
+            marks.append(f"{_marker_clock(m['seconds'])} {', '.join(names[:3])}")
+    if marks:
+        lines.append("What happens, in order (from its markers): " + "; ".join(marks[:12]))
+    return pictures, "\n".join(lines)
+
+
+def clean_details(text):
+    """The model's text as details: no lead-in ("Here's a description..."), quotes, emojis, hashtags or sentences
+    about the pictures / the file; 2 to 4 sentences. None if too little is left."""
+    t = re.sub(r"\s+", " ", (text or "").strip().strip('"\'“”'))
+    if re.search(r"\[[^\]]{1,40}\]|<[^>]{1,40}>|\{[^}]{1,40}\}", t):
+        return None   # (a placeholder - "[Performer A] and [Performer B]..." - when nobody's listed: not details)
+    # (a lead-in: "Here's a description...:", "Here are three short descriptions for the video, ...:", "Sure! ...:")
+    t = re.sub(r"^(sure|okay|ok|certainly|absolutely|of course)[!.,]*\s+", "", t, flags=re.I)
+    t = re.sub(r"^[^.!?:]{0,200}?\b(here|below|these|following|sure|okay|certainly|descriptions?|versions?|options?)\b"
+               r"[^.!?:]{0,200}:\s*", "", t, flags=re.I)
+    # (a length inside a sentence - "In this 18-second clip, ..." - goes, the sentence stays)
+    t = re.sub(r"(\s*,?\s*\b(for|over|lasting|of|in)\s+(about|around|approximately|roughly|nearly|almost|just|over|under|"
+               r"less than|more than|\s)*)?\b\d+(\.\d+)?[- ]?(seconds?|secs?|minutes?|mins?)([- ]long)?\b", "", t, flags=re.I)
+    t = re.sub(r"\s+([,.;!?])", r"\1", re.sub(r"\s{2,}", " ", t))
+    # (talk about the pictures inside a sentence: the phrase goes, the sentence stays)
+    t = re.sub(r",?\s*(as )?(shown|seen|captured|depicted|presented|visible) (in|across|over) [^,.;]*?\b(frames?|grid|images?|pictures?)\b",
+               "", t, flags=re.I)
+    t = re.sub(r"#\w+", "", t)
+    t = "".join(ch for ch in t if not (0x2190 <= ord(ch) < 0x2c00 or ord(ch) >= 0x1f000))   # (symbols and emojis)
+    sentences = [x.strip().lstrip(" ,;:-") for x in re.split(r"(?<=[.!?])\s+", t) if x.strip()]
+    sentences = [x[:1].upper() + x[1:] for x in sentences if x]
+    kept = [x for x in sentences if not _DETAILS_META.search(x)][:4]
+    out = re.sub(r"\s+", " ", " ".join(x.lstrip(" ,;:-") for x in kept)).strip()
+    out = out[:1].upper() + out[1:]
+    return out if len(out) >= 40 else None
+
+
+def ollama_details(cfg, pictures, context, count=1):
+    """`count` different short descriptions of a scene, cleaned up. Plain text, versions split by a "---" line: with
+    a JSON answer format the model now and then repeated itself until Ollama gave up ("prediction aborted, token
+    repeat limit reached", 2026-12-13), and asked for a list it put each sentence in an item of its own."""
+    ai = cfg["ai"]
+    prompt = (
+        ("Write a short description" if count == 1 else f"Write {count} different short descriptions")
+        + " (2 to 4 full sentences) of this video for a private adult media library, like the description on a "
+        "video site. "
+        + ("The picture shows 4 frames from it in a 2x2 grid. " if pictures and isinstance(pictures[0], GridPicture) else "")
+        + "Say who is in it (by the performers' names listed below), the setting, their look and what happens - use the "
+        "title, tags and markers below for what happens, in order if the markers say, and the frames for the setting "
+        "and look. Don't make up anything that isn't shown or listed: no other names, places or story - describe "
+        "anyone not listed (e.g. 'a redhead'). Don't mention the pictures, frames, the file or how long it is, and "
+        "don't start with 'Here is'. No quotes, emojis, hashtags or headings."
+        + (" Put a line with only --- between the versions." if count > 1 else "") + "\n" + context
+    )
+    body = {
+        "model": ai["model"], "stream": False, "keep_alive": "15m",
+        "options": {"temperature": 0.7, "repeat_penalty": 1.1, "num_predict": 260 * count},
+        "messages": [{"role": "user", "content": prompt,
+                      "images": [base64.b64encode(p).decode() for p in pictures]}],
+    }
+    reply = ollama_chat(ai["url"], body)
+    text = (reply.get("message") or {}).get("content") or ""
+    parts = re.split(r"(?m)^\s*(?:-{3,}|\*{3,}|_{3,})\s*$", text) if count > 1 else [text]
+    out = []
+    for x in parts:
+        x = re.sub(r"(?im)^\s*(\*\*)?(version|option|description)?\s*\d+\s*[:.)]\s*(\*\*)?\s*", "", x.strip())
+        c = clean_details(x)
+        if c and c.lower() not in {o.lower() for o in out}:
+            out.append(c)
+    return out[:count]
+
+
+def _details_item(stash, sid):
+    return stash.call(f"query($i: ID!) {{ findScene(id: $i) {{ {DETAILS_FIELDS} }} }}", {"i": str(sid)})["findScene"]
+
+
+def run_details_ideas(stash, plugin_dir, kind, item_id):
+    """Edit page: a few AI details for a scene to choose from (nothing is saved)."""
+    if kind != "scene":
+        raise NotReady("AI details are for scenes")
+    cfg = settings(stash, plugin_dir)
+    ai_check(cfg)
+    item = _details_item(stash, item_id)
+    if not item:
+        raise NotReady("that scene isn't there any more")
+    pictures, context = ai_details_context(stash, cfg, plugin_dir, item)
+    if not pictures and not context:
+        return {"ai": [], "note": "nothing to show the AI: no frames and nothing known about it"}
+    return {"ai": ollama_details(cfg, pictures, context, 3)}
+
+
+def run_ai_details(stash, plugin_dir, preview=False, limit=None, ids=None):
+    """Task: scenes without details get a short description from the AI model (organized ones too - an empty field
+    is only filled in, never changed). `ids`: just these scenes (new from a scan). `preview`: `limit` random scenes,
+    only written to the log."""
+    cfg = settings(stash, plugin_dir)
+    ai_check(cfg)
+    _, excluded = tag_lookup(stash, cfg, plugin_dir)
+    if ids is not None:
+        items = [x for x in (_details_item(stash, i) for i in ids) if x and not (x.get("details") or "").strip()]
+    else:
+        items, page = [], 1
+        while True:
+            got = stash.call(
+                f"query($f: FindFilterType) {{ findScenes(scene_filter: {{details: {{value: \"\", modifier: IS_NULL}}}}, "
+                f"filter: $f) {{ scenes {{ {DETAILS_FIELDS} }} }} }}",
+                {"f": {"page": page, "per_page": 200, "sort": "created_at", "direction": "DESC"}})["findScenes"]["scenes"]
+            items += [x for x in got if not (x.get("details") or "").strip()]
+            if len(got) < 200:
+                break
+            page += 1
+    if limit:
+        import random  # noqa: PLC0415
+        items = random.sample(items, min(limit, len(items)))
+    log("info", f"{len(items)} scene(s) without details" + (" (preview, nothing is saved)" if preview else "")
+        + (". The AI takes about 10 s each; you can cancel it under Settings → Tasks and run it again to carry on."
+           if len(items) > 30 else "."))
+    done = failed = 0
+    for n, item in enumerate(items):
+        progress(n / max(len(items), 1))
+        label = f'scene {item["id"]}' + (f' "{item["title"]}"' if item.get("title") else "")
+        try:
+            pictures, context = ai_details_context(stash, cfg, plugin_dir, item, excluded)
+            text = (ollama_details(cfg, pictures, context, 1) or [None])[0] if (pictures or context) else None
+        except Exception as e:
+            failed += 1
+            log("warning", f"{label}: AI failed ({e})")
+            continue
+        if not text:
+            failed += 1
+            continue
+        if preview:
+            log("info", f"{label}: {text}")
+            done += 1
+            continue
+        now = (stash.call("query($i: ID!) { findScene(id: $i) { details } }", {"i": item["id"]})["findScene"] or {})
+        if (now.get("details") or "").strip():
+            continue  # (written meanwhile, e.g. on the edit page)
+        stash.call("mutation($i: SceneUpdateInput!) { sceneUpdate(input: $i) { id } }",
+                   {"i": {"id": item["id"], "details": text}})
+        with contextlib.suppress(OSError):
+            with locked_json(os.path.join(plugin_dir, DETAILS_RECORD)) as rec:
+                rec[str(item["id"])] = text
+        done += 1
+        log("debug", f"{label}: {text}")
+    progress(1)
+    log("info", (f"Preview done: {done} of {len(items)} scene(s) would get details (nothing was saved)" if preview
+                 else f"Done: {done} of {len(items)} scene(s) got details")
+        + (f"; {failed} had nothing to show the AI or failed" if failed else "") + ".")
 
 
 def run_title_ideas(stash, plugin_dir, kind, item_id, use_ai):
@@ -8615,17 +8821,7 @@ def ollama_frame_text(cfg, picture):
             "exactly as written, one item per line. If there is no readable text at all, answer exactly: NONE"),
             "images": [base64.b64encode(picture).decode()]}],
     }
-    for attempt in (1, 2):
-        req = urllib.request.Request(ai["url"] + "/api/chat", data=json.dumps(body).encode(),
-                                     headers={"Content-Type": "application/json"})
-        try:
-            with urllib.request.urlopen(req, timeout=300) as resp:
-                reply = json.loads(resp.read())
-            break
-        except urllib.error.HTTPError:
-            if attempt == 2:
-                raise
-            time.sleep(1)
+    reply = ollama_chat(ai["url"], body)
     text = ((reply.get("message") or {}).get("content") or "").strip()
     return "" if text.upper().startswith("NONE") else text
 
@@ -10099,7 +10295,7 @@ def run_tag_review(stash, plugin_dir, tag=None, limit=40, skip=(), fresh=False):
     """Tag review page: confident look-alike tags (the ones the tasks would
     add, 50%+ of the closest look-alikes' vote) that items don't have yet and
     you haven't turned down. Body tags are left out (the body detector does
-    those), as are "Top tags: tags to ignore", gallery-name tags and tags you've
+    those), as are "Tags: never add or suggest these", gallery-name tags and tags you've
     mostly removed. Best first. `skip`: "kind:id:tag" already shown."""
     with contextlib.suppress(Exception):
         prune_deleted(stash, plugin_dir, every=PRUNE_EVERY)
@@ -11356,7 +11552,7 @@ def _face_items(stash, kind, item_filter=None, ids=None):
 
 def run_faces(stash, plugin_dir, kinds, preview=False, limit=None, ids=None):
     """Task: find who's in scenes / images without performers. Confident
-    matches are added when "New items: add confident face matches" is
+    matches are added when "Faces: add confident matches automatically" is
     on; otherwise (or in a preview) they're only written to the log."""
     cfg = settings(stash, plugin_dir)
     index = update_face_index(stash, cfg, plugin_dir, quiet=ids is not None)
@@ -11379,7 +11575,7 @@ def run_faces(stash, plugin_dir, kinds, preview=False, limit=None, ids=None):
     if ids is None:
         log("info", f"Looking for known faces in {len(todo)} item(s) without performers"
             + (" (preview, nothing is saved)" if preview else "" if apply else
-               " - only writing suggestions to the log, as \"New items: add confident face matches\" is off"))
+               " - only writing suggestions to the log, as \"Faces: add confident matches automatically\" is off"))
     cache = FaceCache(plugin_dir, stash, cfg)
     added = found = 0
     for n, (kind, item) in enumerate(todo):
@@ -11718,9 +11914,7 @@ def ollama_performer_details(cfg, pictures, name):
             "tattoos": {"type": "string"}, "piercings": {"type": "string"}},
             "required": ["hair_color", "eye_color", "tattoos", "piercings"]},
     }
-    req = urllib.request.Request(ai["url"] + "/api/chat", data=json.dumps(body).encode(), headers={"Content-Type": "application/json"})
-    with urllib.request.urlopen(req, timeout=300) as resp:
-        reply = json.loads(resp.read())
+    reply = ollama_chat(ai["url"], body)
     try:
         out = json.loads((reply.get("message") or {}).get("content") or "{}")
     except ValueError:

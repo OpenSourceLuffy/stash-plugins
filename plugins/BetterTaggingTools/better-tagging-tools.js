@@ -251,7 +251,7 @@
     return (d.plugins || []).some((p) => p.id === "BetterTaggingAI" && p.enabled);
   });
   const isBody = (t) => BODY_TAGS.has(String((t && t.name) || "").trim().toLowerCase());
-  // "Top tags: tags to ignore" (this plugin's setting): never suggested either
+  // "Tags: never add or suggest these" (this plugin's setting): never suggested either
   const ignoredNames = cached(30000, async () => {
     const d = await gql("{ configuration { plugins } }");
     const mine = (d.configuration.plugins || {})[PLUGIN_ID] || {};
@@ -1686,9 +1686,9 @@
     ["studios", "Studios", "Studios for the OnlyFans / Fansly / Instagram... account in a scene's file name or links (no AI)",
       ["Studios: find scenes' studios from file names and links"]],
     ["pictures", "Tag pictures", "Give tags a picture from your library",
-      ["Tag pictures: give tags without one a picture from your library",
+      ["Tag pictures: give tags without one a picture from your library (by tags)",
        "Tag pictures: give tags that share a picture their own",
-       "Tag pictures: give every tag a new one (replaces yours)"]],
+       "Tag pictures: give every tag a new one (replaces earlier picks)"]],
     ["descs", "Naming & descriptions", "Naming conventions, account studio names, tag capitalisation and tag descriptions",
       ["Naming: apply to performers, studios, galleries and titles",
        "Naming: capitalise tag names",
@@ -2038,7 +2038,7 @@
     if (name === OUTLINE_TASK) openTagOutline(); else openSeries();
   }, true);
 
-  // ---- Settings → Plugins: suggestions under "Top tags: tags to ignore" -------------
+  // ---- Settings → Plugins: suggestions under "Tags: never add or suggest these" -------------
   // Big tags that look like housekeeping (their name, or that they group
   // other tags; with Better Organizing AI also that their items don't look
   // alike). Tapping one adds it to the setting.
