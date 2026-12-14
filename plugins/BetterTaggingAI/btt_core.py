@@ -6320,6 +6320,7 @@ class LookCache:
         except (OSError, ValueError):
             self.data = {}
         self.new = {}
+        self.save_every = 50  # new fingerprints between saves (None: only when save() is called)
 
     def has(self, kind, item):
         hit = self.new.get(f"{kind}:{item['id']}") or self.data.get(f"{kind}:{item['id']}")
@@ -6335,7 +6336,7 @@ class LookCache:
             return None
         emb = look_fingerprint(stash, cfg, kind, item)
         self.new[key] = {"p": sig, "e": q8(emb) if emb else None}
-        if len(self.new) >= 50:
+        if self.save_every and len(self.new) >= self.save_every:
             self.save()
         return _ints(self.new[key]["e"]) if emb else None
 
@@ -6544,52 +6545,108 @@ def load_look_index(stash, cfg, plugin_dir, excluded=frozenset(), quiet=False):
     return looks
 
 
-def _look_targets(stash, cfg, only_untagged):
-    out = []
-    for kind, (query, field, farg, ftype) in (("scene", ("findScenes", "scenes", "scene_filter", "SceneFilterType")),
-                                             ("image", ("findImages", "images", "image_filter", "ImageFilterType"))):
+LOOK_KINDS = (("scene", "findScenes", "scenes", "scene_filter", "SceneFilterType"),
+              ("image", "findImages", "images", "image_filter", "ImageFilterType"))
+# just enough of an item to tell whether its fingerprint is up to date (item_path)
+LOOK_KEY_FIELDS = {
+    "scene": "id files { path }",
+    "image": "id visual_files { ... on ImageFile { path } ... on VideoFile { path } }",
+}
+LOOK_PAGE = 1000       # items per listing page
+LOOK_FETCH = 200       # items fetched whole at once for fingerprinting
+LOOK_SAVE_SECS = 60    # a scan saves its fingerprints this often (and when it stops)
+
+
+def _iter_look_targets(stash, cfg, only_untagged, fields=None, kinds=("scene", "image")):
+    """(kind, item) for every scene and image (or just the untagged ones), a
+    page at a time - newest first, by id (cheap and steady to page through
+    while the library changes). `fields`: {kind: GraphQL fields}, default
+    LOOK_ITEM_FIELDS."""
+    fields = fields or LOOK_ITEM_FIELDS
+    for kind, query, field, farg, ftype in LOOK_KINDS:
+        if kind not in kinds:
+            continue
         f = {}
         if only_untagged:
             f["tag_count"] = {"value": 0, "modifier": "EQUALS"}
-        if only_untagged and not cfg["ai"]["include_organized"]:
-            f["organized"] = False
+            if not cfg["ai"]["include_organized"]:
+                f["organized"] = False
+        q = f"query($p: {ftype}, $f: FindFilterType) {{ {query}({farg}: $p, filter: $f) {{ {field} {{ {fields[kind]} }} }} }}"
         page = 1
         while True:
-            items = stash.call(
-                f"query($p: {ftype}, $f: FindFilterType) {{ {query}({farg}: $p, filter: $f) {{ {field} {{ {LOOK_ITEM_FIELDS[kind]} }} }} }}",
-                {"p": f, "f": {"page": page, "per_page": 500, "sort": "created_at", "direction": "DESC"}})[query][field]
-            out += [(kind, i) for i in items]
-            if len(items) < 500:
+            items = stash.call(q, {"p": f, "f": {"page": page, "per_page": LOOK_PAGE,
+                                                  "sort": "id", "direction": "DESC"}})[query][field]
+            for i in items:
+                yield kind, i
+            if len(items) < LOOK_PAGE:
                 break
             page += 1
-    return out
+
+
+def _look_targets(stash, cfg, only_untagged):
+    """Every target as a list (when all of them are needed at once)."""
+    return list(_iter_look_targets(stash, cfg, only_untagged))
 
 
 def run_look_scan(stash, plugin_dir):
     """Task: a picture fingerprint for every scene and image (once; changed
-    files again)."""
+    files again). Built for big libraries: it first lists only ids and file
+    paths, then fetches the items still to do in small batches, and saves
+    every LOOK_SAVE_SECS (not every few items: the file gets big)."""
     with contextlib.suppress(Exception):
         prune_deleted(stash, plugin_dir, every=0)  # (a scan: always)
     cfg = settings(stash, plugin_dir)
     picture_helper(cfg, [])  # fails early if the helper or its model isn't there
     cache = LookCache(plugin_dir)
-    todo = _look_targets(stash, cfg, False)
-    left = [(k, i) for k, i in todo if not cache.has(k, i)]
-    log("info", f"Fingerprinting {len(left)} of {len(todo)} scene(s)/image(s) ({len(todo) - len(left)} done before). "
+    cache.save_every = None  # saved here, by time
+
+    # 1. what's left to do: ids only, so a big library costs little memory
+    left, total = {kind: [] for kind, *_ in LOOK_KINDS}, 0
+    for kind, item in _iter_look_targets(stash, cfg, False, fields=LOOK_KEY_FIELDS):
+        total += 1
+        if not cache.has(kind, item):
+            left[kind].append(item["id"])
+        if total % (LOOK_PAGE * 20) == 0:
+            log("info", f"Listed {total} scene(s)/image(s)...")
+    todo = sum(len(v) for v in left.values())
+    log("info", f"Fingerprinting {todo} of {total} scene(s)/image(s) ({total - todo} done before). "
         "Well under a second each; you can cancel and run it again to carry on.")
-    done = 0
-    for n, (kind, item) in enumerate(left):
-        progress(n / max(len(left), 1))
-        try:
-            done += cache.vector(stash, cfg, kind, item) is not None
-        except RuntimeError:
-            cache.save()
-            raise
-        except Exception as e:
-            log("debug", f"{kind} {item['id']}: {e}")
-    cache.save()
+
+    # 2. fingerprint them, fetching LOOK_FETCH at a time
+    done = n = failed = 0
+    saved = time.monotonic()
+    try:
+        for kind, query, field, *_ in LOOK_KINDS:
+            ids = left[kind]
+            for at in range(0, len(ids), LOOK_FETCH):
+                chunk = ids[at:at + LOOK_FETCH]
+                try:
+                    items = find_by_ids(stash, query, field, chunk, LOOK_ITEM_FIELDS[kind])
+                    failed = 0
+                except Exception as e:
+                    failed += 1
+                    if failed >= 3:  # (Stash itself is likely down: stop, don't log every batch)
+                        raise
+                    log("warning", f"Couldn't fetch {len(chunk)} {kind}(s) ({e}); skipped this run.")
+                    n += len(chunk)
+                    continue
+                n += len(chunk) - len(items)  # (deleted since listed)
+                for item in items:
+                    progress(n / max(todo, 1))
+                    n += 1
+                    try:
+                        done += cache.vector(stash, cfg, kind, item) is not None
+                    except RuntimeError:
+                        raise  # the helper is gone: stop (what's done is saved below)
+                    except Exception as e:
+                        log("debug", f"{kind} {item['id']}: {e}")
+                    if time.monotonic() - saved >= LOOK_SAVE_SECS:
+                        cache.save()
+                        saved = time.monotonic()
+    finally:
+        cache.save()
     progress(1)
-    log("info", f"Done: {done} of {len(left)} item(s) fingerprinted. Look-alike tags are now used by the AI tagging "
+    log("info", f"Done: {done} of {todo} item(s) fingerprinted. Look-alike tags are now used by the AI tagging "
         "tasks and the edit page.")
 
 
