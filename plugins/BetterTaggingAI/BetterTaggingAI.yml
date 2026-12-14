@@ -1,6 +1,6 @@
 name: Better Organizing AI Add-on (local AI)
 description: Local AI for Stash - nothing leaves your computer. Tags scenes and images from your own tag list (checked against the items you've already tagged that look most alike), writes titles, recognises performers' faces, finds a scene's studio from the account in its watermark, adds body tags and hair / eye colour, and tidies up studios and galleries. A Review page to accept or undo suggestions with a swipe, "Ask AI" buttons while editing, and tasks for the whole library or new items. Runs on Ollama and a small local helper, on a Mac or any ordinary computer, with no NVIDIA graphics card or online service needed. An add-on for Better Organizing Tools that also works on its own.
-version: "1.9.4"
+version: "1.9.7"
 url: https://github.com/OpenSourceLuffy/stash-plugins/tree/main/plugins/BetterTaggingAI
 exec:
   - python
@@ -23,7 +23,7 @@ ui:
 
 hooks:
   - name: New scenes and images
-    description: 'When "New items: tag them (AI model)" or "New items: tag, title and find their studio (AI model)" is on, new scenes and images are queued and a background job does them once the scan is done.'
+    description: 'When "New items: AI tags" or "New items: AI tags, titles and scene studios" is on, new scenes and images are queued and a background job does them once the scan is done.'
     triggeredBy:
       - Scene.Create.Post
       - Image.Create.Post
@@ -57,11 +57,11 @@ tasks:
     defaultArgs:
       mode: "looks_scan"
   - name: "Tags: tag scenes and images with no tags (AI model)"
-    description: "The local AI model tags scenes and images that have no tags, choosing from your most used tags (after adding names found in the file path). Only adds."
+    description: "Gives scenes and images with no tags the performers, studio and tags named in their file path, body tags, then the AI model's picks from your most used tags. Only adds."
     defaultArgs:
       mode: "ai_untagged"
-  - name: "Tags: tag all scenes and images not done yet (AI model)"
-    description: "The same for every scene and image the AI hasn't looked at. Hours on a big library; stop it and run it again to carry on."
+  - name: "Tags: tag scenes and images not done yet (AI model, skips well-tagged ones)"
+    description: "The same for every scene and image the AI hasn't looked at - but the AI model skips items with more tags than 'Tags: skip items with more tags than' (default 5; body tags still run) and organized ones (see 'Tags: include organized...'). Hours on a big library; stop and rerun to carry on."
     defaultArgs:
       mode: "ai_all"
   - name: "Tags: tag scenes and images with no tags (look-alikes)"
@@ -159,11 +159,11 @@ tasks:
     defaultArgs:
       mode: "marker_tags_to_scenes_preview"
   # --- Titles ---
-  - name: "Titles: title scenes without one (AI model)"
+  - name: "Titles: title scenes without one (file name, else AI)"
     description: "Gives scenes without a title one - from the file name if it makes a good one, else from the AI. Existing titles are never changed."
     defaultArgs:
       mode: "ai_titles_scenes"
-  - name: "Titles: title images without one (AI model)"
+  - name: "Titles: title images without one (file name, else AI)"
     description: "The same for images. A few seconds each, so a big library takes hours."
     defaultArgs:
       mode: "ai_titles_images"
@@ -171,6 +171,15 @@ tasks:
     description: "Writes the titles 10 random items would get to the log. Changes nothing."
     defaultArgs:
       mode: "ai_titles_preview"
+  # --- Details ---
+  - name: "Details: write details for scenes without any (AI model)"
+    description: "Gives scenes with empty details a short description (2-4 sentences) from what's known about them - title, performers, studio, tags, markers - and a few frames. Details you or a scraper wrote are never changed. About 10 s a scene; stop and rerun to carry on."
+    defaultArgs:
+      mode: "ai_details"
+  - name: "Details: preview on 10 (AI model, no changes)"
+    description: "Writes the details 10 random scenes without any would get to the log. Changes nothing."
+    defaultArgs:
+      mode: "ai_details_preview"
   # --- Studios & links ---
   - name: "Studios: find scenes' studios from accounts and watermarks"
     description: "Gives scenes without a studio the account they come from (OnlyFans, Fansly, Instagram...) - from links, and the watermark the AI reads. Adds matching performers. 5-15 s per scene."
@@ -205,11 +214,11 @@ tasks:
     description: "Works out each tag's most typical picture without changing anything. Then choose tag by tag, or many at once, on the Tag pictures page - the link under this task, or the button on the Tags page."
     defaultArgs:
       mode: "typical_review"
-  - name: "Tag pictures: pick the most typical for tags without one"
+  - name: "Tag pictures: pick the most typical for tags without one (by look-alikes)"
     description: "Gives tags without a picture the scene or photo that looks most like the rest of that tag - never one another tag has."
     defaultArgs:
       mode: "typical_missing"
-  - name: "Tag pictures: pick the most typical for every tag (replaces yours)"
+  - name: "Tag pictures: pick the most typical for every tag (replaces earlier picks)"
     description: "The same for every tag, replacing earlier picks too - but not pictures you've set yourself since 1.9.0. Old pictures can't be brought back - back up first, or use the review page to choose."
     defaultArgs:
       mode: "typical_all"
@@ -298,20 +307,24 @@ settings:
     type: BOOLEAN
   # --- New items ---
   aiAuto:
-    displayName: "New items: tag them (AI model)"
-    description: "The AI model tags scenes and images as a scan adds them."
+    displayName: "New items: AI tags"
+    description: "The AI model tags scenes and images as a scan adds them. The setting below does this too, plus titles and studios."
     type: BOOLEAN
   aiNewAll:
-    displayName: "New items: tag, title and find their studio (AI model)"
-    description: "As a scan adds items, the AI also gives them a title and finds a scene's studio from the accounts and watermarks it shows."
+    displayName: "New items: AI tags, titles and scene studios"
+    description: "As a scan adds items, the AI tags them, gives them a title (which kinds: 'New items: AI titles for...') and finds a scene's studio from the accounts and watermarks it shows. Includes the setting above."
+    type: BOOLEAN
+  aiNewDetails:
+    displayName: "New items: AI details for scenes"
+    description: "As a scan adds scenes, the AI writes their details (a short description) - after their title, when they get one. With 'wait until night', at night."
     type: BOOLEAN
   aiNewPhotoStudios:
     displayName: "New items: read watermarks on new images (AI model)"
     description: "As a scan adds photos without a studio, the AI reads their watermark for the studio and performers."
     type: BOOLEAN
   faceAutoAssign:
-    displayName: "New items: add confident face matches"
-    description: "New items, and the Faces tasks, get the performers they're confident about. Off: suggestions only."
+    displayName: "Faces: add confident matches automatically"
+    description: "New items, and the 'Faces: find performers...' tasks, get the performers they're confident about. Off: they're only suggested (in Review, or in the log for the tasks)."
     type: BOOLEAN
   aiNightly:
     displayName: "New items: wait until night for the AI model steps"
@@ -323,8 +336,8 @@ settings:
     description: "Scenes, images, or both (empty) - for the AI tagging tasks, new items and the nightly run."
     type: STRING
   aiTitleKinds:
-    displayName: "Titles: scenes, images or both (AI model)"
-    description: "Which new items get an AI title: scenes, images, or both (empty)."
+    displayName: "New items: AI titles for scenes, images or both"
+    description: "Which new items get an AI title: scenes, images, or both (empty). (The title tasks are already one for scenes and one for images.)"
     type: STRING
   aiTagCount:
     displayName: "Tags: how many of your tags the AI model chooses from"
@@ -340,15 +353,15 @@ settings:
     type: NUMBER
   aiIncludeOrganized:
     displayName: "Tags: include organized scenes and images"
-    description: "Also AI-tag items marked as organized (skipped by default)."
+    description: "Also add AI tags, look-alike tags and body tags to items marked as organized (skipped by default). Titles aren't affected: an organized item with no title still gets one."
     type: BOOLEAN
   aiNoAutoTag:
     displayName: "Tags: don't auto tag from file names first"
     description: "Don't first add the performers, studio and tags named in the file path."
     type: BOOLEAN
   aiLookSuggest:
-    displayName: "Tags: look-alike suggestions from (%)"
-    description: "On the edit page, show a look-alike tag when at least this share of the most alike items have it. Default 20 (tasks only add at 50 or more)."
+    displayName: "Tags: look-alike suggestions on the edit page from (%)"
+    description: "On the edit page, show a look-alike tag when at least this share of the most alike items have it. Default 20. The tasks only add a tag at 50% or more - this doesn't change that."
     type: NUMBER
   tagSynonyms:
     displayName: "Tags: synonyms"

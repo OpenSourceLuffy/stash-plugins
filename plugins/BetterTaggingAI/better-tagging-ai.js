@@ -816,6 +816,80 @@
     });
   }
 
+  // ---- Scene edit: "AI details" under the Details box ---------------------
+  // A few short descriptions from the local AI model to choose from; clicking one puts it in the box (asking first
+  // if there's text in it already). Nothing is saved until you save the scene.
+  function setTextareaValue(area, value) {
+    const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value").set;
+    setter.call(area, value);
+    area.dispatchEvent(new Event("input", { bubbles: true }));
+    area.focus();
+  }
+
+  function mountAiDetails(area, item) {
+    const id = item.split(":")[1];
+    const row = document.createElement("div");
+    row.className = "pts-suggest bta-scene-details";
+    row.dataset.item = item;
+    const label = document.createElement("span");
+    label.className = "pts-label";
+    label.textContent = "AI details";
+    const note = document.createElement("span");
+    note.className = "pts-ai-note";
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "pts-chip pts-ai-ask";
+    btn.textContent = "Ask AI to write details";
+    btn.title = "Ask the local AI model (Ollama) to look at the scene and suggest a short description";
+    const list = document.createElement("div");
+    list.className = "bta-detail-list";
+    row.append(label, btn, note, list);
+    area.insertAdjacentElement("afterend", row);
+    const shown = new Set();
+    btn.addEventListener("click", () => {
+      btn.disabled = true;
+      btn.textContent = "Looking at it…";
+      note.textContent = "about 10 s";
+      ask({ mode: "details_ideas", kind: "scene", id })
+        .then((r) => {
+          const ideas = (r && r.ai) || [];
+          note.textContent = ideas.length ? "Click one to use it" : (r && r.note) || "No ideas";
+          ideas.forEach((t) => {
+            if (!t || shown.has(t.toLowerCase())) return;
+            shown.add(t.toLowerCase());
+            const b = document.createElement("button");
+            b.type = "button";
+            b.className = "bta-detail";
+            b.textContent = t;
+            b.title = "Suggested by the local AI model - click to put it in the Details box";
+            b.addEventListener("click", () => {
+              if (area.value.trim() && area.value.trim() !== t && !window.confirm("Replace the details that are in the box?")) return;
+              setTextareaValue(area, t);
+            });
+            list.appendChild(b);
+          });
+          btn.textContent = "Ask AI again";
+        })
+        .catch((e) => {
+          note.textContent = "Couldn't ask the AI: " + e.message;
+          btn.textContent = "Try again";
+        })
+        .finally(() => (btn.disabled = false));
+    });
+  }
+
+  function checkDetails() {
+    const m = location.pathname.match(/^\/scenes\/(\d+)/);
+    if (!m) return;
+    const item = "scene:" + m[1];
+    document.querySelectorAll("form textarea#details").forEach((area) => {
+      const row = area.parentElement.querySelector(":scope > .bta-scene-details");
+      if (row && row.dataset.item !== item) row.remove();
+      else if (row) return;
+      mountAiDetails(area, item);
+    });
+  }
+
   // ---- Scene edit: "Suggest covers" under Cover Image --------------------
   // Frames from across the video, each with Apple's score (0-100) where the
   // face helper runs on a Mac - best first - or, without it (e.g. Windows),
@@ -1193,7 +1267,7 @@
     ["ai-tags", "Tags", "Tags from the AI model, look-alikes and the body detector, and poses (scan look-alikes first)",
       ["Tags: scan scenes and images for look-alikes (do this first)",
        "Tags: tag scenes and images with no tags (AI model)",
-       "Tags: tag all scenes and images not done yet (AI model)",
+       "Tags: tag scenes and images not done yet (AI model, skips well-tagged ones)",
        "Tags: tag scenes and images with no tags (look-alikes)",
        "Tags: add body tags to scenes and images not done yet",
        "Tags: add clothing tags from the look (quick)",
@@ -1220,9 +1294,12 @@
        "Markers: preview AI markers on 5 scenes (no changes)",
        "Markers: preview adding their tags to scenes (no changes)"]],
     ["ai-titles", "Titles", "Titles from the AI model for scenes and images without one",
-      ["Titles: title scenes without one (AI model)",
-       "Titles: title images without one (AI model)",
+      ["Titles: title scenes without one (file name, else AI)",
+       "Titles: title images without one (file name, else AI)",
        "Titles: preview on 10 (AI model, no changes)"]],
+    ["ai-details", "Details", "Short descriptions from the AI model for scenes without any",
+      ["Details: write details for scenes without any (AI model)",
+       "Details: preview on 10 (AI model, no changes)"]],
     ["ai-studios", "Studios & links", "Studios, performers and links from accounts and watermarks",
       ["Studios: find scenes' studios from accounts and watermarks",
        "Studios: find images' studios from watermarks (not in galleries)",
@@ -1233,8 +1310,8 @@
        "Links: preview (no changes)"]],
     ["ai-pictures", "Pictures", "Tag and marker pictures, and images' aesthetic scores",
       ["Tag pictures: review the most typical (opens a page)",
-       "Tag pictures: pick the most typical for tags without one",
-       "Tag pictures: pick the most typical for every tag (replaces yours)",
+       "Tag pictures: pick the most typical for tags without one (by look-alikes)",
+       "Tag pictures: pick the most typical for every tag (replaces earlier picks)",
        "Tag pictures: replace blurry or dark ones (Mac)",
        "Marker pictures: replace blurry, dark or empty ones (Mac)",
        "Image scores: add aesthetic scores and labels (Mac)",
@@ -1315,7 +1392,7 @@
   // task, in this browser), or Close. Quick, ready tasks just start.
   const NOWARN_KEY = "bta-task-nowarn";
   // (the tasks were renamed in 1.8: choices saved with the old names still count)
-  const TASK_RENAMES = {"Setup check: write a report to the log": "Setup: check everything and write a report", "Nightly jobs: run now": "Schedules: run the nightly jobs now", "After-scan jobs: run now": "Schedules: run the after-scan jobs now", "AI: run tonight's new items now": "Schedules: run tonight's waiting steps for new items now", "Look-alike tags: scan scenes and images": "Tags: scan scenes and images for look-alikes (do this first)", "AI tagging: items with no tags": "Tags: tag scenes and images with no tags (AI model)", "AI tagging: everything not done yet": "Tags: tag all scenes and images not done yet (AI model)", "Look-alike tags: items with no tags": "Tags: tag scenes and images with no tags (look-alikes)", "Body tags: scenes and images": "Tags: add body tags to scenes and images not done yet", "Body tags: clothing from the look (quick)": "Tags: add clothing tags from the look (quick)", "Body tags: check everything again": "Tags: redo body tags on all scenes and images", "Poses: read body poses": "Tags: scan images' body poses for pose suggestions (Mac)", "AI tagging: preview on 10 items (no changes)": "Tags: preview on 10 (AI model, no changes)", "Look-alike tags: preview on 10 items (no changes)": "Tags: preview on 10 (look-alikes, no changes)", "Body tags: preview on 10 items (no changes)": "Tags: preview body tags on 10 (no changes)", "Body tags: preview clothing from the look (no changes)": "Tags: preview clothing tags from the look (no changes)", "Faces: learn from what you've tagged": "Faces: learn more from what you've tagged", "Faces: scenes without performers": "Faces: find performers in scenes without any", "Faces: images without performers": "Faces: find performers in images without any", "Faces: preview on 10 items (no changes)": "Faces: preview on 10 (no changes)", "Video model: download it (for AI markers and positions)": "Markers: download the video model (needed first)", "AI markers: scenes without markers": "Markers: add AI markers to scenes without markers", "AI markers: redo with the newest method": "Markers: redo AI markers with the newest method", "Positions in videos: look at scenes": "Markers: scan scenes for positions (for Review)", "AI markers: preview on 5 scenes (no changes)": "Markers: preview AI markers on 5 scenes (no changes)", "Markers: preview adding their tags to their scenes (no changes)": "Markers: preview adding their tags to scenes (no changes)", "AI titles: scenes without a title": "Titles: title scenes without one (AI model)", "AI titles: images without a title": "Titles: title images without one (AI model)", "AI titles: preview on 10 items (no changes)": "Titles: preview on 10 (AI model, no changes)", "Studios from accounts: also read watermarks with the AI": "Studios: find scenes' studios from accounts and watermarks", "Studios from watermarks: photos without a studio, not in a gallery": "Studios: find images' studios from watermarks (not in galleries)", "Studios from watermarks: photos without a studio, galleries too": "Studios: find images' studios from watermarks (galleries too)", "Links: add account and written links to scenes and photos": "Links: add account and written links to scenes and images", "Studios from accounts: preview on 10 scenes (no changes)": "Studios: preview on 10 scenes (no changes)", "Studios from watermarks: preview on 10 photos without a studio (no changes)": "Studios: preview on 10 images (no changes)", "Tag pictures: most typical one for tags without a picture": "Tag pictures: pick the most typical for tags without one", "Tag pictures: most typical one for every tag (replaces existing ones)": "Tag pictures: pick the most typical for every tag (replaces yours)", "Pictures: replace blurry or dark tag pictures": "Tag pictures: replace blurry or dark ones (Mac)", "Pictures: replace blurry, dark or empty marker pictures": "Marker pictures: replace blurry, dark or empty ones (Mac)", "Pictures: aesthetic score and labels": "Image scores: add aesthetic scores and labels (Mac)", "Tag pictures: preview the most typical ones (no changes)": "Tag pictures: preview the most typical (no changes)", "Pictures: preview better tag and marker pictures (no changes)": "Tag & marker pictures: preview replacing blurry ones (Mac, no changes)", "Scene covers: replace low-scoring ones": "Scene covers: replace low-scoring ones (Mac)", "Scene covers: preview on 10 scenes (no changes)": "Scene covers: preview on 10 (Mac, no changes)", "Screenshots: preview cropping to the photo (no changes)": "Screenshots: preview cropping (no changes)", "Performer details: preview on 10 performers (no changes)": "Performer details: preview on 10 (no changes)"};
+  const TASK_RENAMES = {"Tag pictures: pick the most typical for every tag (replaces yours)": "Tag pictures: pick the most typical for every tag (replaces earlier picks)", "Titles: title scenes without one (AI model)": "Titles: title scenes without one (file name, else AI)", "Titles: title images without one (AI model)": "Titles: title images without one (file name, else AI)", "Tags: tag all scenes and images not done yet (AI model)": "Tags: tag scenes and images not done yet (AI model, skips well-tagged ones)", "Tag pictures: pick the most typical for tags without one": "Tag pictures: pick the most typical for tags without one (by look-alikes)", "Setup check: write a report to the log": "Setup: check everything and write a report", "Nightly jobs: run now": "Schedules: run the nightly jobs now", "After-scan jobs: run now": "Schedules: run the after-scan jobs now", "AI: run tonight's new items now": "Schedules: run tonight's waiting steps for new items now", "Look-alike tags: scan scenes and images": "Tags: scan scenes and images for look-alikes (do this first)", "AI tagging: items with no tags": "Tags: tag scenes and images with no tags (AI model)", "AI tagging: everything not done yet": "Tags: tag scenes and images not done yet (AI model, skips well-tagged ones)", "Look-alike tags: items with no tags": "Tags: tag scenes and images with no tags (look-alikes)", "Body tags: scenes and images": "Tags: add body tags to scenes and images not done yet", "Body tags: clothing from the look (quick)": "Tags: add clothing tags from the look (quick)", "Body tags: check everything again": "Tags: redo body tags on all scenes and images", "Poses: read body poses": "Tags: scan images' body poses for pose suggestions (Mac)", "AI tagging: preview on 10 items (no changes)": "Tags: preview on 10 (AI model, no changes)", "Look-alike tags: preview on 10 items (no changes)": "Tags: preview on 10 (look-alikes, no changes)", "Body tags: preview on 10 items (no changes)": "Tags: preview body tags on 10 (no changes)", "Body tags: preview clothing from the look (no changes)": "Tags: preview clothing tags from the look (no changes)", "Faces: learn from what you've tagged": "Faces: learn more from what you've tagged", "Faces: scenes without performers": "Faces: find performers in scenes without any", "Faces: images without performers": "Faces: find performers in images without any", "Faces: preview on 10 items (no changes)": "Faces: preview on 10 (no changes)", "Video model: download it (for AI markers and positions)": "Markers: download the video model (needed first)", "AI markers: scenes without markers": "Markers: add AI markers to scenes without markers", "AI markers: redo with the newest method": "Markers: redo AI markers with the newest method", "Positions in videos: look at scenes": "Markers: scan scenes for positions (for Review)", "AI markers: preview on 5 scenes (no changes)": "Markers: preview AI markers on 5 scenes (no changes)", "Markers: preview adding their tags to their scenes (no changes)": "Markers: preview adding their tags to scenes (no changes)", "AI titles: scenes without a title": "Titles: title scenes without one (file name, else AI)", "AI titles: images without a title": "Titles: title images without one (file name, else AI)", "AI titles: preview on 10 items (no changes)": "Titles: preview on 10 (AI model, no changes)", "Studios from accounts: also read watermarks with the AI": "Studios: find scenes' studios from accounts and watermarks", "Studios from watermarks: photos without a studio, not in a gallery": "Studios: find images' studios from watermarks (not in galleries)", "Studios from watermarks: photos without a studio, galleries too": "Studios: find images' studios from watermarks (galleries too)", "Links: add account and written links to scenes and photos": "Links: add account and written links to scenes and images", "Studios from accounts: preview on 10 scenes (no changes)": "Studios: preview on 10 scenes (no changes)", "Studios from watermarks: preview on 10 photos without a studio (no changes)": "Studios: preview on 10 images (no changes)", "Tag pictures: most typical one for tags without a picture": "Tag pictures: pick the most typical for tags without one (by look-alikes)", "Tag pictures: most typical one for every tag (replaces existing ones)": "Tag pictures: pick the most typical for every tag (replaces earlier picks)", "Pictures: replace blurry or dark tag pictures": "Tag pictures: replace blurry or dark ones (Mac)", "Pictures: replace blurry, dark or empty marker pictures": "Marker pictures: replace blurry, dark or empty ones (Mac)", "Pictures: aesthetic score and labels": "Image scores: add aesthetic scores and labels (Mac)", "Tag pictures: preview the most typical ones (no changes)": "Tag pictures: preview the most typical (no changes)", "Pictures: preview better tag and marker pictures (no changes)": "Tag & marker pictures: preview replacing blurry ones (Mac, no changes)", "Scene covers: replace low-scoring ones": "Scene covers: replace low-scoring ones (Mac)", "Scene covers: preview on 10 scenes (no changes)": "Scene covers: preview on 10 (Mac, no changes)", "Screenshots: preview cropping to the photo (no changes)": "Screenshots: preview cropping (no changes)", "Performer details: preview on 10 performers (no changes)": "Performer details: preview on 10 (no changes)"};
   const noWarn = () => {
     try { return new Set(JSON.parse(localStorage.getItem(NOWARN_KEY) || "[]").map((t) => TASK_RENAMES[t] || t)); } catch (e) { return new Set(); }
   };
@@ -1446,9 +1523,9 @@
   const SETTING_SECTIONS = [
     ["Setup", ["aiOllamaUrl", "aiModel", "faceHelperUrl", "welcomeOff"]],
     ["Top bar", ["hideNavReview", "hideNavSearch"]],
-    ["New items", ["aiAuto", "aiNewAll", "aiNewPhotoStudios", "faceAutoAssign", "aiNightly"]],
-    ["Tags & titles", ["aiTagKinds", "aiTagCount", "aiMaxTags", "aiSkipTagged", "aiIncludeOrganized", "aiNoAutoTag", "aiLookSuggest", "tagSynonyms", "aiTitleKinds"]],
-    ["Faces", ["faceOnlyFavourites", "faceMinItems", "faceAutoMin", "faceSuggestMin"]],
+    ["New items", ["aiAuto", "aiNewAll", "aiTitleKinds", "aiNewDetails", "aiNewPhotoStudios", "aiNightly"]],
+    ["Tags", ["aiTagKinds", "aiTagCount", "aiMaxTags", "aiSkipTagged", "aiIncludeOrganized", "aiNoAutoTag", "aiLookSuggest", "tagSynonyms"]],
+    ["Faces", ["faceAutoAssign", "faceOnlyFavourites", "faceMinItems", "faceSkipTags", "faceAutoMin", "faceSuggestMin"]],
     ["Markers & poses", ["aiMarkerTag", "markerTagsStayOnMarker", "poseTags"]],
     ["Scene covers", ["coverReplaceScraped", "coverReplacePicked", "coverReplaceOrganized"]],
   ];
@@ -1534,6 +1611,7 @@
     titleTimer = setTimeout(() => {
       titleTimer = null;
       checkTitles();
+      checkDetails();
       checkCovers();
       checkProfiles();
       checkPerformerForm();

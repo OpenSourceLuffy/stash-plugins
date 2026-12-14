@@ -41,7 +41,7 @@ tags** is shown as well.
 - The rows update as soon as you change the tags, galleries, performers or studio in the form. Adding a
   suggested tag narrows the next suggestions.
 - Tags already on the item aren't suggested.
-- **Top tags: tags to ignore** are never suggested, and aren't used for **Goes with**.
+- **Tags: never add or suggest these** are never suggested, and aren't used for **Goes with**.
 - With [Better Organizing AI](../BetterTaggingAI) installed, body tags (the ones its body-part detector
   adds from what's shown, and their size tags) are left out of every row: they're neither suggested
   nor used for **Goes with**.
@@ -87,7 +87,7 @@ tags** gives each gallery the most used tags of its photos (gallery-name tags ne
 
 ### Tags to ignore
 
-Under the **Top tags: tags to ignore** setting, the plugin suggests tags that look like housekeeping rather than
+Under the **Tags: never add or suggest these** setting, the plugin suggests tags that look like housekeeping rather than
 what's shown: ones named like a note or a process ("Categories", "Site_Process", "To Review"...) or
 that group other tags. With [Better Organizing AI](../BetterTaggingAI), "its items don't look alike" backs
 a suggestion up. Hover for how many items each is on and why; tap to add it to the list.
@@ -137,7 +137,7 @@ plugin added and any you added by hand).
   scenes, images and/or galleries.
 - **Every studio:** the **Top tags: tag studios' items with the studio's tags** task (run **Preview studio
   tags on their items** first to see what it would add in the log).
-- Only a studio's own items, not its sub-studios'. Nothing is removed. **Top tags: tags to ignore** are
+- Only a studio's own items, not its sub-studios'. Nothing is removed. **Tags: never add or suggest these** are
   never copied.
 - A top tag can be one only some of the studio's items have, so check the list before adding.
 
@@ -177,7 +177,7 @@ the series and untick parts first.
 
 ## Tag pictures
 
-The **Tag pictures: give tags without one a picture from your library** task gives every tag without a picture
+The **Tag pictures: give tags without one a picture from your library (by tags)** task gives every tag without a picture
 the photo that's most "about" that tag (the one with the fewest other tags, then the highest
 rated). If there's no photo, it uses a scene screenshot, then a marker or gallery cover. Turn
 on **Tags: give tags a picture automatically** to do the same whenever a tag without a picture gets used.
@@ -229,7 +229,7 @@ every tag's picture once, which can take a few minutes.
 
 ### A fresh picture for every tag
 
-**Tag pictures: give every tag a new one (replaces yours)** gives *every* tag a different picture
+**Tag pictures: give every tag a new one (replaces earlier picks)** gives *every* tag a different picture
 from the one it has now, picked the same way (unique, rarest tags first). Pictures you set yourself
 (on the tag's page, or with Use a frame) since 2.6.0 stay - the plugin notes which pictures it picked,
 so a different one on a tag is yours; it can't tell for pictures set before then. The old pictures
@@ -444,8 +444,8 @@ Under **Settings → Plugins → Better Organizing Tools**:
 | Top tags: how many per performer, studio or gallery | How many tags to add to each. Default 10. |
 | Top tags: minimum uses | A tag must be on at least this many of the performer's, studio's or gallery's items. Default 3. |
 | Top tags: don't count images | Count only scenes and galleries for performers and studios. |
-| Top tags: tags to ignore | Comma-separated tags never added as top tags or suggested while editing, e.g. `Organized, To Review`. Doesn't affect Auto Tag. |
-| Top tags: don't refresh on edit | Only update top tags when you run the tasks. |
+| Tags: never add or suggest these | Comma-separated tags neither plugin ever adds or suggests: not as top tags or while editing, and not by the AI add-on either (AI, look-alike and body tags, Review, marker and studio tags, titles), e.g. `Organized, To Review`. Doesn't affect Stash's Auto Tag. |
+| Top tags: don't update performers' tags when you edit items | Editing a scene's, image's or gallery's tags normally updates its performers' top tags (and studios' and galleries', with those settings on). On: only when you run the tasks. |
 | Top tags: refresh studios' on edit | Recount a studio when tags or the studio change on its scenes, images or galleries. |
 | Top tags: refresh galleries' on edit | Recount a gallery when its photos' tags change or photos move into it. |
 | New items: tag gallery images with the gallery's name | See above. |

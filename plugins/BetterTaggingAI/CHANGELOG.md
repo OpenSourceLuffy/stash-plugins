@@ -4,6 +4,59 @@ Newest first. Versions are what Stash shows under Settings → Plugins. The add-
 (`btt_core.py`) with [Better Organizing Tools](../BetterTaggingTools), so some versions only bring
 that plugin's changes.
 
+## 1.9.7 (2026-12-13)
+
+- **AI details for scenes.** The AI model writes a short description (2-4 sentences) from what's known about a
+  scene - its title, performers, studio, tags and markers with real tags - and a few frames. It never makes up
+  names, and the text is cleaned up (no "Here's a description", no talk about frames or how long it is).
+  - **Edit page:** "Ask AI to write details" under a scene's Details box suggests a few to choose from.
+  - **Task:** "Details: write details for scenes without any (AI model)" - only empty details are filled in
+    (organized scenes too), never yours or a scraper's; the ones it wrote are noted (ai_details.json). With
+    "Details: preview on 10 (AI model, no changes)" to try it first.
+  - **Setting:** "New items: AI details for scenes" - new scenes get theirs as a scan adds them (after their
+    title), or at night with "wait until night".
+
+## 1.9.6 (2026-12-13)
+
+Names that say what they do - nothing else changes, your settings keep their values, and nightly and after-scan
+lists with the old task names keep working.
+
+- **Tasks**
+  - "Titles: title scenes / images without one (AI model)" -> **"(file name, else AI)"**: they use the file name
+    first and ask the AI only when it makes no title.
+  - "Tags: tag all scenes and images not done yet (AI model)" -> **"Tags: tag scenes and images not done yet (AI
+    model, skips well-tagged ones)"**: the AI model skips items with more than 5 tags (the "skip items with more
+    tags than" setting) and organized ones.
+  - "Tag pictures: pick the most typical for every tag (replaces yours)" -> **"(replaces earlier picks)"**: pictures
+    you set yourself are kept.
+  - "Tag pictures: pick the most typical for tags without one" -> **"... (by look-alikes)"**, to tell it from
+    Better Organizing Tools' "(by tags)" task.
+  - "Tags: tag scenes and images with no tags (AI model)": the description now says it also adds the performers,
+    studio and tags named in the file path, and body tags.
+- **Settings**
+  - "New items: add confident face matches" -> **"Faces: add confident matches automatically"** (under Faces): it
+    also decides whether the Faces tasks add matches or only list them.
+  - "New items: tag them (AI model)" -> **"New items: AI tags"**, and "New items: tag, title and find their studio
+    (AI model)" -> **"New items: AI tags, titles and scene studios"** - which says it includes the first.
+  - "Titles: scenes, images or both (AI model)" -> **"New items: AI titles for scenes, images or both"** (under New
+    items): it only ever chose for new items.
+  - "Tags: look-alike suggestions from (%)" -> **"... on the edit page from (%)"**: the tasks always need 50%.
+  - The settings group "Tags & titles" is now "Tags", and "Faces: skip items with these tags" is shown under Faces
+    (it was at the very end).
+  - Better Organizing Tools' "Top tags: tags to ignore" is now **"Tags: never add or suggest these"** - the add-on
+    has always used it for its AI, look-alike and body tags, Review, marker and studio tags and titles too.
+
+## 1.9.5 (2026-12-13)
+
+- **Organized items get AI titles.** "Titles: title scenes without one" (and images) skipped items marked as
+  organized, because of the setting "Tags: include organized scenes and images" - which says nothing about
+  titles. An empty title is only ever filled in, so organized items now get one too; the setting is about tags
+  only, and its description now says which (AI, look-alike and body tags).
+- **The AI model is asked again when it errors.** Ollama answers with an error now and then, mostly while it loads
+  the model again after being idle - the first items of a run (and of the night) could fail: AI tags, titles,
+  watermarks and performer details. Every request to it now tries up to 3 times, 5 and 15 seconds apart, giving
+  the model time to load; before, AI tags weren't tried again at all and titles and watermarks after only 1 s.
+
 ## 1.9.4 (2026-12-10)
 
 - **Deleted tags leave Review.** Review's tag suggestions (Suggested, Markers and Poses) are worked out ahead

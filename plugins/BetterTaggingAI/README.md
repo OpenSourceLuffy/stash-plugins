@@ -6,7 +6,7 @@ Everything runs on your own computer (an [Ollama](https://ollama.com) model plus
 program), so no picture ever leaves it.
 
 It's an add-on for [Better Organizing Tools](../BetterTaggingTools) and works best next to it (it then
-uses that plugin's **Top tags: tags to ignore**, **Naming: special spellings (tags too)** and gallery-name tags), but it also
+uses that plugin's **Tags: never add or suggest these**, **Naming: special spellings (tags too)** and gallery-name tags), but it also
 works on its own. If it isn't installed, the welcome and the setup page offer an **Install it** button (Stash's own
 plugin installer, from the same plugin source).
 
@@ -228,6 +228,9 @@ small files in the plugin's folder.
   look (✓ = confident).
 - **Title** box (scenes, images, galleries): **Ask AI for titles** suggests a few, from the picture,
   performers, studio, tags and file name.
+- **Details** box (scenes): **Ask AI to write details** suggests a few short descriptions (2-4 sentences) from
+  the title, performers, studio, tags, markers and a few frames. Click one to put it in the box - it asks first if
+  there's text in it already. Nothing is saved until you save the scene.
 - **Galleries** box (images): the galleries its 20 closest look-alikes are in, e.g. `+ Holiday 64%`.
 - Performer **Edit**: **Ask AI for details** suggests hair and eye colour, tattoos and piercings.
 - The bulk **Edit** window (several scenes or images selected): an **AI** row under **Tags** with
@@ -292,6 +295,8 @@ stopped if cancelled.
   come from the performer (the size you usually tag them with, or their cup size and details). Items
   that already have a body tag are skipped.
 - **AI titles**: scenes or images without a title get one from the file name, or the AI's best idea.
+- **AI details**: scenes with empty details get a short description from the AI (details you or a scraper wrote
+  are never changed). About 10 s a scene.
 - **Studios from accounts / watermarks**: scenes and photos without a studio get one from an account
   in their file name or links, or one the model reads in a watermark. A new name read only in
   watermarks needs a second sighting; near misses of a studio or performer you have (letters that
@@ -689,24 +694,25 @@ Under **Settings → Plugins → Better Organizing AI Add-on (local AI)**:
 
 | Setting | What it does |
 | --- | --- |
-| New items: tag them (AI model) | AI-tag new items after a scan. |
-| New items: tag, title and find their studio (AI model) | All three AI steps for each new item after a scan. |
+| New items: AI tags | AI-tag new items after a scan. (The setting below includes this.) |
+| New items: AI tags, titles and scene studios | All three AI steps for each new item after a scan: tags, a title (for the kinds below) and a scene's studio from its accounts and watermarks. |
 | Tags: scenes, images or both (AI model) | `scenes`, `images` or both (empty): which items the AI model tags, in the tasks, after a scan and at night. |
-| Titles: scenes, images or both (AI model) | `scenes`, `images` or both (empty): which new items get an AI title. |
+| New items: AI titles for scenes, images or both | `scenes`, `images` or both (empty): which new items get an AI title. The title tasks are already one for scenes and one for images. |
+| New items: AI details for scenes | New scenes get details (a short description) from the AI, after their title. With "wait until night", at night. |
 | New items: read watermarks on new images (AI model) | Studio (and performers) from the watermark of each new photo without a studio. |
 | Setup: Ollama address | Default `http://host.docker.internal:11434`. |
 | Setup: AI model (in Ollama) | Default `gemma3:4b`. |
 | Tags: how many of your tags the AI model chooses from | How many of your most used tags the model picks from. Default 250. |
 | Tags: most tags the AI model adds to one item | Default 6. |
 | Tags: don't auto tag from file names first | Skip the file-name matching before the AI looks at an item. |
-| Tags: include organized scenes and images | Also AI-tag items marked as organized. |
+| Tags: include organized scenes and images | Also add AI, look-alike and body tags to items marked as organized. Titles aren't affected: an organized item with no title still gets one. |
 | Nightly jobs / After-scan jobs | Saved by the Nightly & after-scan jobs page (`/ai-nightly`); easier to change there. |
-| Tags: look-alike suggestions from (%) | Edit page "Tags from look-alikes" cut-off (default 20). The tasks only add at 50%+. |
+| Tags: look-alike suggestions on the edit page from (%) | Edit page "Tags from look-alikes" cut-off (default 20). The tasks only add at 50%+. |
 | Tags: skip items with more tags than (AI model) | Items with more tags (default 5) skip the AI model; body tags still run. 0 never skips. |
 | New items: wait until night for the AI model steps | New items get the quick steps after a scan; the AI model's steps wait for the night. |
 | Schedules: night time | When the saved AI work runs (HH:MM). Default 03:00. |
 | Schedules: time zone | Time zone of the night time, e.g. `America/New_York`. Default UTC. |
-| New items: add confident face matches | Let the Faces tasks (and new scans) add confident matches. |
+| Faces: add confident matches automatically | Let the Faces tasks and new items add confident matches. Off: they're only suggested. |
 | Faces: only favourite performers | Review → Faces and the face tasks only suggest or add favourite performers (faces are still compared with everyone). |
 | Faces: only performers in at least this many scenes and images | The same for performers with at least this many scenes and images together. Empty or 0: everyone. |
 | Faces: skip items with these tags | Tag names, separated by commas (e.g. CG art). Scenes and images with one of these tags or a child tag, and images in galleries with one, are left out of all face matching (Might also be in, Review, the Faces tasks). Remove the tag to bring them back. |

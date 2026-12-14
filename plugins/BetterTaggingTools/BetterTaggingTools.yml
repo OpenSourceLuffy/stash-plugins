@@ -1,6 +1,6 @@
 name: Better Organizing Tools
 description: Tags each performer and studio with the tags used most often in their scenes, images and galleries, and each gallery with its images' most used tags, shows one-click "Suggested tags" and "Title ideas" when editing, adds "Bulk tag" buttons on performer and gallery pages, and can tag a studio's items with the studio's tags. Can also tag every image in a gallery with the gallery's name, give tags without a picture one from your library, keep tag names consistently capitalised, auto tag from file names, fill in dates and titles from file names, and give scenes a studio from the account link in their file name. No AI - for that, add Better Organizing AI (works with or without this plugin).
-version: "2.6.2"
+version: "2.6.5"
 url: https://github.com/OpenSourceLuffy/stash-plugins/tree/main/plugins/BetterTaggingTools
 exec:
   - python
@@ -101,7 +101,7 @@ tasks:
     defaultArgs:
       mode: "handle_studios_text"
   # --- Tag pictures ---
-  - name: "Tag pictures: give tags without one a picture from your library"
+  - name: "Tag pictures: give tags without one a picture from your library (by tags)"
     description: "Gives tags without a picture the photo most \"about\" that tag (else a scene, marker or gallery cover) - never one another tag has."
     defaultArgs:
       mode: "tagpictures"
@@ -109,7 +109,7 @@ tasks:
     description: "Tags that share a picture each get their own where possible; the rarest tag keeps it."
     defaultArgs:
       mode: "uniquepictures"
-  - name: "Tag pictures: give every tag a new one (replaces yours)"
+  - name: "Tag pictures: give every tag a new one (replaces earlier picks)"
     description: "Gives every tag a different picture, replacing earlier picks too - but not pictures you've set yourself since 2.6.0. Old pictures can't be brought back - back up first."
     defaultArgs:
       mode: "newpictures"
@@ -179,12 +179,12 @@ settings:
     description: "Count only scenes and galleries for performers and studios (when big image sets drown out the rest)."
     type: BOOLEAN
   excludeTags:
-    displayName: "Top tags: tags to ignore"
-    description: "Comma-separated tags never added as top tags, e.g. Organized, To Review."
+    displayName: "Tags: never add or suggest these"
+    description: "Comma-separated tags neither plugin ever adds or suggests: not as top tags, and not by the AI add-on either (AI tags, look-alike and body tags, Review, marker tags, studio tags, titles). E.g. Organized, To Review."
     type: STRING
   noAutoRefresh:
-    displayName: "Top tags: don't refresh on edit"
-    description: "Don't refresh top tags when you change tags on scenes, images or galleries (the tasks still work)."
+    displayName: "Top tags: don't update performers' tags when you edit items"
+    description: "When you change tags on scenes, images or galleries, their performers' top tags are updated (and studios' and galleries', if those two settings are on). On: they aren't - the Top tags tasks still work."
     type: BOOLEAN
   studioTopTags:
     displayName: "Top tags: refresh studios' on edit"

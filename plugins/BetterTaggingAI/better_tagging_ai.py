@@ -75,6 +75,10 @@ def main():
             c.run_ai_titles(stash, plugin_dir, [mode.rsplit("_", 1)[1][:-1]])
         elif mode == "ai_titles_preview":
             c.run_ai_titles(stash, plugin_dir, ["scene", "image"], preview=True, limit=10)
+        elif mode == "ai_details":
+            c.run_ai_details(stash, plugin_dir)
+        elif mode == "ai_details_preview":
+            c.run_ai_details(stash, plugin_dir, preview=True, limit=10)
         elif mode == "handle_studios":
             c.run_handle_studios(stash, plugin_dir, use_ai=True)
         elif mode == "handle_studios_preview":
@@ -323,6 +327,8 @@ def main():
             print(json.dumps({"output": c.run_nightly_info(stash, plugin_dir)}))
         elif mode == "nightly_save":
             print(json.dumps({"output": c.run_nightly_save(stash, plugin_dir, args.get("data"))}))
+        elif mode == "details_ideas":
+            print(json.dumps({"output": c.run_details_ideas(stash, plugin_dir, args["kind"], args["id"])}))
         elif mode == "title_ideas":
             print(json.dumps({"output": c.run_title_ideas(stash, plugin_dir, args["kind"], args["id"], True)}))
         else:
