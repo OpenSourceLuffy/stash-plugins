@@ -6583,9 +6583,39 @@ def _iter_look_targets(stash, cfg, only_untagged, fields=None, kinds=("scene", "
             page += 1
 
 
-def _look_targets(stash, cfg, only_untagged):
-    """Every target as a list (when all of them are needed at once)."""
-    return list(_iter_look_targets(stash, cfg, only_untagged))
+def _fetch_look_items(stash, ids_by_kind):
+    """(kind, item, n) for the ids listed ({kind: [id]}), fetched whole
+    LOOK_FETCH at a time. n: how many ids come before this one, counting
+    any deleted since they were listed or skipped (for progress). A batch
+    that can't be fetched is skipped; three in a row, and it stops."""
+    n = failed = 0
+    for kind, query, field, *_ in LOOK_KINDS:
+        ids = ids_by_kind.get(kind) or []
+        for at in range(0, len(ids), LOOK_FETCH):
+            chunk = ids[at:at + LOOK_FETCH]
+            try:
+                items = find_by_ids(stash, query, field, chunk, LOOK_ITEM_FIELDS[kind])
+                failed = 0
+            except Exception as e:
+                failed += 1
+                if failed >= 3:  # (Stash itself is likely down: stop, don't log every batch)
+                    raise
+                log("warning", f"Couldn't fetch {len(chunk)} {kind}(s) ({e}); skipped this run.")
+                n += len(chunk)
+                continue
+            n += len(chunk) - len(items)  # (deleted since listed)
+            for item in items:
+                yield kind, item, n
+                n += 1
+
+
+def _save_by_time(cache, saved):
+    """Save the cache if LOOK_SAVE_SECS have gone by since `saved`; the time
+    of the last save."""
+    if time.monotonic() - saved < LOOK_SAVE_SECS:
+        return saved
+    cache.save()
+    return time.monotonic()
 
 
 def run_look_scan(stash, plugin_dir):
@@ -6613,36 +6643,18 @@ def run_look_scan(stash, plugin_dir):
         "Well under a second each; you can cancel and run it again to carry on.")
 
     # 2. fingerprint them, fetching LOOK_FETCH at a time
-    done = n = failed = 0
+    done = 0
     saved = time.monotonic()
     try:
-        for kind, query, field, *_ in LOOK_KINDS:
-            ids = left[kind]
-            for at in range(0, len(ids), LOOK_FETCH):
-                chunk = ids[at:at + LOOK_FETCH]
-                try:
-                    items = find_by_ids(stash, query, field, chunk, LOOK_ITEM_FIELDS[kind])
-                    failed = 0
-                except Exception as e:
-                    failed += 1
-                    if failed >= 3:  # (Stash itself is likely down: stop, don't log every batch)
-                        raise
-                    log("warning", f"Couldn't fetch {len(chunk)} {kind}(s) ({e}); skipped this run.")
-                    n += len(chunk)
-                    continue
-                n += len(chunk) - len(items)  # (deleted since listed)
-                for item in items:
-                    progress(n / max(todo, 1))
-                    n += 1
-                    try:
-                        done += cache.vector(stash, cfg, kind, item) is not None
-                    except RuntimeError:
-                        raise  # the helper is gone: stop (what's done is saved below)
-                    except Exception as e:
-                        log("debug", f"{kind} {item['id']}: {e}")
-                    if time.monotonic() - saved >= LOOK_SAVE_SECS:
-                        cache.save()
-                        saved = time.monotonic()
+        for kind, item, n in _fetch_look_items(stash, left):
+            progress(n / max(todo, 1))
+            try:
+                done += cache.vector(stash, cfg, kind, item) is not None
+            except RuntimeError:
+                raise  # the helper is gone: stop (what's done is saved below)
+            except Exception as e:
+                log("debug", f"{kind} {item['id']}: {e}")
+            saved = _save_by_time(cache, saved)
     finally:
         cache.save()
     progress(1)
@@ -6658,55 +6670,78 @@ def look_picks(scores, have, names_by_id, limit):
 
 
 def run_looks(stash, plugin_dir, preview=False, limit=None):
-    """Task: items with no tags get the tags their look-alikes are sure of."""
+    """Task: items with no tags get the tags their look-alikes are sure of.
+    Like the scan, it lists ids only, then fetches the items in small
+    batches, and saves new fingerprints every LOOK_SAVE_SECS."""
     cfg = settings(stash, plugin_dir)
     _, excluded = tag_lookup(stash, cfg, plugin_dir)
     looks = load_look_index(stash, cfg, plugin_dir, excluded)
     if not looks:
         return
     names = looks.names
-    targets = _look_targets(stash, cfg, True)
+    # ids only, so a big library costs little memory
+    ids = {kind: [] for kind, *_ in LOOK_KINDS}
+    for kind, item in _iter_look_targets(stash, cfg, True, fields={kind: "id" for kind in ids}):
+        ids[kind].append(item["id"])
     if limit:
         import random
-        targets = random.sample(targets, min(limit, len(targets)))
-    log("info", f"{'Preview: ' if preview else ''}{len(targets)} item(s) with no tags; learning from "
+        pairs = [(k, i) for k, v in ids.items() for i in v]
+        ids = {kind: [] for kind in ids}
+        for k, i in random.sample(pairs, min(limit, len(pairs))):
+            ids[k].append(i)
+    total = sum(len(v) for v in ids.values())
+    log("info", f"{'Preview: ' if preview else ''}{total} item(s) with no tags; learning from "
         f"{len(looks.rows)} item(s) you've tagged" + (" (nothing is saved)" if preview else ""))
     if looks.rejected:
         log("info", "Not added any more (you removed them from most items they were added to): "
             + ", ".join(f"{names.get(t, t)} (kept {k} of {n})" for t, (n, k) in looks.rejected.items()))
     tagged = added = 0
-    for n, (kind, item) in enumerate(targets):
-        progress(n / max(len(targets), 1))
-        label = f'{kind} {item["id"]}' + (f' "{item["title"]}"' if item.get("title") else "")
-        try:
-            scores = looks.for_item(stash, kind, item)
-        except RuntimeError:
-            looks.cache.save()
-            raise
-        except Exception as e:
-            log("debug", f"{label}: {e}")
-            continue
-        if not scores:
-            continue
-        picks = look_picks(scores, set(), names, cfg["ai"]["max_tags"])
-        gone = removed_tags(kind, item["id"], [t["id"] for t in item.get("tags") or []] if "tags" in item else picks)
-        picks = [t for t in picks if str(t) not in gone]
-        maybe = sorted(((s, t) for t, s in scores.items() if LOOK_SUGGEST <= s < LOOK_SURE and t in names), reverse=True)[:4]
-        if picks and not preview:
-            stash.call(f"mutation($i: {'BulkSceneUpdateInput' if kind == 'scene' else 'BulkImageUpdateInput'}!) "
-                       f"{{ {'bulkSceneUpdate' if kind == 'scene' else 'bulkImageUpdate'}(input: $i) {{ id }} }}",
-                       {"i": {"ids": [item["id"]], "tag_ids": {"ids": picks, "mode": "ADD"}}})
-            record_machine_tags(plugin_dir, kind, item["id"], picks)
-        if picks or (preview and maybe):
-            tagged += bool(picks)
-            added += len(picks)
-            log("info", f"{label}: {'would add' if preview else '+'} "
-                + (", ".join(f"{names[t]} {round(scores[t] * 100)}%" for t in picks) or "nothing")
-                + (f" (less sure: {', '.join(f'{names[t]} {round(s * 100)}%' for s, t in maybe)})" if preview and maybe else ""))
-    looks.cache.save()
+    looks.cache.save_every = None  # saved here, by time
+    saved = time.monotonic()
+    try:
+        for kind, item, n in _fetch_look_items(stash, ids):
+            progress(n / max(total, 1))
+            # (tagged or organized since it was listed: leave it be)
+            if item.get("tags") or (item.get("organized") and not cfg["ai"]["include_organized"]):
+                continue
+            t, a = _look_tag_item(stash, plugin_dir, cfg, looks, kind, item, preview)
+            tagged += t
+            added += a
+            saved = _save_by_time(looks.cache, saved)
+    finally:
+        looks.cache.save()
     progress(1)
-    log("info", f"{'Preview done' if preview else 'Done'}: {tagged} of {len(targets)} item(s) "
+    log("info", f"{'Preview done' if preview else 'Done'}: {tagged} of {total} item(s) "
         f"{'would get' if preview else 'got'} {added} tag(s) from look-alikes.")
+
+
+def _look_tag_item(stash, plugin_dir, cfg, looks, kind, item, preview):
+    """run_looks for one item: (1 if it got tags else 0, how many)."""
+    names = looks.names
+    label = f'{kind} {item["id"]}' + (f' "{item["title"]}"' if item.get("title") else "")
+    try:
+        scores = looks.for_item(stash, kind, item)
+    except RuntimeError:
+        raise  # the helper is gone: stop (run_looks saves what's done)
+    except Exception as e:
+        log("debug", f"{label}: {e}")
+        return 0, 0
+    if not scores:
+        return 0, 0
+    picks = look_picks(scores, set(), names, cfg["ai"]["max_tags"])
+    gone = removed_tags(kind, item["id"], [t["id"] for t in item.get("tags") or []] if "tags" in item else picks)
+    picks = [t for t in picks if str(t) not in gone]
+    maybe = sorted(((s, t) for t, s in scores.items() if LOOK_SUGGEST <= s < LOOK_SURE and t in names), reverse=True)[:4]
+    if picks and not preview:
+        stash.call(f"mutation($i: {'BulkSceneUpdateInput' if kind == 'scene' else 'BulkImageUpdateInput'}!) "
+                   f"{{ {'bulkSceneUpdate' if kind == 'scene' else 'bulkImageUpdate'}(input: $i) {{ id }} }}",
+                   {"i": {"ids": [item["id"]], "tag_ids": {"ids": picks, "mode": "ADD"}}})
+        record_machine_tags(plugin_dir, kind, item["id"], picks)
+    if picks or (preview and maybe):
+        log("info", f"{label}: {'would add' if preview else '+'} "
+            + (", ".join(f"{names[t]} {round(scores[t] * 100)}%" for t in picks) or "nothing")
+            + (f" (less sure: {', '.join(f'{names[t]} {round(s * 100)}%' for s, t in maybe)})" if preview and maybe else ""))
+    return int(bool(picks)), len(picks)
 
 
 def run_look_suggest(stash, plugin_dir, kind, item_id):
