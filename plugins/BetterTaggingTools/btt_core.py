@@ -4202,7 +4202,7 @@ def run_sprite_frames(stash, plugin_dir, limit=None):
     folder = os.path.join(plugin_dir, SPRITE_FOLDER)
     os.makedirs(folder, exist_ok=True)
     done = {f[:-5] for f in os.listdir(folder) if f.endswith(".json")}
-    scenes = stash.call("{ findScenes(filter: {per_page: -1}) { scenes { id paths { sprite vtt } } } }")["findScenes"]["scenes"]
+    scenes = find_all(stash, "findScenes", "scenes", "paths { sprite vtt }")
     todo = [x for x in scenes if x["id"] not in have and x["id"] not in done]
     if limit:
         todo = todo[:int(limit)]
@@ -6886,7 +6886,7 @@ class LookIndex:
 
     def for_item(self, stash, kind, item, compute=True):
         if f"{kind}:{item['id']}" in self.skip:
-            return {}
+            return None  # (no look-alike opinion, so the AI's own picks stand - combine_picks; {} would drop them all)
         vec = self.cache.vector(stash, self.cfg, kind, item, compute=compute)
         out = self.scores(vec, skip=f"{kind}:{item['id']}") if vec else None
         if kind == "scene":
