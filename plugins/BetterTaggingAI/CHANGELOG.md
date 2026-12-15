@@ -4,6 +4,40 @@ Newest first. Versions are what Stash shows under Settings → Plugins. The add-
 (`btt_core.py`) with [Better Organizing Tools](../BetterTaggingTools), so some versions only bring
 that plugin's changes.
 
+## 1.11.0 (2026-12-14)
+
+- **New: Search → By picture - which video is this contact sheet from?** Choose, drop or paste a
+  contact sheet (a grid of frames, with or without an info bar) or a single still. The grid is found by
+  itself (with or without gaps between the frames) and can be set by hand; each frame is compared with
+  the frames kept of your scenes, and the scene that has all of them comes first, opening where it
+  matches best. Asked by wullens on the forum.
+- **New task: "Search: fingerprint scenes' scrubber thumbnails (for search by picture)"** - frames for
+  scenes AI markers never looked at, from Stash's scrubber thumbnails (about a second per scene).
+- **Review → Tags → Markers: "what is it?" now settles a marker.** After No, when you pick the tag a marker
+  really is, its other suggestions leave the queue at once and it gets no more suggestions (here or under
+  Poses). Undo takes the tag off and brings its suggestions back. Thanks detox22 for the report.
+- **New setting: "Markers: no marker at the very start".** On: AI markers (the scene page button and the tasks)
+  don't add one at 0:00, which only marks where the video begins. Markers already added stay; "Markers: redo AI
+  markers with the newest method" redoes them. Also asked by detox22.
+
+## 1.10.0 (2026-12-14)
+
+- **New setting: "Tags: skip items with these tags"** (e.g. Comics, Drawn). Scenes and images with one of these
+  tags or a child tag, and the images in galleries that have one, are left out of look-alike tags: not learned
+  from, given no look-alike suggestions or Check flags, and not counted for the most used tags the AI model
+  chooses from. Their own tags stay as they are.
+  - Why: comic pages carry their whole comic's tags (copied from the gallery) and look alike only to each other;
+    on one library they were 40% of what the look-alikes learned from. Leaving them out, the look-alike tags on
+    everything else were right 69% of the time instead of 62% (and found more): Bondage 54% -> 72%, Feet 59% ->
+    69%, Big Tits 31% -> 55%, and comic tags like Glasses or Full Censorship stopped landing on photos.
+  - Review's saved suggestions and Check are worked out again when the setting changes.
+
+## 1.9.9 (2026-12-14)
+
+- **The name in a Review card opens its page**, like the picture next to it: "Is this **Melissa M**?" opens the
+  performer, "Tag it **Blowjob**?" the tag. A plain click opens it here (Back returns to the same card); cmd / ctrl
+  / middle-click opens a new tab.
+
 ## 1.9.8 (2026-12-14)
 
 - **Review → Faces → New only shows new people now.** Its "It's [performer]?" cards - items in a performer's own
