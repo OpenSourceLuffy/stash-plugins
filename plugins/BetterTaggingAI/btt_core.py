@@ -312,8 +312,8 @@ FETCH_BATCH = 200  # items fetched whole at once
 SAVE_SECS = 60     # long tasks save their progress this often (and when they stop)
 
 
-# Scenes, images and galleries are paged by id: each page asks for the ids
-# after the last one it got ("id > N"), not for page N. Stash then starts
+# Scenes, images and galleries are paged by id, newest first: each page asks
+# for the ids below the last one it got ("id < N"), not for page N. Stash then starts
 # each page where the last left off, instead of counting its way past every
 # item before it (deep pages of a big library got slower and slower), and
 # an item added or deleted meanwhile can't shift what's on the next page.
@@ -332,7 +332,8 @@ def _no_id_filter(err):
 
 def iter_pages(stash, root, field, fields, flt=None, per_page=PAGE_SIZE, farg=None, ftype=None):
     """Every item of a find query (findScenes, findPerformers...) matching
-    the filter, a page (list) at a time, in id order. Scenes, images and
+    the filter, a page (list) at a time, newest (highest id) first, so a
+    long run that is cut off has done the newest items. Scenes, images and
     galleries are paged by id; other kinds by page number, and then a
     filter needs farg / ftype (its argument and type)."""
     farg, ftype = ID_FILTERS.get(root, (farg, ftype))
@@ -341,9 +342,9 @@ def iter_pages(stash, root, field, fields, flt=None, per_page=PAGE_SIZE, farg=No
     by_id = root in ID_FILTERS and _id_paging[0]
     last, page = None, 1
     while True:
-        p, f = dict(flt or {}), {"per_page": per_page, "sort": "id", "direction": "ASC"}
+        p, f = dict(flt or {}), {"per_page": per_page, "sort": "id", "direction": "DESC"}
         if by_id and last is not None:
-            p["id"] = {"value": last, "modifier": "GREATER_THAN"}
+            p["id"] = {"value": last, "modifier": "LESS_THAN"}
         elif not by_id:
             f["page"] = page
         try:
@@ -368,7 +369,7 @@ def find_all(stash, root, field, fields="", flt=None, farg=None, ftype=None):
 
 
 def iter_items(stash, kind, flt=None, fields="id"):
-    """Every scene / image matching the filter, oldest first (iter_pages)."""
+    """Every scene / image matching the filter, newest first (iter_pages)."""
     query, field, _, _ = ITEM_KINDS[kind]
     for items in iter_pages(stash, query, field, fields, flt, LIST_PAGE):
         yield from items
