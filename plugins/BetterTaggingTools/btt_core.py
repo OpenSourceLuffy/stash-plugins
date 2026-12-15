@@ -232,8 +232,10 @@ class Stash:
         return out
 
     def _in_pages(self, query, variables, root):
-        # per_page: -1 -> per_page: PAGE, page: N (sorted by id when no order is given, so pages don't overlap)
-        sort = "" if re.search(r"per_page:\s*-1\s*,\s*sort:", query) else ', sort: "id"'
+        # per_page: -1 -> per_page: PAGE, page: N (sorted by id when no order is given, so pages don't overlap).
+        # Pages by number get slower the deeper they go: lists of scenes or images use find_all instead
+        # (left here: lookups by ids, and the images of given galleries).
+        sort = "" if re.search(r"per_page:\s*-1\s*,\s*sort:", query) else ', sort: "id", direction: ASC'
         out, page = None, 1
         while True:
             q = re.sub(r"per_page:\s*-1", f"per_page: {self.PAGE}, page: {page}{sort}", query, count=1)
@@ -271,7 +273,7 @@ def existing_ids(stash, query, max_age=120):
         return hit[1]
     field = {"findScenes": "scenes", "findImages": "images", "findGalleries": "galleries",
              "findPerformers": "performers", "findStudios": "studios", "findTags": "tags"}[query]
-    got = {x["id"] for x in stash.call(f"{{ {query}(filter: {{per_page: -1}}) {{ {field} {{ id }} }} }}")[query][field]}
+    got = {x["id"] for x in find_all(stash, query, field)}
     _existing[query] = (time.time(), got)
     return got
 
@@ -310,20 +312,66 @@ FETCH_BATCH = 200  # items fetched whole at once
 SAVE_SECS = 60     # long tasks save their progress this often (and when they stop)
 
 
-def iter_items(stash, kind, flt=None, fields="id"):
-    """Every scene / image matching the filter, a page at a time - newest
-    first, by id (cheap and steady to page through while the library
-    changes)."""
-    query, field, farg, ftype = ITEM_KINDS[kind]
-    q = f"query($p: {ftype}, $f: FindFilterType) {{ {query}({farg}: $p, filter: $f) {{ {field} {{ {fields} }} }} }}"
-    page = 1
+# Scenes, images and galleries are paged by id: each page asks for the ids
+# after the last one it got ("id > N"), not for page N. Stash then starts
+# each page where the last left off, instead of counting its way past every
+# item before it (deep pages of a big library got slower and slower), and
+# an item added or deleted meanwhile can't shift what's on the next page.
+# Kinds Stash can't filter by id (markers, performers, studios, tags) are
+# paged by number.
+ID_FILTERS = {"findScenes": ("scene_filter", "SceneFilterType"),
+              "findImages": ("image_filter", "ImageFilterType"),
+              "findGalleries": ("gallery_filter", "GalleryFilterType")}
+_id_paging = [True]  # (off once an older Stash refuses the id filter)
+
+
+def _no_id_filter(err):
+    """Whether Stash refused a filter on id (an older Stash has none)."""
+    return bool(re.search(r'"id" is not defined|unknown field.*\bid\b', str(err), re.I))
+
+
+def iter_pages(stash, root, field, fields, flt=None, per_page=PAGE_SIZE, farg=None, ftype=None):
+    """Every item of a find query (findScenes, findPerformers...) matching
+    the filter, a page (list) at a time, in id order. Scenes, images and
+    galleries are paged by id; other kinds by page number, and then a
+    filter needs farg / ftype (its argument and type)."""
+    farg, ftype = ID_FILTERS.get(root, (farg, ftype))
+    head, arg = ("query($p: " + ftype + ", $f: FindFilterType)", f"{farg}: $p, ") if farg else ("query($f: FindFilterType)", "")
+    q = f"{head} {{ {root}({arg}filter: $f) {{ {field} {{ id {fields} }} }} }}"
+    by_id = root in ID_FILTERS and _id_paging[0]
+    last, page = None, 1
     while True:
-        items = stash.call(q, {"p": flt or {}, "f": {"page": page, "per_page": LIST_PAGE,
-                                                      "sort": "id", "direction": "DESC"}})[query][field]
-        yield from items
-        if len(items) < LIST_PAGE:
+        p, f = dict(flt or {}), {"per_page": per_page, "sort": "id", "direction": "ASC"}
+        if by_id and last is not None:
+            p["id"] = {"value": last, "modifier": "GREATER_THAN"}
+        elif not by_id:
+            f["page"] = page
+        try:
+            items = stash.call(q, dict({"f": f}, **({"p": p} if farg else {})))[root][field]
+        except RuntimeError as e:
+            if not (by_id and last is not None and _no_id_filter(e)):
+                raise
+            _id_paging[0] = by_id = False  # an older Stash: by page number from here (same order)
+            continue
+        yield items
+        if len(items) < per_page:
             return
-        page += 1
+        last, page = int(items[-1]["id"]), page + 1
+
+
+def find_all(stash, root, field, fields="", flt=None, farg=None, ftype=None):
+    """Every item of a find query, as one list (iter_pages). Use it, not
+    per_page: -1, for lists of scenes or images: Stash's client splits
+    those into pages by number, which get slower the deeper they go (a whole
+    list of 6 million images: about an hour, against about 3 minutes)."""
+    return [i for page in iter_pages(stash, root, field, fields, flt, farg=farg, ftype=ftype) for i in page]
+
+
+def iter_items(stash, kind, flt=None, fields="id"):
+    """Every scene / image matching the filter, oldest first (iter_pages)."""
+    query, field, _, _ = ITEM_KINDS[kind]
+    for items in iter_pages(stash, query, field, fields, flt, LIST_PAGE):
+        yield from items
 
 
 def fetch_items(stash, ids_by_kind, fields):
@@ -593,14 +641,9 @@ def count_all(stash, owner, kinds, step, step_total):
     counts = defaultdict(Counter)
     for i, kind in enumerate(kinds):
         query_name, field, _, _ = KINDS[kind]
-        q = f"""query($f: FindFilterType) {{
-            {query_name}(filter: $f) {{ count {field} {{ {o["item"]} tags {{ id }} }} }}
-        }}"""
-        page = 1
+        total = stash.call(f"{{ {query_name}(filter: {{per_page: 0}}) {{ count }} }}")[query_name]["count"]
         seen = 0
-        while True:
-            data = stash.call(q, {"f": {"page": page, "per_page": PAGE_SIZE}})[query_name]
-            items = data[field]
+        for items in iter_pages(stash, query_name, field, f'{o["item"]} tags {{ id }}'):
             for item in items:
                 tags = item.get("tags") or []
                 for oid in o["ids"](item):
@@ -608,10 +651,7 @@ def count_all(stash, owner, kinds, step, step_total):
                     for t in tags:
                         c[t["id"]] += 1
             seen += len(items)
-            progress((step + i + seen / (data["count"] or 1)) / step_total)
-            if len(items) < PAGE_SIZE:
-                break
-            page += 1
+            progress((step + i + seen / (total or 1)) / step_total)
         log("info", f"Counted tags on {seen} {kind} for {owner}")
     return counts
 
@@ -621,22 +661,12 @@ def count_one(stash, owner, kinds, oid):
     items."""
     c = Counter()
     for kind in kinds:
-        query_name, field, farg, ftype = KINDS[kind]
-        q = f"""query($p: {ftype}, $f: FindFilterType) {{
-            {query_name}({farg}: $p, filter: $f) {{ {field} {{ tags {{ id }} }} }}
-        }}"""
-        page = 1
-        while True:
-            items = stash.call(q, {
-                "p": {OWNERS[owner]["filter"]: {"value": [oid], "modifier": "INCLUDES"}},
-                "f": {"page": page, "per_page": PAGE_SIZE},
-            })[query_name][field]
+        query_name, field, _, _ = KINDS[kind]
+        for items in iter_pages(stash, query_name, field, "tags { id }",
+                                {OWNERS[owner]["filter"]: {"value": [oid], "modifier": "INCLUDES"}}):
             for item in items:
                 for t in item.get("tags") or []:
                     c[t["id"]] += 1
-            if len(items) < PAGE_SIZE:
-                break
-            page += 1
     return c
 
 
@@ -2950,8 +2980,8 @@ def run_better_covers(stash, plugin_dir, preview=False, limit=None):
         seen = {}
     cfg = settings(stash, plugin_dir)["ai"]
     allowed = {"stash"} | ({"scraped"} if cfg["cover_scraped"] else set()) | ({"picked"} if cfg["cover_picked"] else set())
-    scenes = stash.call("{ findScenes(filter: {per_page: -1}) { scenes { id title organized stash_ids { endpoint } "
-                        "paths { screenshot sprite vtt } files { path duration width height } } } }")["findScenes"]["scenes"]
+    scenes = find_all(stash, "findScenes", "scenes", "title organized stash_ids { endpoint } "
+                      "paths { screenshot sprite vtt } files { path duration width height }")
     todo = []
     for s in scenes:
         f = (s.get("files") or [None])[0]
@@ -3418,13 +3448,11 @@ def run_profile_ideas(stash, plugin_dir, performer_id, more=0):
         raise RuntimeError("no such performer")
     known = known_embs(load_face_index(plugin_dir).get(pid) or {})
     who = {"performers": {"value": [pid], "modifier": "INCLUDES"}}
-    photos = stash.call("query($f: ImageFilterType) { findImages(image_filter: $f, filter: {per_page: -1, sort: \"id\"}) "
-                        "{ images { id custom_fields paths { image thumbnail } visual_files { __typename ... on ImageFile { size } } } } }",
-                        {"f": who})["findImages"]["images"]
+    photos = find_all(stash, "findImages", "images",
+                      "custom_fields paths { image thumbnail } visual_files { __typename ... on ImageFile { size } }", who)
     photos = [x for x in photos if (x.get("visual_files") or [{}])[0].get("__typename") == "ImageFile"]
     photos.sort(key=lambda x: -float((x.get("custom_fields") or {}).get("aesthetic") or 50))
-    scenes = stash.call("query($f: SceneFilterType) { findScenes(scene_filter: $f, filter: {per_page: -1, sort: \"id\"}) "
-                        "{ scenes { id title files { path duration } } } }", {"f": who})["findScenes"]["scenes"]
+    scenes = find_all(stash, "findScenes", "scenes", "title files { path duration }", who)
     scenes = [x for x in scenes if x.get("files") and (x["files"][0].get("duration") or 0) > 4]
     todo = [("image", x, None) for x in photos[more * PROFILE_PHOTOS:(more + 1) * PROFILE_PHOTOS]]
     if scenes:
@@ -3589,11 +3617,9 @@ def _shot_backup_dir(stash):
 def _shot_candidates(stash, checked):
     """Images exactly a phone screen's size (and not drawn), as
     files of their own (not in a zip), not checked before as they are now."""
-    out, page = [], 1
-    while True:
-        items = stash.call("query($f: FindFilterType) { findImages(filter: $f) { images { id title tags { name } "
-                           "visual_files { __typename ... on ImageFile { path width height } } } } }",
-                           {"f": {"page": page, "per_page": 1000, "sort": "id"}})["findImages"]["images"]
+    out = []
+    for items in iter_pages(stash, "findImages", "images",
+                            "title tags { name } visual_files { __typename ... on ImageFile { path width height } }"):
         for i in items:
             f = (i.get("visual_files") or [None])[0]
             if not f or f["__typename"] != "ImageFile" or len(i["visual_files"]) != 1:
@@ -3608,9 +3634,6 @@ def _shot_candidates(stash, checked):
                 if checked.get(i["id"]) == int(os.stat(p).st_mtime):
                     continue
                 out.append((i, p, ext))
-        if len(items) < 1000:
-            break
-        page += 1
     return out
 
 
@@ -3792,14 +3815,7 @@ def run_picture_facts(stash, plugin_dir, ids=None, redo=False, quiet=False):
     if ids:
         items = find_by_ids(stash, "findImages", "images", list(ids), fields)
     else:
-        items, page = [], 1
-        while True:
-            got = stash.call("query($f: FindFilterType) { findImages(filter: $f) { images { " + fields + " } } }",
-                             {"f": {"page": page, "per_page": 1000, "sort": "id"}})["findImages"]["images"]
-            items += got
-            if len(got) < 1000:
-                break
-            page += 1
+        items = [i for got in iter_pages(stash, "findImages", "images", fields) for i in got]
     todo = []
     for it in items:
         f = (it.get("visual_files") or [None])[0]
@@ -4750,14 +4766,7 @@ def run_naming(stash, plugin_dir, preview=False, kinds=None, ids=None):
             items = stash.call(f"query($ids: [ID!]) {{ {q}(ids: $ids, filter: {{per_page: -1}}) {{ {f} {{ {fields} }} }} }}",
                                {"ids": [str(i) for i in ids]})[q][f]
         else:
-            items, page = [], 1
-            while True:
-                got = stash.call(f"query($p: FindFilterType) {{ {q}(filter: $p) {{ {f} {{ {fields} }} }} }}",
-                                 {"p": {"page": page, "per_page": 1000, "sort": "id"}})[q][f]
-                items += got
-                if len(got) < 1000:
-                    break
-                page += 1
+            items = [i for got in iter_pages(stash, q, f, fields) for i in got]  # (by id where Stash can)
         changed = failed = 0
         for item in items:
             new = _naming_new_name(kind, item, styles[kind], spellings)
@@ -4994,7 +5003,7 @@ def run_dates(stash, preview):
     for kind in ("scene", "image", "gallery"):
         query, field = {"scene": ("findScenes", "scenes"), "image": ("findImages", "images"),
                         "gallery": ("findGalleries", "galleries")}[kind]
-        items = stash.call(f"{{ {query}(filter: {{per_page: -1}}) {{ {field} {{ {AUTOTAG_FIELDS[kind]} }} }} }}")[query][field]
+        items = find_all(stash, query, field, AUTOTAG_FIELDS[kind])
         work += [(kind, i) for i in items]
     empty = sum(1 for _, i in work if not i.get("date"))
     by_date = fill_dates(stash, work, apply=not preview)
@@ -5201,7 +5210,7 @@ def run_redo_titles(stash, preview):
     for kind in ("scene", "image", "gallery"):
         query, field = {"scene": ("findScenes", "scenes"), "image": ("findImages", "images"),
                         "gallery": ("findGalleries", "galleries")}[kind]
-        items = stash.call(f"{{ {query}(filter: {{per_page: -1}}) {{ {field} {{ {AUTOTAG_FIELDS[kind]} }} }} }}")[query][field]
+        items = find_all(stash, query, field, AUTOTAG_FIELDS[kind])
         work += [(kind, i) for i in items]
     done = redo_titles(stash, work, apply=not preview, spellings=spellings)
     for kind, item, old, new in done[:60]:
@@ -5306,7 +5315,7 @@ def run_titles(stash, preview):
     for kind in ("scene", "image", "gallery"):
         query, field = {"scene": ("findScenes", "scenes"), "image": ("findImages", "images"),
                         "gallery": ("findGalleries", "galleries")}[kind]
-        items = stash.call(f"{{ {query}(filter: {{per_page: -1}}) {{ {field} {{ {AUTOTAG_FIELDS[kind]} }} }} }}")[query][field]
+        items = find_all(stash, query, field, AUTOTAG_FIELDS[kind])
         work += [(kind, i) for i in items]
     empty = [(k, i) for k, i in work if not (i.get("title") or "").strip()]
     done = []
@@ -6533,34 +6542,19 @@ def record_machine_tags(plugin_dir, kind, item_id, tag_ids):
 def all_item_tags(stash):
     """{"scene:ID" / "image:ID": {tag ids}} for every item with tags."""
     out = {}
-    for kind, (query, field, farg, ftype) in (("scene", ("findScenes", "scenes", "scene_filter", "SceneFilterType")),
-                                             ("image", ("findImages", "images", "image_filter", "ImageFilterType"))):
-        page = 1
-        while True:
-            items = stash.call(
-                f"query($p: {ftype}, $f: FindFilterType) {{ {query}({farg}: $p, filter: $f) {{ {field} {{ id tags {{ id }} }} }} }}",
-                {"p": {"tag_count": {"value": 0, "modifier": "GREATER_THAN"}}, "f": {"page": page, "per_page": 5000}})[query][field]
+    for kind, (query, field, _, _) in ITEM_KINDS.items():
+        for items in iter_pages(stash, query, field, "tags { id }", {"tag_count": {"value": 0, "modifier": "GREATER_THAN"}}, 5000):
             for i in items:
                 out[f"{kind}:{i['id']}"] = {t["id"] for t in i["tags"]}
-            if len(items) < 5000:
-                break
-            page += 1
     return out
 
 
 def organized_keys(stash):
     """{"scene:ID" / "image:ID"} for every organized scene and image."""
     out = set()
-    for kind, query, field, farg, ftype in (("scene", "findScenes", "scenes", "scene_filter", "SceneFilterType"),
-                                            ("image", "findImages", "images", "image_filter", "ImageFilterType")):
-        page = 1
-        while True:
-            items = stash.call(f"query($p: {ftype}, $f: FindFilterType) {{ {query}({farg}: $p, filter: $f) {{ {field} {{ id }} }} }}",
-                               {"p": {"organized": True}, "f": {"page": page, "per_page": 5000}})[query][field]
+    for kind, (query, field, _, _) in ITEM_KINDS.items():
+        for items in iter_pages(stash, query, field, "", {"organized": True}, 5000):
             out |= {f"{kind}:{i['id']}" for i in items}
-            if len(items) < 5000:
-                break
-            page += 1
     return out
 
 
@@ -7147,9 +7141,9 @@ class BodyIndex:
         counts = defaultdict(Counter)  # performer -> Counter((group, size)) / ("abs", tag)
         totals = defaultdict(Counter)  # performer -> Counter(group)
         for kind, (query, field) in (("scene", ("findScenes", "scenes")), ("image", ("findImages", "images"))):
-            items = stash.call(f'{{ {query}(filter: {{per_page: -1}}, {kind}_filter: {{performer_count: {{value: 0, modifier: GREATER_THAN}}, '
-                               f'tag_count: {{value: 0, modifier: GREATER_THAN}}}}) {{ {field} {{ id tags {{ id }} performers {{ id gender }} }} }} }}'
-                               )[query][field]
+            items = find_all(stash, query, field, "tags { id } performers { id gender }",
+                             {"performer_count": {"value": 0, "modifier": "GREATER_THAN"},
+                              "tag_count": {"value": 0, "modifier": "GREATER_THAN"}})
             for it in items:
                 own = set(machine.get(f"{kind}:{it['id']}", []))  # don't learn from the add-on's own tags
                 tids = [t["id"] for t in it["tags"] if t["id"] not in own]
@@ -7312,14 +7306,7 @@ def run_body_looks(stash, plugin_dir, preview=False):
             rejected = rejected_tags(all_item_tags(stash), json.load(f))
     except (OSError, ValueError):
         rejected = {}
-    items, page = [], 1
-    while True:
-        got = stash.call("query($f: FindFilterType) { findImages(filter: $f) { images { " + BODY_ITEM_FIELDS["image"] + " } } }",
-                         {"f": {"page": page, "per_page": 1000, "sort": "id"}})["findImages"]["images"]
-        items += got
-        if len(got) < 1000:
-            break
-        page += 1
+    items = [i for got in iter_pages(stash, "findImages", "images", BODY_ITEM_FIELDS["image"]) for i in got]
     log("info", f"{'Preview: ' if preview else ''}clothing from the look for {len(items)} image(s)...")
     added, tagged, nears = Counter(), 0, 0
     near_new = {}
@@ -8784,16 +8771,9 @@ def run_ai_details(stash, plugin_dir, preview=False, limit=None, ids=None):
     if ids is not None:
         items = [x for x in (_details_item(stash, i) for i in ids) if x and not (x.get("details") or "").strip()]
     else:
-        items, page = [], 1
-        while True:
-            got = stash.call(
-                f"query($f: FindFilterType) {{ findScenes(scene_filter: {{details: {{value: \"\", modifier: IS_NULL}}}}, "
-                f"filter: $f) {{ scenes {{ {DETAILS_FIELDS} }} }} }}",
-                {"f": {"page": page, "per_page": 200, "sort": "created_at", "direction": "DESC"}})["findScenes"]["scenes"]
-            items += [x for x in got if not (x.get("details") or "").strip()]
-            if len(got) < 200:
-                break
-            page += 1
+        items = [x for got in iter_pages(stash, "findScenes", "scenes", DETAILS_FIELDS,
+                                         {"details": {"value": "", "modifier": "IS_NULL"}}, 200)
+                 for x in got if not (x.get("details") or "").strip()]
     if limit:
         import random  # noqa: PLC0415
         items = random.sample(items, min(limit, len(items)))
@@ -9465,10 +9445,7 @@ def run_item_links(stash, plugin_dir, preview=False, limit=None):
     for kind, q, f, mut in (("scene", "findScenes", "scenes", "sceneUpdate(input: $i) { id }"),
                             ("image", "findImages", "images", "imageUpdate(input: $i) { id }")):
         fields = "id title details urls " + ("files { path }" if kind == "scene" else "visual_files { __typename ... on ImageFile { path } ... on VideoFile { path } }")
-        page = 1
-        while True:
-            got = stash.call(f"query($f: FindFilterType) {{ {q}(filter: $f) {{ {f} {{ {fields} }} }} }}",
-                             {"f": {"page": page, "per_page": 1000, "sort": "id"}})[q][f]
+        for got in iter_pages(stash, q, f, fields):
             for it in got:
                 text = " ".join([it.get("title") or "", it.get("details") or "", " ".join(it.get("urls") or []), item_path(kind, it)])
                 handles = [(plat, h, "text") for (plat, _), h in handles_in_text(text).items() if plat]
@@ -9484,9 +9461,8 @@ def run_item_links(stash, plugin_dir, preview=False, limit=None):
                                {"i": {"id": it["id"], "urls": list(it.get("urls") or []) + links}})
                 if limit and items >= limit:
                     break
-            if len(got) < 1000 or (limit and items >= limit):
+            if limit and items >= limit:
                 break
-            page += 1
         if limit and items >= limit:
             break
     log("info", f'{"Preview: " if preview else "Done: "}{total} link(s) {"would be" if preview else ""} added to {items} item(s)'.replace("  ", " "))
@@ -9902,12 +9878,8 @@ def face_skip_keys(stash, cfg):
     keys = set()
     if ids:
         has = {"value": ids, "modifier": "INCLUDES", "depth": -1}
-        keys |= {f"scene:{x['id']}" for x in stash.call(
-            "query($t: HierarchicalMultiCriterionInput) { findScenes(scene_filter: {tags: $t}, filter: {per_page: -1}) "
-            "{ scenes { id } } }", {"t": has})["findScenes"]["scenes"]}
-        keys |= {f"image:{x['id']}" for x in stash.call(
-            "query($t: HierarchicalMultiCriterionInput) { findImages(image_filter: {tags: $t}, filter: {per_page: -1}) "
-            "{ images { id } } }", {"t": has})["findImages"]["images"]}
+        keys |= {f"scene:{x['id']}" for x in find_all(stash, "findScenes", "scenes", "", {"tags": has})}
+        keys |= {f"image:{x['id']}" for x in find_all(stash, "findImages", "images", "", {"tags": has})}
         gals = [g["id"] for g in stash.call(
             "query($t: HierarchicalMultiCriterionInput) { findGalleries(gallery_filter: {tags: $t}, filter: {per_page: -1}) "
             "{ galleries { id } } }", {"t": has})["findGalleries"]["galleries"]]
@@ -10763,7 +10735,7 @@ def run_new_performers(stash, plugin_dir, limit=30, skip=(), fresh=False, assign
                 found = saved["found"]
     items = {}
     for kind, query, field in (("scene", "findScenes", "scenes"), ("image", "findImages", "images")):
-        got = stash.call(f"{{ {query}(filter: {{per_page: -1}}) {{ {field} {{ {NEW_PERF_FIELDS[kind]} }} }} }}")[query][field]
+        got = find_all(stash, query, field, NEW_PERF_FIELDS[kind])
         items.update({f"{kind}:{x['id']}": x for x in got})
 
     def path_of(x):
@@ -11204,8 +11176,7 @@ def _check_candidates(stash, cfg, plugin_dir, excluded, fresh=False):
     known = {p: e for p, e in known.items() if e}
     cache = FaceCache(plugin_dir, stash, cfg)
     for kind, query, field in (("scene", "findScenes", "scenes"), ("image", "findImages", "images")):
-        got = stash.call(f"query($f: {kind.capitalize()}FilterType) {{ {query}({kind}_filter: $f, filter: {{per_page: -1}}) {{ {field} {{ id performers {{ id name }} }} }} }}",
-                         {"f": {"performer_count": {"value": 0, "modifier": "GREATER_THAN"}}})[query][field]
+        got = find_all(stash, query, field, "performers { id name }", {"performer_count": {"value": 0, "modifier": "GREATER_THAN"}})
         for x in got:
             key = f"{kind}:{x['id']}"
             groups = (cache.data.get(key) or {}).get("f") or []
@@ -11388,7 +11359,7 @@ def run_face_review(stash, plugin_dir, performer=None, limit=40, skip=(), favour
     skip = set(skip or ())
     tagged = {}  # item key -> performer ids already on it
     for kind, query, field in (("scene", "findScenes", "scenes"), ("image", "findImages", "images")):
-        got = stash.call(f"{{ {query}(filter: {{per_page: -1}}) {{ {field} {{ id performers {{ id }} }} }} }}")[query][field]
+        got = find_all(stash, query, field, "performers { id }")
         tagged.update({f"{kind}:{x['id']}": {p["id"] for p in x["performers"]} for x in got})
     strong = []
     for (key, pid), h in hits.items():
@@ -11550,8 +11521,8 @@ def studio_person(stash, st, links, perfs, kinds=("scene", "image")):
     seen, total = Counter(), 0
     for kind in kinds:
         query, field, farg = {"scene": ("findScenes", "scenes", "scene_filter"), "image": ("findImages", "images", "image_filter")}[kind]
-        got = stash.call(f"query($s: [ID!]) {{ {query}(filter: {{per_page: -1}}, {farg}: {{studios: {{value: $s, modifier: INCLUDES}}, "
-                         f"performer_count: {{value: 0, modifier: GREATER_THAN}}}}) {{ {field} {{ performers {{ id }} }} }} }}", {"s": [st["id"]]})[query][field]
+        got = find_all(stash, query, field, "performers { id }", {"studios": {"value": [st["id"]], "modifier": "INCLUDES"},
+                                                                  "performer_count": {"value": 0, "modifier": "GREATER_THAN"}})
         total += len(got)
         seen.update(p["id"] for x in got for p in x["performers"])
     if seen:
@@ -11593,9 +11564,8 @@ def run_studio_perf_review(stash, plugin_dir, performer=None, limit=40, skip=())
     for kind, query, field, farg, fields in (
             ("scene", "findScenes", "scenes", "scene_filter", "id title studio { id } paths { screenshot } files { basename duration }"),
             ("image", "findImages", "images", "image_filter", "id title studio { id } paths { image thumbnail } visual_files { __typename ... on ImageFile { basename } ... on VideoFile { basename } }")):
-        items += [(kind, x) for x in stash.call(
-            f"query($s: [ID!]) {{ {query}(filter: {{per_page: -1}}, {farg}: {{studios: {{value: $s, modifier: INCLUDES}}, "
-            f"performer_count: {{value: 0, modifier: EQUALS}}}}) {{ {field} {{ {fields} }} }} }}", {"s": ids})[query][field]]
+        items += [(kind, x) for x in find_all(stash, query, field, fields, {"studios": {"value": ids, "modifier": "INCLUDES"},
+                                                                         "performer_count": {"value": 0, "modifier": "EQUALS"}})]
     who = {}  # studio id -> (performer, why)
     for sid in {x["studio"]["id"] for _, x in items if x.get("studio")}:
         st, links = studios[sid]
@@ -11997,8 +11967,7 @@ def run_face_lookalikes(stash, plugin_dir, performer_id, limit=80):
     have = set((index.get(pid) or {}).get("not", []))  # ones you said aren't them
     for kind, (query, field, farg) in (("scene", ("findScenes", "scenes", "scene_filter")),
                                        ("image", ("findImages", "images", "image_filter"))):
-        got = stash.call(f"query($p: {kind.capitalize()}FilterType) {{ {query}({farg}: $p, filter: {{per_page: -1}}) {{ {field} {{ id }} }} }}",
-                         {"p": {"performers": {"value": [pid], "modifier": "INCLUDES"}}})[query][field]
+        got = find_all(stash, query, field, "", {"performers": {"value": [pid], "modifier": "INCLUDES"}})
         have |= {f"{kind}:{x['id']}" for x in got}
     others = [(p, known_embs(v)) for p, v in index.items() if p != pid]
     others = [o for o in others if o[1]]
@@ -12211,17 +12180,8 @@ BULK_BATCH = 200
 
 def item_ids(stash, kind, item_filter):
     """Ids of every scene/image/gallery matching a filter."""
-    query_name, field, farg, ftype = KINDS[kind]
-    q = f"""query($p: {ftype}, $f: FindFilterType) {{
-        {query_name}({farg}: $p, filter: $f) {{ {field} {{ id }} }}
-    }}"""
-    ids, page = [], 1
-    while True:
-        items = stash.call(q, {"p": item_filter, "f": {"page": page, "per_page": PAGE_SIZE}})[query_name][field]
-        ids += [i["id"] for i in items]
-        if len(items) < PAGE_SIZE:
-            return ids
-        page += 1
+    query_name, field, _, _ = KINDS[kind]
+    return [i["id"] for items in iter_pages(stash, query_name, field, "", item_filter) for i in items]
 
 
 def bulk_work(stash, args):
@@ -12336,8 +12296,7 @@ def _studio_items(stash, sid):
     for kind, q, f, typ, arg in (("scene", "findScenes", "scenes", "SceneFilterType", "scene_filter"),
                                  ("image", "findImages", "images", "ImageFilterType", "image_filter"),
                                  ("gallery", "findGalleries", "galleries", "GalleryFilterType", "gallery_filter")):
-        out[kind] = [x["id"] for x in stash.call(
-            f"query($f: {typ}) {{ {q}({arg}: $f, filter: {{per_page: -1}}) {{ {f} {{ id }} }} }}", {"f": flt})[q][f]]
+        out[kind] = [x["id"] for x in find_all(stash, q, f, "", flt, farg=arg, ftype=typ)]
     return out
 
 
@@ -12371,7 +12330,7 @@ def run_studio_review(stash, plugin_dir, limit=30, skip=(), kinds=None):
     by_id = {st["id"]: st for st in studios}
     items = {}
     for kind, q, f in (("scene", "findScenes", "scenes"), ("image", "findImages", "images")):
-        got = stash.call(f"{{ {q}(filter: {{per_page: -1}}) {{ {f} {{ {STUDIO_ITEM_FIELDS[kind]} }} }} }}")[q][f]
+        got = find_all(stash, q, f, STUDIO_ITEM_FIELDS[kind])
         items.update({f"{kind}:{x['id']}": x for x in got})
     with locked_studio_review(plugin_dir) as data:
         turned_down = set(data.get("no", []))
@@ -12751,8 +12710,7 @@ def locked_gallery_review(plugin_dir):
 
 
 def _gallery_world(stash):
-    images = {f"image:{x['id']}": x for x in stash.call(
-        f"{{ findImages(filter: {{per_page: -1}}) {{ images {{ {GALLERY_IMAGE_FIELDS} }} }} }}")["findImages"]["images"]}
+    images = {f"image:{x['id']}": x for x in find_all(stash, "findImages", "images", GALLERY_IMAGE_FIELDS)}
     galleries = {g["id"]: g for g in stash.call(
         "{ findGalleries(filter: {per_page: -1}) { galleries { id title image_count folder { path } files { path } "
         "studio { id name } performers { id name } tags { id name } } } }")["findGalleries"]["galleries"]}
@@ -13335,7 +13293,7 @@ def _tidy_items(stash):
     items = {}
     for kind, q, f, fields in (("scene", "findScenes", "scenes", "id title tags { id name } galleries { id } files { path } paths { screenshot }"),
                                ("image", "findImages", "images", "id title tags { id name } galleries { id } visual_files { ... on BaseFile { path } } paths { thumbnail }")):
-        for x in stash.call(f"{{ {q}(filter: {{per_page: -1}}) {{ {f} {{ {fields} }} }} }}")[q][f]:
+        for x in find_all(stash, q, f, fields):
             items[f"{kind}:{x['id']}"] = x
     return items
 
@@ -13424,9 +13382,9 @@ def run_tag_pairs(stash, plugin_dir, limit=30, skip=()):
                                            "scene_count image_count parents { id } children { id } } } }")["findTags"]["tags"]}
     # where each tag is, counting a gallery as one place (a 1,000-page comic
     # whose pages all carry the same tags is one place, not 1,000 items)
-    gal_of = {f"image:{x['id']}": "g" + x["galleries"][0]["id"] for x in stash.call(
-        "{ findImages(image_filter: {galleries: {modifier: NOT_NULL}}, filter: {per_page: -1}) { images { id galleries { id } } } }"
-    )["findImages"]["images"] if x.get("galleries")}
+    gal_of = {f"image:{x['id']}": "g" + x["galleries"][0]["id"]
+              for x in find_all(stash, "findImages", "images", "galleries { id }", {"galleries": {"modifier": "NOT_NULL"}})
+              if x.get("galleries")}
     have = defaultdict(set)
     for k, ts in all_item_tags(stash).items():
         for t in ts:
@@ -13843,8 +13801,7 @@ def _tag_items(stash, tid):
                                  ("gallery", "findGalleries", "galleries", "GalleryFilterType", "gallery_filter"),
                                  ("performer", "findPerformers", "performers", "PerformerFilterType", "performer_filter"),
                                  ("studio", "findStudios", "studios", "StudioFilterType", "studio_filter")):
-        out[kind] = [x["id"] for x in stash.call(
-            f"query($f: {typ}) {{ {q}({arg}: $f, filter: {{per_page: -1}}) {{ {f} {{ id }} }} }}", {"f": flt})[q][f]]
+        out[kind] = [x["id"] for x in find_all(stash, q, f, "", flt, farg=arg, ftype=typ)]
     return out
 
 
@@ -14701,7 +14658,7 @@ def run_video_scan(stash, plugin_dir, limit=None):
     general = stash.call("{ configuration { general { ffmpegPath } } }")["configuration"]["general"]
     ff = A.find_ffmpeg(general.get("ffmpegPath") or "", {"Dir": stash.config_dir})
     data = load_video_acts(plugin_dir)
-    scenes = stash.call("{ findScenes(filter: {per_page: -1}) { scenes { id files { path size duration } } } }")["findScenes"]["scenes"]
+    scenes = find_all(stash, "findScenes", "scenes", "files { path size duration }")
     todo = []
     for s in scenes:
         f = (s.get("files") or [None])[0]
@@ -15224,8 +15181,7 @@ def run_video_markers_all(stash, plugin_dir, preview=False, limit=None):
     it again carries on quickly."""
     load_auto_seek(plugin_dir)  # fails early if Auto Seek isn't there
     tag_id, tag_name = ai_marker_tag(stash, create=not preview)
-    scenes = stash.call('{ findScenes(scene_filter: {has_markers: "false"}, filter: {per_page: -1}) '
-                        '{ scenes { id title files { duration } } } }')["findScenes"]["scenes"]
+    scenes = find_all(stash, "findScenes", "scenes", "title files { duration }", {"has_markers": "false"})
     scenes = [x for x in scenes if x["files"] and (x["files"][0].get("duration") or 0) >= VIDEO_MIN_SECONDS]
     if preview:
         import random  # noqa: PLC0415
@@ -15853,18 +15809,12 @@ def apple_poses(cfg, pictures):
 def _pose_targets(stash):
     """[(key, signature, picture url)] for every photo (not drawn) and marker."""
     out = []
-    page = 1
-    while True:
-        items = stash.call("query($f: FindFilterType) { findImages(filter: $f) { images { id tags { id name } "
-                           "paths { thumbnail } visual_files { __typename ... on ImageFile { path } ... on VideoFile { path } } } } }",
-                           {"f": {"page": page, "per_page": 1000, "sort": "id"}})["findImages"]["images"]
+    for items in iter_pages(stash, "findImages", "images", "tags { id name } paths { thumbnail } "
+                            "visual_files { __typename ... on ImageFile { path } ... on VideoFile { path } }"):
         for i in items:
             files = i.get("visual_files") or []
             if files and all(f["__typename"] == "ImageFile" for f in files) and not is_drawn(i):
                 out.append((f"image:{i['id']}", files[0]["path"], i["paths"]["thumbnail"]))
-        if len(items) < 1000:
-            break
-        page += 1
     for m in all_markers(stash, "id seconds screenshot scene { id }"):
         out.append((f"marker:{m['id']}", f"{m['scene']['id']}@{int(float(m['seconds']))}", m["screenshot"]))
     return out
