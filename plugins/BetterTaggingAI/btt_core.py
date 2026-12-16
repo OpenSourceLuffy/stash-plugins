@@ -24,6 +24,7 @@ import os
 import re
 import shutil
 import subprocess
+import threading
 import sys
 import time
 import urllib.parse
@@ -468,21 +469,12 @@ def prune_deleted(stash, plugin_dir, every=PRUNE_EVERY):
         return 0  # (Stash answered with nothing: never prune on that)
     dropped = 0
     for name in PRUNE_FILES:
-        path = os.path.join(plugin_dir, name)
-        if not os.path.exists(path):
-            continue
-        # (read first: rewriting a file with nothing gone would make Review's
-        # "New" groups, kept until these files change, work everything out again)
-        try:
-            with open(path, encoding="utf-8") as fh:
-                if not any(k.split(":")[0] in ("scene", "image") and k not in alive for k in json.load(fh)):
-                    continue
-        except (OSError, ValueError):
-            continue
-        with locked_json(path) as rec:
-            gone = [k for k in rec if k.split(":")[0] in ("scene", "image") and k not in alive]
-            for k in gone:
-                del rec[k]
+        # (only when something is gone: a change would make Review's "New" groups, kept until these change,
+        #  work everything out again)
+        table = STORE_TABLES[name]
+        gone = [k for k in StoreMap(plugin_dir, table).keys() if k.split(":")[0] in ("scene", "image") and k not in alive]
+        if gone:
+            store_delete(plugin_dir, table, gone)
             dropped += len(gone)
     with contextlib.suppress(OSError):
         with open(stamp, "w") as fh:
@@ -834,9 +826,62 @@ def wrong_gender_tag(name, gender):
     return False
 
 
+_NEED_NAMES = {}
+
+
+def _need_names(stash):
+    """The AI add-on's "only suggest these when a performer, gallery or studio has it" tags (e.g. Celeb), lower case."""
+    if "v" not in _NEED_NAMES:
+        try:
+            ps = plugin_settings(stash, None, AI_ID)
+            raw = ",".join(str(ps.get(k) or "") for k in ("tagNeedsContext", "tagNeedsPerformer", "tagNeedsGallery"))
+        except Exception:
+            raw = ""
+        _NEED_NAMES["v"] = {n.strip().lower() for n in str(raw).split(",") if n.strip()}
+    return _NEED_NAMES["v"]
+
+
+RULE_SETTINGS = ("faceSkipTags", "tagSkipTags", "tagNeedsContext", "tagNeedsPerformer", "tagNeedsGallery", "tagParentOnly", "tagStrict")
+_RULE_NAMES = {}
+
+
+def _rule_names(stash):
+    """Every tag the AI add-on has a rule for (skip items with these tags, only suggest these when ..., don't suggest
+    these themselves, only when very sure), lower case: Top tags never adds them - you decide where those go."""
+    if "v" not in _RULE_NAMES:
+        try:
+            ps = plugin_settings(stash, None, AI_ID)
+        except Exception:
+            ps = {}
+        _RULE_NAMES["v"] = {n.strip().lower() for k in RULE_SETTINGS for n in str(ps.get(k) or "").split(",") if n.strip()}
+    return _RULE_NAMES["v"]
+
+
+_SKIP_NAMES = {}
+
+
+def _skip_names(stash):
+    """The AI add-on's "skip items with these tags" (faces and look-alike tags), lower case: tags that say a whole
+    item or set is different (drawn...). Top tags doesn't give them to galleries."""
+    if "v" not in _SKIP_NAMES:
+        try:
+            ps = plugin_settings(stash, None, AI_ID)
+        except Exception:
+            ps = {}
+        _SKIP_NAMES["v"] = {n.strip().lower() for k in ("faceSkipTags", "tagSkipTags") for n in str(ps.get(k) or "").split(",") if n.strip()}
+    return _SKIP_NAMES["v"]
+
+
 def refresh_owner(stash, cfg, owner, obj, counts, record, names, excluded, dry_run):
     """Bring one performer's / studio's / gallery's auto tags in line with
     its top tags.
+
+    A top tag you take off them is remembered ("no:" + key in the record) and
+    never put back - while their items still had it, the next refresh would.
+    Tags that say who someone is (the AI add-on's "only suggest these when a
+    performer, gallery or studio has it", e.g. Celeb) are never top tags:
+    they're what gives their items the tag, so counting them back from the
+    items would go round in a circle.
 
     Updates `record` in place and returns True if it changed."""
     o = OWNERS[owner]
@@ -844,16 +889,30 @@ def refresh_owner(stash, cfg, owner, obj, counts, record, names, excluded, dry_r
     current = [t["id"] for t in obj["tags"]]
     current_set = set(current)
     prev_auto = set(record.get(key, [])) & current_set  # still on it
+    no_key = "no:" + key
+    taken_off = set(record.get(no_key, [])) | (set(record.get(key, [])) - current_set)  # (added before, now gone: you took it off)
+    taken_off -= current_set  # (you put it back yourself: fine again)
+    if not dry_run:
+        if taken_off:
+            record[no_key] = sorted(taken_off, key=int)
+        else:
+            record.pop(no_key, None)
+    need = _need_names(stash)
+    set_tags = _rule_names(stash)  # (tags with a rule of their own in the AI add-on: you decide where those go)
 
-    ranked = [tid for tid, uses in counts.most_common() if uses >= cfg["min"] and tid not in excluded]
+    ranked = [tid for tid, uses in counts.most_common() if uses >= cfg["min"] and tid not in excluded
+              and (names.get(tid) or "").strip().lower() not in set_tags
+              and tid not in taken_off and (names.get(tid) or "").strip().lower() not in need]
     if owner == "performers" and obj.get("gender"):
         ranked = [tid for tid in ranked if not wrong_gender_tag(names.get(tid), obj["gender"])]
     top = ranked[: cfg["top"]]
     top_set = set(top)
 
     to_add = [t for t in top if t not in current_set]
-    to_remove = prev_auto - top_set
-    auto_now = (prev_auto & top_set) | set(to_add)
+    # (a who-tag it added before stays: it's yours to take off - it's just never added again)
+    keep_need = {t for t in prev_auto if (names.get(t) or "").strip().lower() in need | set_tags}
+    to_remove = prev_auto - top_set - keep_need
+    auto_now = (prev_auto & top_set) | set(to_add) | keep_need
     if not dry_run:
         if auto_now:
             record[key] = sorted(auto_now, key=int)
@@ -905,8 +964,9 @@ def run_all(stash, plugin_dir, dry_run, owners=("performers",)):
                 # ones that no longer exist drop out of the record
                 live = {o["prefix"] + x["id"] for x in objs}
                 for key in list(record):
-                    is_mine = key.startswith(o["prefix"]) if o["prefix"] else ":" not in key
-                    if is_mine and key not in live:
+                    k0 = key[3:] if key.startswith("no:") else key
+                    is_mine = k0.startswith(o["prefix"]) if o["prefix"] else ":" not in k0
+                    if is_mine and k0 not in live:
                         del record[key]
             for n, obj in enumerate(objs):
                 if refresh_owner(stash, cfg, owner, obj, counts.get(obj["id"], Counter()),
@@ -3713,7 +3773,10 @@ def _shot_forget(plugin_dir, ids):
     keys = {f"image:{i}" for i in ids}
     if not keys:
         return
-    for name in ("look_items.json", "face_items.json", "poses.json"):
+    for table in ("looks", "faces"):
+        with contextlib.suppress(Exception):
+            store_delete(plugin_dir, table, sorted(keys))
+    for name in ("poses.json",):
         path = os.path.join(plugin_dir, name)
         with contextlib.suppress(OSError, ValueError):
             with open(path) as fh:
@@ -3911,7 +3974,9 @@ def search_wordings(text):
 
 def _search_version(plugin_dir):
     parts = ["v2"]
-    for name in ("look_items.json", "marker_looks.json"):
+    with contextlib.suppress(Exception):
+        parts.append("db" + str(store_version(plugin_dir, "looks")))
+    for name in ("marker_looks.json",):
         with contextlib.suppress(OSError):
             parts.append(str(int(os.stat(os.path.join(plugin_dir, name)).st_mtime)))
     return "-".join(parts) or "0"
@@ -3987,6 +4052,19 @@ def all_markers(stash, fields, marker_filter=None):
         if len(got) < MARKER_PAGE:
             return out
         page += 1
+
+
+_REVIEW_MARKERS = {}
+
+
+def review_markers(stash):
+    """all_markers with Review's fields, listed once per request (Tags -> Suggested asked for every marker twice)."""
+    hit = _REVIEW_MARKERS.get(id(stash))
+    if hit and time.time() - hit[0] < 60:
+        return hit[1]
+    got = all_markers(stash, f"{MARKER_REVIEW_FIELDS} screenshot")
+    _REVIEW_MARKERS[id(stash)] = (time.time(), got)
+    return got
 
 
 def markers_by_ids(stash, ids, fields):
@@ -4100,7 +4178,9 @@ def _picsearch_version(plugin_dir):
         with contextlib.suppress(OSError):
             st = [e.stat() for e in os.scandir(os.path.join(plugin_dir, sub)) if e.name.endswith(".json")]
             parts.append(f"{sub}{len(st)}-{max((x.st_mtime_ns for x in st), default=0)}")
-    for n in ("look_items.json", "marker_looks.json"):
+    with contextlib.suppress(Exception):
+        parts.append("db" + str(store_version(plugin_dir, "looks")))
+    for n in ("marker_looks.json",):
         with contextlib.suppress(OSError):
             parts.append(str(os.stat(os.path.join(plugin_dir, n)).st_mtime_ns))
     return hashlib.sha1("|".join(parts).encode()).hexdigest()[:16]
@@ -4238,6 +4318,198 @@ def run_sprite_frames(stash, plugin_dir, limit=None):
         + (f"; {missing} have no scrubber thumbnails yet (Stash's Generate → Scrubber sprites makes them)" if missing else "") + ".")
 
 
+def _picsearch_query(stash, plugin_dir, cfg, queries, k):
+    """Compare q8 fingerprints with everything search by picture keeps: (for
+    each query its k closest [[index, dot], ...], what each index is)."""
+    version = _picsearch_version(plugin_dir)
+    where = None
+    with contextlib.suppress(OSError, ValueError):
+        with open(os.path.join(plugin_dir, PICSEARCH_MAP)) as f:
+            saved = json.load(f)
+        if saved.get("version") == version:
+            where = saved["where"]
+    n = len(where) if where else 0
+    got = None
+    if where:  # (the face helper may still have them: add these queries to the end)
+        put = _knn_post(cfg, "/knn_put", {"name": PICSEARCH_NAME, "version": version, "vectors": queries, "append": True})
+        if put and put.get("count", 0) > n:
+            lo = put["count"] - len(queries)
+            got = _knn_post(cfg, "/knn_stored", {"name": PICSEARCH_NAME, "version": version, "lo": lo, "hi": lo + len(queries),
+                                                 "base": list(range(n)), "k": k})
+            if got and got.get("missing"):
+                got = None
+    if got is None:  # (first search since a change, or the face helper restarted: send them all)
+        vectors, where = _picsearch_build(stash, plugin_dir, version)
+        n = len(where)
+        _picsearch_send(cfg, version, vectors + queries)
+        got = _knn_post(cfg, "/knn_stored", {"name": PICSEARCH_NAME, "version": version, "lo": n, "hi": n + len(queries),
+                                             "base": list(range(n)), "k": k}) or {}
+    results = got.get("results") or []
+    if len(results) != len(queries):
+        raise RuntimeError("the face helper couldn't compare the pictures - try again")
+    return results, where
+
+
+# --- find more for a tag (AI add-on): pictures that may be it, to tap Yes on
+# Look-alike tags need a tag on most of an item's 20 closest tagged items, so a
+# tag on a handful of pictures is almost never suggested. Here it works the
+# other way round: from the tag's own pictures (each one, and their average
+# look - minus the look of the ones you said No to), plus its name read by
+# CLIP's text model, the library's closest pictures are found. Each round of
+# Yes / No makes the next better. (Asked 2026-12-15, for tags on few items.)
+TAGFIND_K = 1500         # closest kept per query
+TAGFIND_EXAMPLES = 30    # the tag's own pictures used as queries at most
+TAGFIND_NEGATIVES = 30
+TAGFIND_W = {"avg": 1.0, "ex": 1.0, "text": 0.5, "neg": 0.5}
+TAGFIND_FUSE = "rrf"     # (tested 2026-12-15 on 11 tags, half their pictures hidden: 60 of 169 found in the top 30, vs 52 summed)
+
+
+def _unit(v):
+    n = math.sqrt(sum(x * x for x in v)) or 1.0
+    return [x / n for x in v]
+
+
+def run_tag_find(stash, plugin_dir, tag_id, kinds=("scene", "image"), limit=30, skip=()):
+    """{"tag", "examples", "nos", "text", "items": [{kind, id, title, picture, link, score, like}]}."""
+    import random  # noqa: PLC0415
+    cfg = settings(stash, plugin_dir)
+    tid = str(tag_id)
+    tag = find_by_ids(stash, "findTags", "tags", [tid], f"id name {TAG_USES_FIELDS}")
+    if not tag:
+        raise RuntimeError("no such tag")
+    tag = tag[0]
+    kinds = set(kinds or ("scene", "image"))
+    item_tags = all_item_tags(stash)
+    data = LookCache(plugin_dir).data
+    has = {k for k, ts in item_tags.items() if tid in ts}
+    if cfg["ai"].get("child_teach", True):  # (a child tag's pictures are this tag's too)
+        tag_ancestors(stash)
+        has |= {k for k, ts in item_tags.items() if tid in implied_tags(ts)}
+    try:
+        with open(os.path.join(plugin_dir, "machine_tags.json")) as f:
+            machine = json.load(f)
+    except (OSError, ValueError):
+        machine = {}
+    reviewed = organized_keys(stash)
+    # examples: yours (the add-on's guesses only once the item is organized)
+    skipped = tag_skip_keys(stash, cfg)  # ("Tags: skip items with these tags": not examples, not suggested)
+    pos = [k for k in has if (data.get(k) or {}).get("e") and k not in skipped
+           and (k in reviewed or tid not in (machine.get(k) or []) or tid not in item_tags.get(k, ()))]
+    try:
+        with open(os.path.join(plugin_dir, "tag_review_not.json")) as f:
+            nos = {k for k, ts in json.load(f).items() if tid in ts}
+    except (OSError, ValueError):
+        nos = set()
+    gone = {k for k, ts in ((_removed_file(TAG_WATCH) or {}).get("gone") or {}).items() if tid in ts}
+    neg = [k for k in nos | gone if (data.get(k) or {}).get("e")]
+    queries, roles = [], []
+    if pos:
+        vecs = [_ints(data[k]["e"]) for k in pos]
+        avg = [sum(col) / len(vecs) for col in zip(*vecs)]
+        if neg:
+            nv = [_ints(data[k]["e"]) for k in neg]
+            navg = [sum(col) / len(nv) for col in zip(*nv)]
+            avg = [a - 0.5 * b for a, b in zip(_unit(avg), _unit(navg))]
+        queries.append(q8(_unit(avg)))
+        roles.append(("avg", None))
+        for k in random.sample(pos, min(TAGFIND_EXAMPLES, len(pos))):
+            queries.append(data[k]["e"])
+            roles.append(("ex", k))
+    text = False
+    with contextlib.suppress(Exception):
+        got = _search_post(cfg, "/text", {"texts": search_wordings(tag["name"])}).get("results") or []
+        if got:
+            queries.append(q8(_unit([sum(col) / len(got) for col in zip(*got)])))
+            roles.append(("text", None))
+            text = True
+    for k in random.sample(neg, min(TAGFIND_NEGATIVES, len(neg))):
+        queries.append(data[k]["e"])
+        roles.append(("neg", k))
+    if not any(r[0] in ("avg", "text") for r in roles):
+        raise NotReady(f"{tag['name']} has no fingerprinted pictures yet, and the face helper has no text model to read its name - "
+                       "tag one or two clear pictures with it first")
+    results, where = _picsearch_query(stash, plugin_dir, cfg, queries, TAGFIND_K)
+    skip = set(skip or ())
+    # each query: every candidate's closest fingerprint (a scene: its best frame)
+    per_role = defaultdict(dict)   # role -> {key: best}
+    floors = defaultdict(list)
+    like = {}                      # key -> (best example likeness, example key)
+    for (role, src), near in zip(roles, results):
+        best = {}
+        for j, dot in near:
+            kind, iid, _ = where[j]
+            key = f"{kind}:{iid}"
+            v = dot / PICSEARCH_SCALE
+            if v > best.get(key, -9):
+                best[key] = v
+        floor = near[-1][1] / PICSEARCH_SCALE if near else 0.0
+        floors[role].append(floor)
+        bucket = per_role[role]
+        for key, v in best.items():
+            if v > bucket.get(key, -9):
+                bucket[key] = v
+            if role == "ex" and v > like.get(key, (-9, None))[0]:
+                like[key] = (v, src)
+    cands = set()
+    for role in ("avg", "ex", "text"):
+        cands |= set(per_role.get(role, {}))
+    cands = {k for k in cands if k.split(":")[0] in kinds and k not in has and k not in nos and k not in gone
+             and k not in skip and k not in skipped}
+    if tag["name"].strip().lower() in need_rules(cfg):  # (only where a performer, gallery or studio has it)
+        with contextlib.suppress(Exception):
+            rule = TagContext(stash, cfg, [])
+            cands = {k for k in cands if rule.allowed(k, tid)}
+    if not cands:
+        return {"tag": {"id": tid, "name": tag["name"], "uses": uses(tag)}, "examples": len(pos), "nos": len(neg),
+                "text": text, "items": []}
+
+    def z(role):
+        vals = per_role.get(role)
+        if not vals:
+            return {}
+        fl = min(floors[role]) if floors[role] else 0.0
+        xs = {k: vals.get(k, fl) for k in cands}
+        m = sum(xs.values()) / len(xs)
+        sd = math.sqrt(sum((x - m) ** 2 for x in xs.values()) / len(xs)) or 1.0
+        return {k: (x - m) / sd for k, x in xs.items()}
+    za, ze, zt, zn = z("avg"), z("ex"), z("text"), z("neg")
+    w = dict(TAGFIND_W)
+    if len(pos) < 3:
+        w["text"] = max(w["text"], 1.0)
+    score = {k: w["avg"] * za.get(k, 0) + w["ex"] * ze.get(k, 0) + w["text"] * zt.get(k, 0)
+             - (w["neg"] * zn.get(k, 0) if len(neg) >= 3 else 0) for k in cands}
+    if TAGFIND_FUSE == "rrf":  # (each signal's ranking counts: a picture near the top of any one comes up)
+        sigs = [(w["avg"], za), (w["ex"], ze), (w["text"], zt)]
+        score = defaultdict(float)
+        for wt, zz in sigs:
+            if wt and zz:
+                for r, k in enumerate(sorted(cands, key=lambda k: -zz.get(k, 0))):
+                    score[k] += wt / (20 + r)
+        if len(neg) >= 3 and zn:
+            for k in cands:
+                score[k] -= w["neg"] * max(0.0, zn.get(k, 0)) / 200
+    top = sorted(cands, key=lambda k: -score[k])[:int(limit)]
+    info = {}
+    sids = [k.split(":")[1] for k in top if k.startswith("scene:")]
+    iids = [k.split(":")[1] for k in top if k.startswith("image:")]
+    if sids:
+        for x in find_by_ids(stash, "findScenes", "scenes", sids, "id title paths { screenshot } files { basename }"):
+            info[f"scene:{x['id']}"] = (x.get("title") or ((x.get("files") or [{}])[0] or {}).get("basename") or "", x["paths"]["screenshot"])
+    if iids:
+        for x in find_by_ids(stash, "findImages", "images", iids, "id title paths { thumbnail } visual_files { ... on BaseFile { basename } }"):
+            info[f"image:{x['id']}"] = (x.get("title") or ((x.get("visual_files") or [{}])[0] or {}).get("basename") or "", x["paths"]["thumbnail"])
+    items = []
+    for k in top:
+        if k not in info:
+            continue
+        kind, _, iid = k.partition(":")
+        title, pic = info[k]
+        items.append({"kind": kind, "id": iid, "key": k, "title": title, "picture": re.sub(r"^https?://[^/]+", "", pic or ""),
+                      "link": f"/{kind}s/{iid}", "score": round(score[k], 2),
+                      **({"like": like[k][1]} if k in like and like[k][0] > 0.8 else {})})
+    return {"tag": {"id": tid, "name": tag["name"], "uses": uses(tag)}, "examples": len(pos), "nos": len(neg), "text": text, "items": items}
+
+
 def run_picture_search(stash, plugin_dir, pictures, limit=40):
     """Search page → By picture: the scenes (and, for one picture, photos) the
     pictures come from, best first. pictures: base64 JPEGs - a contact sheet's
@@ -4254,32 +4526,7 @@ def run_picture_search(stash, plugin_dir, pictures, limit=40):
             tiles.append(q8([x / n for x in e]))
     if not tiles:
         raise RuntimeError("the face helper couldn't read those pictures")
-    version = _picsearch_version(plugin_dir)
-    where = None
-    with contextlib.suppress(OSError, ValueError):
-        with open(os.path.join(plugin_dir, PICSEARCH_MAP)) as f:
-            saved = json.load(f)
-        if saved.get("version") == version:
-            where = saved["where"]
-    n = len(where) if where else 0
-    got = None
-    if where:  # (the face helper may still have them: add this search's pictures to the end)
-        put = _knn_post(cfg, "/knn_put", {"name": PICSEARCH_NAME, "version": version, "vectors": tiles, "append": True})
-        if put and put.get("count", 0) > n:
-            lo = put["count"] - len(tiles)
-            got = _knn_post(cfg, "/knn_stored", {"name": PICSEARCH_NAME, "version": version, "lo": lo, "hi": lo + len(tiles),
-                                                 "base": list(range(n)), "k": PICSEARCH_K})
-            if got and got.get("missing"):
-                got = None
-    if got is None:  # (first search since a change, or the face helper restarted: send them all)
-        vectors, where = _picsearch_build(stash, plugin_dir, version)
-        n = len(where)
-        _picsearch_send(cfg, version, vectors + tiles)
-        got = _knn_post(cfg, "/knn_stored", {"name": PICSEARCH_NAME, "version": version, "lo": n, "hi": n + len(tiles),
-                                             "base": list(range(n)), "k": PICSEARCH_K}) or {}
-    results = got.get("results") or []
-    if len(results) != len(tiles):
-        raise RuntimeError("the face helper couldn't compare the pictures - try again")
+    results, where = _picsearch_query(stash, plugin_dir, cfg, tiles, PICSEARCH_K)
     # per picture: each scene's / photo's closest fingerprint (and where in the video)
     best = []    # [{(kind, id): (likeness, seconds)}]
     floors = []  # a picture's k-th likeness: what anything not in its list is at most
@@ -4329,6 +4576,1233 @@ def run_picture_search(stash, plugin_dir, pictures, limit=40):
                       "firsts": firsts, "times": secs[:12], **({"duration": dur} if dur else {})})
     frames_scenes = len({w[1] for w in where if w[0] == "scene" and w[2] is not None})
     return {"items": items, "pictures": len(tiles), "frame_scenes": frames_scenes}
+
+
+# --- healthy tags (AI add-on): what helps and hurts the suggestions ------------
+# The "Healthy tags" page: numbers about the library's tags that explain
+# why suggestions are good or bad (asked 2026-12-15 while troubleshooting),
+# each with what to do; and, for one tag, every reason it may not be
+# suggested. Read-only: the page itself offers the setting or task.
+HEALTH_FEW = 5          # tagged examples below which a tag is rarely suggested by look-alikes
+HEALTH_BROAD = 0.35     # a tag on this share of what's learned from is suggested nearly everywhere
+HEALTH_GALLERY = 0.5    # this share of a tag's items in one gallery: learned from one set of pictures
+HEALTH_GALLERY_MIN = 30
+
+
+def _health_base(stash, plugin_dir):
+    """What both checks need, read once."""
+    cfg = settings(stash, plugin_dir)
+    tags = stash.call(f"{{ findTags(filter: {{per_page: -1}}) {{ tags {{ id name aliases {TAG_USES_FIELDS} }} }} }}")["findTags"]["tags"]
+    names = {t["id"]: t["name"] for t in tags}
+    _, excluded = tag_lookup(stash, cfg, plugin_dir)
+    gallery_only = gallery_only_tag_ids(stash, plugin_dir)
+    item_tags = all_item_tags(stash)
+    try:
+        with open(os.path.join(plugin_dir, "machine_tags.json")) as f:
+            machine = json.load(f)
+    except (OSError, ValueError):
+        machine = {}
+    reviewed = organized_keys(stash)
+    skip = tag_skip_keys(stash, cfg)
+    looks = {k for k, e in LookCache(plugin_dir).data.items() if (e or {}).get("e")}
+    tag_ancestors(stash)
+    # what the look-alikes learn from: fingerprinted, not skipped, your own tags
+    # (the add-on's count only on organized items)
+    learn = Counter()
+    learn_items = 0
+    for key, ts in item_tags.items():
+        if key not in looks or key in skip:
+            continue
+        own = set(ts) - excluded - (set() if key in reviewed else set(machine.get(key, [])))
+        if own and cfg["ai"].get("child_teach", True):
+            own = (own | implied_tags(own)) - excluded
+        if own:
+            learn_items += 1
+            learn.update(own)
+    vocab, vocab_names = ai_vocabulary(stash, cfg, plugin_dir)
+    try:
+        with open(os.path.join(plugin_dir, "tag_review_not.json")) as f:
+            nos = Counter(t for k, ts in json.load(f).items() for t in ts if t != MARKER_TOLD)
+    except (OSError, ValueError):
+        nos = Counter()
+    rejected = rejected_tags(item_tags, machine)
+    return dict(cfg=cfg, tags=tags, names=names, excluded=excluded, gallery_only=gallery_only, item_tags=item_tags,
+                machine=machine, reviewed=reviewed, skip=skip, looks=looks, learn=learn, learn_items=learn_items,
+                vocab=vocab, vocab_names=vocab_names, nos=nos, rejected=rejected)
+
+
+# Tags you take off that come back: tag_watch.json keeps a snapshot of every
+# item's tags. A tag missing since the last snapshot was taken off by you
+# (snapshots are taken when nothing of the add-on's runs: opening Healthy
+# tags, the start and end of the nightly jobs), so the add-on's jobs never
+# add it to that item again (removed_tags). Between nightly jobs only the
+# items you took tags off are looked at, so a tag that comes back is pinned
+# on the job that ran just before.
+TAG_WATCH = "tag_watch.json"
+TAG_WATCH_MAX_ITEMS = 300000   # bigger libraries: no snapshots (too slow to compare every night)
+TAG_WATCH_EVENTS = 500
+
+
+def _watch_items(stash, keys):
+    """{key: set(tag ids)} for just these items."""
+    out = {}
+    for kind, query, field in (("scene", "findScenes", "scenes"), ("image", "findImages", "images")):
+        ids = [k.split(":", 1)[1] for k in keys if k.startswith(kind + ":")]
+        for at in range(0, len(ids), 500):
+            for x in find_by_ids(stash, query, field, ids[at:at + 500], "id tags { id }"):
+                out[f"{kind}:{x['id']}"] = {t["id"] for t in x["tags"]}
+    return out
+
+
+NIGHT_ADDED = "night_added.json"   # what each nightly job put on items, for Review → Tags → Last night
+NIGHT_KEEP = 5                     # nights kept
+NIGHT_MAX_ENTRIES = 50000
+
+
+def tag_watch(stash, plugin_dir, job=None, full=True, night_start=False):
+    """Update tag_watch.json. job: the nightly job that just ran (its
+    removals aren't yours; tags it puts back are pinned on it), None between
+    runs. full=False: only the items you took tags off (quick, between jobs)."""
+    path = os.path.join(_ai_data_dir(), TAG_WATCH)
+    now = int(time.time())
+    with locked_json(path) as w:
+        if w.get("off"):
+            return
+        gone = w.setdefault("gone", {})  # key -> {tag: {"at": removed, "back": bool, "n": times back}}
+        back = w.setdefault("back", [])
+        if full:
+            cur = all_item_tags(stash)
+            if len(cur) > TAG_WATCH_MAX_ITEMS:
+                w.clear()
+                w["off"] = f"over {TAG_WATCH_MAX_ITEMS:,} tagged items"
+                return
+            old = w.get("snap")
+            if old is not None:
+                exist = {"scene": existing_ids(stash, "findScenes"), "image": existing_ids(stash, "findImages")}
+                for key, ts in old.items():
+                    kind, _, iid = key.partition(":")
+                    if iid not in exist.get(kind, ()):
+                        gone.pop(key, None)  # (deleted)
+                        continue
+                    for t in set(ts) - cur.get(key, set()):
+                        if job is None:  # taken off by you
+                            e = gone.setdefault(key, {}).setdefault(t, {"n": 0})
+                            e.update(at=now, back=False)
+                if job is not None:  # (what this nightly job added - new items' tags too)
+                    added = [(k, t) for k, ts in cur.items() for t in ts - set(old.get(k, ()))]
+                    if added:
+                        _night_add(stash, added, job)
+            if night_start:
+                with locked_json(os.path.join(_ai_data_dir(), NIGHT_ADDED)) as na:
+                    nights = na.setdefault("nights", [])
+                    nights.append({"at": now, "added": {}})
+                    del nights[:-NIGHT_KEEP]
+            w["snap"] = {k: sorted(v) for k, v in cur.items()}
+            w["snap_at"] = now
+            w.setdefault("first_at", now)
+        else:
+            cur = _watch_items(stash, list(gone))
+        for key, tags in gone.items():
+            have = cur.get(key, set())
+            for t, e in tags.items():
+                if t in have and not e.get("back"):
+                    e["back"], e["n"] = True, e.get("n", 0) + 1
+                    back.append({"key": key, "tag": t, "removed": e.get("at"), "back": now, "by": job,
+                                 "since": w.get("last_at")})
+        del back[:-TAG_WATCH_EVENTS]
+        w["last_at"], w["last_job"] = now, job
+
+
+def _night_add(stash, added, job):
+    with locked_json(os.path.join(_ai_data_dir(), NIGHT_ADDED)) as na:
+        nights = na.setdefault("nights", [])
+        if not nights or time.time() - nights[-1]["at"] > 20 * 3600:
+            nights.append({"at": int(time.time()), "added": {}})
+            del nights[:-NIGHT_KEEP]
+        cur = nights[-1]["added"]
+        for k, t in added:
+            if len(cur) >= NIGHT_MAX_ENTRIES:
+                break
+            cur.setdefault(f"{k}|{t}", job)
+
+
+def watched_removals():
+    """{"scene:ID": {tag ids}} you took off (for removed_tags)."""
+    return {k: set(v) for k, v in (_removed_file(TAG_WATCH).get("gone") or {}).items()}
+
+
+# What can put a tag on an item, and how to stop it (for a tag that came back
+# or that you said No to and is on the item anyway)
+def _tag_sources(stash, cfg, keys_tags):
+    """{(key, tag): [(source, fix)]} - the likely sources of each tag."""
+    out = defaultdict(list)
+    by_kind = defaultdict(set)
+    for key, _ in keys_tags:
+        kind, _, iid = key.partition(":")
+        by_kind[kind].add(iid)
+    info = {}
+    if by_kind.get("scene"):
+        for x in find_by_ids(stash, "findScenes", "scenes", sorted(by_kind["scene"]),
+                             "id files { path } studio { tags { id } } scene_markers { primary_tag { id } tags { id } } "
+                             "stash_ids { endpoint } galleries { id tags { id } }"):
+            info[f"scene:{x['id']}"] = x
+    if by_kind.get("image"):
+        for x in find_by_ids(stash, "findImages", "images", sorted(by_kind["image"]),
+                             "id visual_files { ... on BaseFile { path } } studio { id tags { id } } galleries { id tags { id } }"):
+            info[f"image:{x['id']}"] = x
+    tag_ids = sorted({t for _, t in keys_tags})
+    tinfo = {t["id"]: t for t in find_by_ids(stash, "findTags", "tags", tag_ids, "id name aliases ignore_auto_tag")}
+    try:
+        machine = _removed_file("machine_tags.json")
+    except Exception:
+        machine = {}
+    stay = bool(plugin_settings(stash, None, AI_ID).get("markerTagsStayOnMarker"))
+    for key, t in keys_tags:
+        x, tg = info.get(key), tinfo.get(t)
+        if not x or not tg:
+            continue
+        kind = key.split(":")[0]
+        for g in x.get("galleries") or []:
+            if t in {y["id"] for y in g.get("tags") or []}:
+                out[(key, t)].append(("its gallery has it - \"Gallery images: add the gallery's tags, performers and studio\" "
+                                      "copies it to the pictures", "Take it off the gallery, or leave it - that job won't put it back now",
+                                      [_fix("tag_off_owner", "Take it off the gallery", f"Take {tg['name']} off the gallery (not its pictures)?",
+                                            tag=t, owner="gallery", id=g["id"])]))
+        if x.get("studio") and t in {y["id"] for y in x["studio"].get("tags") or []}:
+            out[(key, t)].append(("its studio has it - \"Top tags: tag studios' items with the studio's tags\" copies it",
+                                  "Take it off the studio, or leave it - that job won't put it back now",
+                                  [_fix("tag_off_owner", "Take it off the studio", f"Take {tg['name']} off the studio (not its items)?",
+                                        tag=t, owner="studio", id=x["studio"]["id"])]))
+        if kind == "scene" and not stay and any(t == (m.get("primary_tag") or {}).get("id") or t in {y["id"] for y in m.get("tags") or []}
+                                                for m in x.get("scene_markers") or []):
+            out[(key, t)].append(("one of its markers has it - a marker's tags are added to its scene",
+                                  "Take it off the marker, or turn on \"Markers: don't add a marker's tags to its scene\"",
+                                  [_fix("tag_off_markers", "Take it off the markers", f"Take {tg['name']} off this scene's markers?",
+                                        tag=t, scene=key.split(":")[1]),
+                                   {"kind": "setting", "plugin": AI_ID, "key": "markerTagsStayOnMarker", "value": True,
+                                    "label": "Keep markers' tags on the markers"}]))
+        path = item_path(kind, x).lower()
+        words = " " + re.sub(r"[^a-z0-9]+", " ", path) + " "
+        names = [tg["name"]] + list(tg.get("aliases") or [])
+        if not tg.get("ignore_auto_tag") and any(len(n) > 2 and " " + re.sub(r"[^a-z0-9]+", " ", n.lower()).strip() + " " in words for n in names):
+            out[(key, t)].append(("its file name or folder has the tag's name - Auto Tag (Stash's, and the add-on's before the AI model) adds it",
+                                  "Tick \"Ignore Auto Tag\" on the tag (it then stops for every item), or rename the file",
+                                  [_fix("ignore_auto_tag", "Auto Tag: ignore this tag", f"Tick \"Ignore Auto Tag\" on {tg['name']}? "
+                                        "Auto Tag then never adds it, to any item.", tag=t)]))
+        if kind == "scene" and x.get("stash_ids"):
+            out[(key, t)].append(("it's linked to a stash-box - Identify may add the scraped tags back",
+                                  "Set Identify's Tags option to Ignore (Stash → Settings → Tasks → Identify), or keep it",
+                                  [_fix("identify_tags_ignore", "Identify: don't add tags", "Set Identify's Tags option to Ignore? "
+                                        "Identify then adds no tags to any scene (titles, performers etc. as before).")]))
+        if t in (machine.get(key) or []):
+            out[(key, t)].append(("the add-on added it (look-alikes, the AI model or body tags)", "It won't add it again now", []))
+    return out
+
+
+def _health_galleries(stash, b):
+    """{tag: Counter(gallery id or None: items it teaches from)}, {gallery id: name}."""
+    gal_name = {g["id"]: gallery_name(g) or f"Gallery {g['id']}"
+                for g in find_all(stash, "findGalleries", "galleries", "title files { basename } folder { path }")}
+    gal_of = {f"image:{x['id']}": x["galleries"][0]["id"] for x in
+              find_all(stash, "findImages", "images", "galleries { id }", {"galleries": {"modifier": "NOT_NULL"}}) if x.get("galleries")}
+    per_gal = defaultdict(Counter)
+    for key, ts in b["item_tags"].items():
+        if key in b["skip"] or key not in b["looks"]:
+            continue
+        for t in ts:
+            per_gal[t][gal_of.get(key)] += 1
+    return per_gal, gal_name
+
+
+HEALTH_DRAWN = re.compile(r"\b(comics?|animat\w*|anime|cartoons?|drawn|drawings?|hentai|manga|doujin\w*|3d|cgi|sfm|illustrat\w*)\b", re.I)
+
+
+def _tag_ref(b, tid, n=None):
+    return {"id": tid, "name": b["names"].get(tid, tid), **({"n": n} if n is not None else {})}
+
+
+def _count_nos(plugin_dir):
+    """How many No answers there are in Review (item, tag pairs)."""
+    try:
+        with open(os.path.join(plugin_dir, "tag_review_not.json")) as f:
+            return sum(len([t for t in v if t != MARKER_TOLD]) for v in json.load(f).values())
+    except (OSError, ValueError):
+        return 0
+
+
+def run_tag_health(stash, plugin_dir):
+    """Healthy tags (see _run_tag_health), with every tagged item listed once for the whole page."""
+    _ITEM_TAGS_ONCE.clear()
+    _ITEM_TAGS_ONCE["on"] = True
+    try:
+        return _run_tag_health(stash, plugin_dir)
+    finally:
+        _ITEM_TAGS_ONCE.clear()
+
+
+def _run_tag_health(stash, plugin_dir):
+    """The Healthy tags page: {"numbers": {...}, "issues": [{id, level, title, detail, tags, actions}]}."""
+    # (a snapshot only while nothing runs: a job's changes aren't yours)
+    busy = True
+    with contextlib.suppress(Exception):
+        busy = bool(stash.call("{ jobQueue { id } }")["jobQueue"])
+    with contextlib.suppress(Exception):
+        tag_watch(stash, plugin_dir, None, full=not busy)
+    b = _health_base(stash, plugin_dir)
+    cfg, names, learn = b["cfg"], b["names"], b["learn"]
+    scenes = stash.call("{ findScenes(filter: {per_page: 0}) { count } }")["findScenes"]["count"]
+    images = stash.call("{ findImages(filter: {per_page: 0}) { count } }")["findImages"]["count"]
+    tagged = len(b["item_tags"])
+    used = [t for t in b["tags"] if uses(t)]
+    numbers = {"scenes": scenes, "images": images, "tagged": tagged, "untagged": max(0, scenes + images - tagged),
+               "fingerprinted": len(b["looks"]), "tags": len(b["tags"]), "used_tags": len(used),
+               "learn_items": b["learn_items"], "vocab": len(b["vocab_names"]), "vocab_setting": cfg["ai"]["vocab_size"],
+               "skipped": len(b["skip"]), "excluded": len(b["excluded"] - b["gallery_only"]), "gallery_only": len(b["gallery_only"])}
+    issues = []
+
+    def add(iid, level, title, detail, tags=None, actions=None):
+        issues.append({"id": iid, "level": level, "title": title, "detail": detail, "tags": tags or [], "actions": actions or []})
+
+    # 1. not fingerprinted / untagged
+    missing = scenes + images - len(b["looks"])
+    if missing > max(20, (scenes + images) * 0.02):
+        add("unscanned", "warn", f"{missing:,} scene(s)/image(s) have no look-alike fingerprint",
+            "Look-alike tags only work for items that have been scanned, and only learn from them.",
+            actions=[{"kind": "task", "label": "Scan for look-alikes", "task": "Tags: scan scenes and images for look-alikes (do this first)"}])
+    if numbers["untagged"]:
+        add("untagged", "info", f"{numbers['untagged']:,} scene(s)/image(s) have no tags",
+            "They teach nothing. The look-alike task tags the ones it's sure of; the AI model task tags the rest (slower).",
+            actions=[{"kind": "task", "label": "Tag them from look-alikes", "task": "Tags: tag scenes and images with no tags (look-alikes)"},
+                     {"kind": "link", "label": "Review suggestions", "href": "/review?mode=tags"}])
+    # 2. too few examples
+    few = sorted(((n, t) for t, n in learn.items() if n < HEALTH_FEW and t in names), key=lambda x: (-x[0], names[x[1]].lower()))
+    if few:
+        add("few", "info", f"{len(few)} tag(s) have fewer than {HEALTH_FEW} examples to learn from",
+            "A tag is suggested when it's on most of an item's 20 closest look-alikes, so a tag on 1-4 items almost never is. "
+            "Tag a few more clear examples (or merge it into a tag you use more).",
+            tags=[_tag_ref(b, t, n) for n, t in few[:40]])
+    # 3. outside the AI model's list
+    order = sorted((t for t in b["tags"] if t["id"] not in b["excluded"] and uses(t)), key=lambda t: -uses(t))
+    vs = cfg["ai"]["vocab_size"]
+    out_list = [t for t in order[vs:vs + 25]]
+    if out_list:
+        add("vocab", "info", f"The AI model chooses from your {len(b['vocab_names'])} most used tags - {len(order) - vs} used tag(s) are left out",
+            f"The cut-off is at {uses(order[vs - 1]) if len(order) >= vs else 0} uses. Tags below it are never picked by the AI model "
+            "(look-alikes still suggest them). A longer list makes the model slower and a little less careful.",
+            tags=[_tag_ref(b, t["id"], uses(t)) for t in out_list],
+            actions=[{"kind": "setting", "plugin": AI_ID, "key": "aiTagCount", "value": min(len(order), vs + 50),
+                      "label": f"Let it choose from {min(len(order), vs + 50)}"}])
+    # 4. broad tags
+    if b["learn_items"]:
+        broad = sorted(((n / b["learn_items"], t) for t, n in learn.items() if n / b["learn_items"] >= HEALTH_BROAD and t in names), reverse=True)
+        if broad:
+            add("broad", "warn", f"{len(broad)} tag(s) are on more than {round(HEALTH_BROAD * 100)}% of what the look-alikes learn from",
+                "A tag that's on most items is suggested for nearly everything. That's right if it really is on most of your library; "
+                "if it isn't (e.g. a folder's name copied onto everything in it), take it off where it doesn't fit, or add it to "
+                "\"Tags to ignore\" so it's never suggested or learned.",
+                tags=[{**_tag_ref(b, t), "pct": round(sh * 100)} for sh, t in broad[:15]],
+                actions=[{"kind": "pick-setting", "plugin": BASE_ID, "key": "excludeTags", "label": "Ignore"}])
+    # 5. a big share from one gallery
+    per_gal, gal_name = _health_galleries(stash, b)
+    skewed = []
+    for t, c in per_gal.items():
+        total = sum(c.values())
+        if t in b["excluded"] or total < HEALTH_GALLERY_MIN:
+            continue
+        g, n = max(((g, n) for g, n in c.items() if g), key=lambda x: x[1], default=(None, 0))
+        if g and n / total >= HEALTH_GALLERY:
+            skewed.append((n / total, t, g))
+    if skewed:
+        skewed.sort(reverse=True)
+        add("gallery", "warn", f"{len(skewed)} tag(s) learn mostly from one gallery",
+            "When most of a tag's pictures are one gallery (a photo set, a comic), the look-alikes learn that set's look - "
+            "the same room, person or drawing style - not the tag, and suggest it for anything that looks like the set. "
+            "Tag more examples from elsewhere, take the tag off the set's pages where it doesn't fit, or tag such galleries "
+            "(e.g. Comics) and add that tag to \"Tags: skip items with these tags\" so they're not learned from.",
+            tags=[{**_tag_ref(b, t), "pct": round(sh * 100), "gallery": gal_name.get(g, g), "gallery_id": g,
+                   "fixes": [_fix("skip_gallery", "Don't learn from it", f"Tag \"{gal_name.get(g, g)}\" so its pictures no longer teach "
+                                  "the look-alikes? (They keep their tags.)", gallery=g),
+                             _fix("tag_off_gallery_pics", f"Take {names.get(t, t)} off the gallery", f"Take {names.get(t, t)} off \"{gal_name.get(g, g)}\" "
+                                  "and all its pictures?", tag=t, gallery=g)]} for sh, t, g in skewed[:15]])
+    # 6. stopped: you removed what it added
+    b["rejected"] = {t: v for t, v in b["rejected"].items() if t in names}  # (deleted tags left out)
+    if b["rejected"]:
+        add("rejected", "info", f"{len(b['rejected'])} tag(s) aren't added any more - you removed them from most items they were added to",
+            f"After {REJECT_MIN}+ additions kept on fewer than half, a tag is no longer added or suggested by look-alikes. "
+            "It comes back by itself once you put it on more items yourself.",
+            tags=[{**_tag_ref(b, t), "added": n, "kept": k} for t, (n, k) in sorted(b["rejected"].items(), key=lambda x: -x[1][0])[:20]])
+    # 7. often answered No in Review
+    worst = [(n, t) for t, n in b["nos"].most_common(30) if n >= 5 and t in names]
+    if worst:
+        add("nos", "info", "Tags you often say No to in Review",
+            "Each No is remembered and that item isn't asked again, but a tag that's wrong this often usually has a few "
+            "wrongly tagged items teaching it: open the tag, look for pictures that don't fit and take it off them.",
+            tags=[_tag_ref(b, t, n) for n, t in worst[:15]],
+            actions=[{"kind": "teachers", "label": "What teaches it?"}])
+    # 8. near-duplicate names
+    def norm(n):  # (case, spaces, punctuation and a plural s don't make a different tag)
+        n = re.sub(r"[^a-z0-9]", "", n.lower())
+        return re.sub(r"s$", "", n)
+    groups = defaultdict(list)
+    for t in b["tags"]:
+        if uses(t) and t["id"] not in b["gallery_only"]:
+            groups[norm(t["name"])].append(t)
+    dups = [g for k, g in groups.items() if k and len(g) > 1]
+    if dups:
+        add("dups", "warn", f"{len(dups)} set(s) of tags that look like the same tag",
+            "Two tags for one thing split the examples between them, so neither is learned well. Merge them in Stash "
+            "(Tags → open one → Merge), keeping the other name as an alias.",
+            tags=[{"id": g[0]["id"], "name": " / ".join(f"{t['name']} ({uses(t)})" for t in g),
+                   "fixes": [_fix("merge_tags", f"Merge into {keep['name']}", f"Merge {', '.join(t['name'] for t in g if t is not keep)} into "
+                                  f"{keep['name']}? Their items get {keep['name']} and their names become its aliases. Stash can't undo a merge.",
+                                  into=keep["id"], **{"from": [t["id"] for t in g if t is not keep]})]}
+                  for g in dups[:20] for keep in [max(g, key=uses)]],
+            actions=[{"kind": "link", "label": "Open Review → Tags → Similar", "href": "/review?mode=tags_similar"}])
+    # 9. the add-on's own tags on organized items count as yours
+    mine_org = sum(1 for k in b["reviewed"] if b["machine"].get(k))
+    if mine_org:
+        add("organized", "info", f"{mine_org:,} organized item(s) still have tags the add-on added",
+            "Marking an item organized says its tags are right, so the add-on's tags on it are learned from as if you'd "
+            "added them. Only mark items organized after looking their tags over - Review → Check finds doubtful ones.",
+            actions=[{"kind": "link", "label": "Open Review → Tags → Check", "href": "/review?mode=tags_check"}])
+    # 10b. drawn items (comics, animation): their faces aren't real people's and their look teaches other tags
+    # (a comic page "has" Feet because the set does) - they belong on both skip lists
+    face_skip = set(cfg["ai"].get("face_skip_tags") or [])
+    tag_skip = set(cfg["ai"].get("tag_skip_tags") or [])
+    drawn = [t for t in b["tags"] if uses(t) >= 5 and t["id"] not in b["gallery_only"]
+             and (t["name"].strip().lower() in tag_skip | face_skip or HEALTH_DRAWN.search(t["name"]))]
+    rows = []
+    for t in sorted(drawn, key=lambda t: -uses(t)):
+        low = t["name"].strip().lower()
+        fixes = []
+        if low not in face_skip:
+            fixes.append({"kind": "pick-setting", "plugin": AI_ID, "key": "faceSkipTags", "label": "Skip for faces"})
+        if low not in tag_skip:
+            fixes.append({"kind": "pick-setting", "plugin": AI_ID, "key": "tagSkipTags", "label": "Skip for look-alike tags"})
+        if fixes:
+            missing = " and ".join(x for x, on in (("faces", low not in face_skip), ("look-alike tags", low not in tag_skip)) if on)
+            rows.append({**_tag_ref(b, t["id"], uses(t)), "note": f"not skipped for {missing}", "fixes": fixes})
+    if rows:
+        add("drawn", "warn", f"{len(rows)} tag(s) for drawn or animated items aren't skipped everywhere",
+            "Comics, animation and other drawings teach the wrong things: their faces get matched to real performers (and "
+            "then teach those performers' faces, so more drawings get them), and their look makes look-alike tags suggest "
+            "what the set has (Feet on every page of a comic). Put these tags on both skip lists - \"Faces: skip items with "
+            "these tags\" and \"Tags: skip items with these tags\". The items keep their own tags and performers; they "
+            "just stop being matched and learned from.",
+            tags=rows[:20])
+    # 10e. tags with a rule (only when a performer / gallery / studio has it, child tags instead): what's already tagged
+    # doesn't follow the rule by itself - review the items that break it, and who it depends on
+    with contextlib.suppress(Exception):
+        ruled = sorted(set(need_rules(cfg)) | set(cfg["ai"].get("parent_only") or []))
+        if ruled:
+            ids = {t["name"].strip().lower(): t["id"] for t in b["tags"]}
+            rows = []
+            for n in ruled:
+                if n not in ids:
+                    continue
+                r = rule_items(stash, cfg, plugin_dir, ids[n], limit=0)
+                if not r["broken"]:
+                    continue
+                rows.append({"id": ids[n], "name": r["tag"]["name"], "rule_row": True,
+                             "note": f"rule: {r['rule']} · {r['broken']:,} item(s) don't fit it"
+                                     + (f" · {len(r['owners'])} {r['owners'][0]['kind']}(s) have it" if r["owners"] else ""),
+                             "fixes": [{"kind": "rule_items", "label": "Review them"}]})
+            if rows:
+                add("rule_items", "info", f"{len(rows)} tag(s) with a rule are on items that don't fit it",
+                    "A rule (\"only when its performer has it\", \"child tags instead\"...) decides what's suggested and added from "
+                    "now on; what was tagged before stays. Review shows the items that break it - keep the ones that are right, take "
+                    "it off the rest - and who the rule depends on (the performers or galleries that have the tag).",
+                    tags=rows)
+    # 10c. a gallery with a "skip items with these tags" tag covers every picture in it: flag galleries where most of
+    # the pictures don't have the tag themselves (a mostly-real set counted as drawings - not matched to faces, not learned from)
+    with contextlib.suppress(Exception):
+        skip_names = set(cfg["ai"].get("face_skip_tags") or []) | set(cfg["ai"].get("tag_skip_tags") or [])
+        if skip_names:
+            all_tags = stash.call("{ findTags(filter: {per_page: -1}) { tags { id name parents { id } } } }")["findTags"]["tags"]
+            by_name = {t["id"]: t["name"] for t in all_tags}
+            roots = {t["id"] for t in all_tags if t["name"].strip().lower() in skip_names}
+            par = {t["id"]: [p0["id"] for p0 in t.get("parents") or []] for t in all_tags}
+
+            def root_of(tid, seen=None):  # the skip tag a tag is (or is under)
+                if tid in roots:
+                    return tid
+                seen = seen or set()
+                for p0 in par.get(tid, []):
+                    if p0 not in seen:
+                        seen.add(p0)
+                        r0 = root_of(p0, seen)
+                        if r0:
+                            return r0
+                return None
+            auto = _top_tags_record()
+            ok_done = set((_removed_file(HEALTH_OK) or {}).get("gallery_skip") or [])
+            pics = defaultdict(list)  # gallery -> [picture keys]
+            for x in find_all(stash, "findImages", "images", "galleries { id }", {"galleries": {"modifier": "NOT_NULL"}}):
+                for g in x.get("galleries") or []:
+                    pics[g["id"]].append(f"image:{x['id']}")
+            look_fp = None
+            rows = []
+            # (each gallery's drawn count is kept in gallery_drawn.json until its pictures or the look-alike scan change)
+            dpath, dsig = os.path.join(plugin_dir, GAL_DRAWN_FILE), scans_sig(plugin_dir, "look_items.json")
+            dsaved = _read_json_once(dpath)
+            dkept = dict(dsaved.get("counts") or {}) if dsaved.get("sig") == dsig else {}
+            dnew = {}
+            for g in find_all(stash, "findGalleries", "galleries", "title files { basename } folder { path } tags { id }"):
+                mine = {root_of(t["id"]) for t in g.get("tags") or [] if t["id"] not in auto.get(f"gallery:{g['id']}", [])} - {None}
+                n = len(pics.get(g["id"], []))
+                if not mine or n < 10:
+                    continue
+                hit = dkept.get(g["id"])
+                if hit and hit[0] == n:
+                    drawn, judged = hit[1], hit[2]
+                else:
+                    if look_fp is None:
+                        look_fp = LookCache(plugin_dir).data
+                    fps = [(look_fp.get(k) or {}).get("e") for k in pics[g["id"]]]
+                    verdict = [v for v in looks_drawn(cfg, [f for f in fps if f]) if v is not None]
+                    drawn, judged = sum(verdict), len(verdict)
+                    if judged:
+                        dnew[g["id"]] = [n, drawn, judged]
+                verdict = [True] * drawn + [False] * (judged - drawn)
+                if len(verdict) < 10:
+                    continue  # (not fingerprinted, or no text model in the face helper: can't tell)
+                if drawn / len(verdict) >= 0.4:
+                    continue  # (a drawn set: right)
+                for tid in sorted(mine):
+                    key = f"{g['id']}:{tid}"
+                    if key in ok_done:
+                        continue
+                    gname = gallery_name(g) or f"Gallery {g['id']}"
+                    rows.append((n - drawn, {"id": g["id"], "name": gname, "gallery_row": True, "tag_name": by_name[tid],
+                        "note": f"tagged {by_name[tid]}, so all {n} pictures count as drawings - but only {round(100 * drawn / len(verdict))}% of them look drawn",
+                        "fixes": [
+                            {"kind": "fix", "op": "tag_off_owner", "tag": tid, "owner": "gallery", "id": g["id"],
+                             "label": f"Take {by_name[tid]} off the gallery",
+                             "hint": "Its pictures then count one by one: the ones tagged " + by_name[tid] + " themselves are still skipped"},
+                            {"kind": "link", "href": f"/galleries/{g['id']}", "label": "Open the gallery"},
+                            {"kind": "fix", "op": "health_ok", "group": "gallery_skip", "key": key, "label": "It's right - the whole set is drawn",
+                             "hint": "Don't flag this gallery for this tag again"}]}))
+            if dnew:
+                with contextlib.suppress(OSError):
+                    with locked_json(dpath) as d:
+                        if d.get("sig") != dsig:
+                            d.clear()
+                            d["sig"] = dsig
+                        d["counts"] = dict(d.get("counts") or {}, **dnew)
+            rows.sort(key=lambda r: -r[0])
+            if rows:
+                add("gallery_skip", "warn", f"{len(rows)} galler(y/ies) make real pictures count as drawings",
+                    "A gallery tagged with one of the \"skip items with these tags\" tags (Comics, Animated...) puts every picture in "
+                    "it on the skip list: they aren't matched to performers or learned from (faces, and for \"Tags: skip\" also "
+                    "look-alike tags). In these galleries most pictures look like photos, not drawings - often a mixed set. Take "
+                    "the tag off the gallery and its pictures count one by one; if the whole set really is drawn, say so.",
+                    tags=[r for _, r in rows[:30]])
+    # 10d. Top tags working against the tagging: skip tags (Comics, Animated) it gave galleries - some drawn pictures
+    # don't make a set drawn - and "who" tags (Celeb) it gave performers - those decide which items get the tag
+    with contextlib.suppress(Exception):
+        rec = _top_tags_record()
+        if rec:
+            tag_names = {t["id"]: t["name"] for t in b["tags"]}
+            skip_n = set(cfg["ai"].get("face_skip_tags") or []) | set(cfg["ai"].get("tag_skip_tags") or [])
+            who_n = {n for n in _rule_names(stash)} - skip_n  # (tags with a rule; skip tags are handled per gallery)
+            gals = {g["id"]: g for g in find_all(stash, "findGalleries", "galleries", "title image_count files { basename } folder { path } tags { id }")}
+            perfs = {p0["id"]: p0 for p0 in stash.call("{ findPerformers(filter: {per_page: -1}) { performers { id name tags { id } } } }")["findPerformers"]["performers"]}
+            g_hits, p_hits = [], []
+            for k, tids in rec.items():
+                if k.startswith("gallery:") and k[8:] in gals:
+                    on = {t["id"] for t in gals[k[8:]].get("tags") or []}
+                    hits = [(k[8:], t) for t in tids if t in on and tag_names.get(t, "").strip().lower() in skip_n]
+                    if hits and gallery_looks_drawn(stash, k[8:], gals[k[8:]].get("image_count")) is False:  # (right on a drawn set)
+                        g_hits += hits
+                elif ":" not in k and k in perfs:
+                    on = {t["id"] for t in perfs[k].get("tags") or []}
+                    p_hits += [(k, t) for t in tids if t in on and tag_names.get(t, "").strip().lower() in who_n | skip_n]
+            acts, parts = [], []
+            if g_hits:
+                gl = sorted({gallery_name(gals[g]) or f"Gallery {g}" for g, _ in g_hits})
+                parts.append(f"It gave {len(g_hits)} \"skip\" tag(s) to {len(gl)} galler(y/ies) that look like photos ({', '.join(gl[:6])}"
+                             f"{' …' if len(gl) > 6 else ''}) because some of their pictures have them - which made every picture in "
+                             "them count as a drawing. The skip lists ignore those now (on galleries that look drawn they still count) "
+                             "and Top tags won't add more; take them off.")
+                acts.append({"kind": "fix", "op": "top_tags_clean", "what": "gallery_skip", "galleries": sorted({g for g, _ in g_hits}),
+                             "label": f"Take them off the {len(gl)} galler(y/ies)"})
+            if p_hits:
+                pl = sorted({perfs[p0]["name"] for p0, _ in p_hits})
+                tl = sorted({tag_names.get(t, t) for _, t in p_hits})
+                parts.append(f"It gave {', '.join(tl)} to {len(pl)} performer(s) ({', '.join(pl[:8])}{' …' if len(pl) > 8 else ''}) because many of "
+                             "their pictures have it - but these are tags with a rule of their own in the add-on (only when a performer "
+                             "has it, skip, child tags instead, only when very sure), so where they go is yours to decide; a \"who\" tag on "
+                             "a performer even lets their pictures get it, round in a circle. Top tags won't add these any more; check "
+                             "these and take them off the ones they don't fit.")
+                acts.append({"kind": "fix", "op": "top_tags_clean", "what": "who",
+                             "label": f"Take those tags off {len(pl)} performer(s)"})
+                acts += [{"kind": "link", "href": f"/performers/{p0}", "label": f"Open {perfs[p0]['name']}"} for p0 in sorted({p0 for p0, _ in p_hits})[:3]]
+            if parts:
+                add("top_tags", "warn", "Top tags is working against your tags", " ".join(parts), actions=acts)
+                issues[-1]["separate"] = True
+    # 10. skipping
+    if cfg["ai"]["tag_skip_tags"]:
+        add("skipping", "ok", f"{len(b['skip']):,} item(s) are left out of look-alikes (\"Tags: skip items with these tags\": "
+            + ", ".join(cfg["ai"]["tag_skip_tags"]) + ")",
+            "They keep their tags, but aren't learned from or suggested for, and don't count towards the AI model's most used tags.")
+    # 12. tags that belong to a performer, gallery or studio (Celeb): almost always on items whose performer,
+    # gallery or studio has the tag itself - "only suggest these when..." keeps them to those
+    with contextlib.suppress(Exception):
+        owner = defaultdict(set)  # "p:ID" / "g:ID" / "s:ID" -> tag ids
+        # (performers and studios only: a gallery's tags are copied onto its pictures, so they'd all look like this)
+        for q, f, pre in (("findPerformers", "performers", "p"), ("findStudios", "studios", "s")):
+            for x in stash.call(f"{{ {q}(filter: {{per_page: -1}}) {{ {f} {{ id tags {{ id }} }} }} }}")[q][f]:
+                owner[f"{pre}:{x['id']}"] = {t["id"] for t in x.get("tags") or []}
+        links = {}
+        for kind, q, f in (("scene", "findScenes", "scenes"), ("image", "findImages", "images")):
+            for x in find_all(stash, q, f, "performers { id } studio { id }"):
+                links[f"{kind}:{x['id']}"] = [f"p:{y['id']}" for y in x.get("performers") or []] + \
+                    ([f"s:{x['studio']['id']}"] if x.get("studio") else [])
+        on, by_owner = Counter(), Counter()
+        for k, ts in b["item_tags"].items():
+            owned = set().union(*[owner.get(o, set()) for o in links.get(k, [])]) if links.get(k) else set()
+            for t in ts:
+                on[t] += 1
+                by_owner[t] += t in owned
+        have_rule = set(need_rules(cfg))
+        owners_n = Counter(t for ts in owner.values() for t in ts)
+        belong = sorted(((by_owner[t] / n, t) for t, n in on.items() if n >= 20 and owners_n[t] >= 3 and by_owner[t] / n >= 0.9
+                         and names.get(t, "").strip().lower() not in have_rule and t not in b["excluded"]), reverse=True)
+        if belong:
+            add("belong", "info", f"{len(belong)} tag(s) seem to belong to performers or studios",
+                "Almost every item with these tags has a performer or studio with the same tag (like Celeb on "
+                "celebrities). Adding one to \"Tags: only suggest these when a performer, gallery or studio has it\" keeps "
+                "suggestions to those items - no more Celeb guesses for someone who just looks famous.",
+                tags=[{**_tag_ref(b, t), "pct": round(sh * 100)} for sh, t in belong[:20]],
+                actions=[{"kind": "pick-setting", "plugin": AI_ID, "key": "tagNeedsContext", "label": "Only with its performer or studio"}])
+    # 13. the tags' bars were learned with other weights (or before the context): learn them again
+    lb = _removed_file(LOOK_BARS) or {}
+    # 14. how strict tag suggestions are: how they do on your library, and what to do if it's too loose or too tight
+    with contextlib.suppress(Exception):
+        aim = round(cfg["ai"]["look_aim"] * 100)
+        stv = (lb.get("stats") or {}).values()
+        shown, right = sum(v[0] for v in stv), sum(v[1] for v in stv)
+        nos_now, nos_then = _count_nos(plugin_dir), lb.get("nos")
+        new_nos = nos_now - nos_then if isinstance(nos_then, int) else None
+        learned = time.strftime("%b %d", time.localtime(lb["at"])) if lb.get("at") else None
+        how = (f"On your library, {shown:,} suggestions clear their tag's bar and {round(100 * right / shown)}% of them are right "
+               f"(measured when the bars were learned{' on ' + learned if learned else ''}, counting your No answers as wrong; some "
+               "of the \"wrong\" ones are tags you just haven't added yet). " if shown else "")
+        steps = ("Too many wrong suggestions in Review (or tags added overnight that don't fit)? Make it stricter: fewer "
+                 "suggestions, more of them right. Tags you'd want are rarely suggested? Make it looser. Each step changes "
+                 "\"Tags: how often look-alike tags should be right (%)\" and learns every tag's bar again (a minute or two, "
+                 "in Settings → Tasks); it also sets what the nightly jobs add by themselves. On this library, going from 60% "
+                 "to 80% cut the wrong suggestions by about 60% and the right ones by about 18%. Your No answers count from the "
+                 "next time the bars are learned (every night, or the button).")
+        acts = []
+        if aim < 90:
+            acts.append({"kind": "fix", "op": "set_aim", "value": min(90, aim + 10), "label": f"Too many wrong: make it stricter ({min(90, aim + 10)}%)"})
+        if aim > 50:
+            acts.append({"kind": "fix", "op": "set_aim", "value": max(50, aim - 10), "label": f"Missing tags: make it looser ({max(50, aim - 10)}%)"})
+        acts.append({"kind": "fix", "op": "set_aim", "value": aim, "label": "Learn the bars again now"
+                     + (f" ({new_nos} new No answer(s))" if new_nos else "")})
+        add("strictness", "warn" if (new_nos or 0) >= 200 else "info",
+            f"Tag suggestions aim to be right {aim}% of the time" + (f" - {new_nos:,} No answers since the bars were learned" if (new_nos or 0) >= 50 else ""),
+            how + steps, actions=acts)
+        issues[-1]["separate"] = True  # (each step its own button)
+    # 16. performers suggested too often: many No answers in Review → Faces, faces learned from drawings or from
+    # items they're no longer on, or a profile picture that looks like lots of people
+    with contextlib.suppress(Exception):
+        fidx = load_face_index(plugin_dir)
+        if fidx:
+            items_all = _face_items_all(plugin_dir)
+            fskip = face_skip_keys(stash, cfg)
+            profs = {p0: e.get("embs") or [] for p0, e in fidx.items() if e.get("embs")}
+            cand = sorted(((len(e.get("not") or []), p0) for p0, e in fidx.items()), reverse=True)
+            rows = []
+            for nos, p0 in cand[:40]:
+                e = fidx[p0]
+                if not profs.get(p0) or e.get("no_learn"):
+                    continue  # (no profile face, or you've switched off learning faces for them: dealt with)
+                look = sum(1 for q, pe in profs.items() if q != p0 and _dot(profs[p0][0], pe[0]) >= 0.40)
+                if nos < 15 and look < 5:
+                    continue
+                src = face_sources(stash, cfg, plugin_dir, p0, items_all, fskip) if (e.get("tagged") or e.get("conf")) else []
+                drawn = sum(1 for x in src if x["status"] == "drawing")
+                off = sum(1 for x in src if x["status"] == "not_on")
+                bits = ([f"{nos:,} No answers in Review → Faces"] if nos else []) + \
+                       ([f"{drawn} of their learned faces are from drawings"] if drawn else []) + \
+                       ([f"{off} from pictures they're no longer on"] if off else []) + \
+                       ([f"profile picture looks like {look} other performers"] if look >= 5 else []) + \
+                       ([f"faces not learned for them (profile picture only)"] if e.get("no_learn") else
+                        [f"{len(e.get('tagged') or []) + len(e.get('conf') or [])} learned faces in all"])
+                fixes = []
+                if drawn or off:
+                    fixes.append({"kind": "fix", "op": "face_forget", "performer": p0, "which": "bad",
+                                  "label": f"Forget {drawn + off} bad face{'s' if drawn + off != 1 else ''}",
+                                  "hint": f"The {drawn + off} learned face(s) from drawings or from pictures they're no longer on - "
+                                          "they're then matched by the rest (Undo puts them back)"})
+                if look >= 5:
+                    fixes.append({"kind": "link", "href": f"/performers/{p0}", "label": "Change their profile picture"})
+                fixes += [{"kind": "face_teachers", "label": "What teaches them?"},
+                          {"kind": "link", "href": f"/review?mode=faces&performer={p0}", "label": "Review their suggestions"}]
+                if e.get("tagged") or e.get("conf"):
+                    fixes.append({"kind": "fix", "op": "face_forget", "performer": p0, "which": "all",
+                                  "label": "Forget all learned faces"})
+                fixes.append({"kind": "fix", "op": "face_nolearn", "performer": p0, "on": not e.get("no_learn"),
+                              "label": "Learn faces for them again" if e.get("no_learn") else "Stop learning faces for them",
+                              "hint": "Faces will be learned again from pictures you tag them in" if e.get("no_learn")
+                              else "Forget their learned faces and never learn more - only their profile picture counts"})
+                rows.append({"id": p0, "name": e.get("name") or p0, "performer": True, "note": " · ".join(bits), "fixes": fixes})
+                if len(rows) >= 12:
+                    break
+            off = sorted(((e.get("name") or p0), p0) for p0, e in fidx.items() if e.get("no_learn"))
+            if off:
+                add("faces_nolearn", "ok", f"Faces aren't learned for {len(off)} performer(s)",
+                    f"You stopped learning faces for {', '.join(n0 for n0, _ in off[:12])}{' …' if len(off) > 12 else ''}: they're matched "
+                    "by their profile picture only, and none of their faces are learned from what you tag or accept.",
+                    tags=[{"id": p0, "name": n0, "performer": True, "note": "profile picture only",
+                           "fixes": [{"kind": "fix", "op": "face_nolearn", "performer": p0, "on": False, "label": "Learn faces for them again"}]}
+                          for n0, p0 in off])
+            if rows:
+                add("faces_wide", "warn", f"{len(rows)} performer(s) suggested for faces that aren't them",
+                    "A performer is suggested for a face when it looks like their profile picture or the faces the add-on "
+                    "learned for them. Faces learned from drawings (a drawn character tagged on comic pages) or from pictures "
+                    "they were wrongly on make them come up for anyone who looks a bit like those; a profile picture that "
+                    "looks like lots of people (blurry, small, a mask) does the same. Forget the bad faces, change the profile "
+                    "picture, or open \"What teaches them?\" to see every learned face and the picture it came from.",
+                    tags=rows)
+    # 15. tags that cast too wide a net: many wrong suggestions (above their bar, counting your No answers) or many
+    # No answers. An umbrella tag (one with child tags) is better said by its children; a plain one can be kept to
+    # when the look-alikes are very sure.
+    with contextlib.suppress(Exception):
+        stv = lb.get("stats") or {}
+        no_n = Counter()
+        with contextlib.suppress(OSError, ValueError):
+            with open(os.path.join(plugin_dir, "tag_review_not.json")) as f:
+                for ts in json.load(f).values():
+                    no_n.update(t for t in ts if t != MARKER_TOLD)
+        all_t = stash.call("{ findTags(filter: {per_page: -1}) { tags { id children { id name } } } }")["findTags"]["tags"]
+        kids = {t["id"]: [c0["name"] for c0 in t.get("children") or []] for t in all_t}
+        kid_ids = {t["id"]: {c0["id"] for c0 in t.get("children") or []} for t in all_t}
+        need = set(need_rules(cfg))  # (those have their own rule)
+        parent_only = set(cfg["ai"].get("parent_only") or [])
+        strict = set(cfg["ai"].get("strict") or [])
+        wide = []
+        for t in set(stv) | set(no_n):
+            if t not in names or t in b["excluded"]:
+                continue
+            shown, right = (stv.get(t) or [0, 0])[:2]
+            wrong, nos = shown - right, no_n.get(t, 0)
+            low = names[t].strip().lower()
+            if (wrong >= 60 or nos >= 50) and low not in parent_only and low not in strict and low not in need:
+                wide.append((wrong + nos, t, shown, right, wrong, nos))
+        rows = []
+        for _, t, shown, right, wrong, nos in sorted(wide, reverse=True)[:15]:
+            ch = kids.get(t) or []
+            # an umbrella when most of its items also say which kind (a child tag); else it's used on its own
+            with_tag = [ts for ts in b["item_tags"].values() if t in ts]
+            kid_share = (sum(1 for ts in with_tag if ts & kid_ids.get(t, set())) / len(with_tag)) if with_tag and ch else 0.0
+            bits = ([f"{wrong:,} of {shown:,} suggestions wrong ({round(100 * wrong / shown)}%)"] if shown else []) + \
+                   ([f"{nos:,} No answers"] if nos else [])
+            note = " · ".join(bits) + (f" · a child tag on {round(100 * kid_share)}% of its items ({', '.join(ch[:3])}{' …' if len(ch) > 3 else ''})"
+                                      if ch else " · no child tags")
+            umbrella = {"kind": "pick-setting", "plugin": AI_ID, "key": "tagParentOnly", "label": "Suggest its child tags instead"}
+            careful = {"kind": "pick-setting", "plugin": AI_ID, "key": "tagStrict", "label": "Only when very sure (85%+)"}
+            who = [{"kind": "pick-setting", "plugin": AI_ID, "key": "tagNeedsPerformer", "label": "Only when its performer has it"},
+                   {"kind": "pick-setting", "plugin": AI_ID, "key": "tagNeedsGallery", "label": "Only when its gallery has it"},
+                   {"kind": "pick-setting", "plugin": BASE_ID, "key": "excludeTags", "label": "Don't learn from it (ignore it)"}]
+            fixes = ([umbrella, careful] if kid_share >= 0.5 else [careful, umbrella] if ch else [careful]) + who + [
+                {"kind": "teachers", "label": "What teaches it?"},
+                {"kind": "link", "href": f"/review?mode=tags&tag={t}", "label": "Review its suggestions"}]
+            if not ch:
+                fixes.append({"kind": "link", "href": "/review?mode=tags_similar", "label": "Give it child tags (Review → Similar)"})
+            rows.append({**_tag_ref(b, t), "note": note, "fixes": fixes})
+        if rows:
+            add("wide_net", "warn", f"{len(rows)} tag(s) cast too wide a net",
+                "These are suggested for a lot of things that aren't them (counting your No answers). An umbrella tag - one "
+                "with child tags, like BDSM over Bondage and Shibari, or Oral Sex over Blowjob - is better said by its "
+                "children: \"Suggest its child tags instead\" stops suggesting or adding the umbrella itself (it stays on "
+                "items, and Stash finds it with its child tags when you filter \"with sub-tags\"). A tag without children "
+                "can be kept to when the look-alikes are very sure (85%+). \"What teaches it?\" shows the pictures that "
+                "pull it in - a few wrongly tagged ones often do.",
+                tags=rows)
+        done = [(sorted(parent_only), "Suggested only through their child tags"), (sorted(strict), "Only suggested when very sure"),
+                (sorted(cfg["ai"].get("need_perf") or []), "Only when the item's performer has it"),
+                (sorted(cfg["ai"].get("need_gal") or []), "Only when the item's gallery has it")]
+        if any(n for n, _ in done):
+            add("wide_net_set", "ok", "Tags you've narrowed",
+                " ".join(f"{label}: {', '.join(n)}." for n, label in done if n)
+                + " Change them in the add-on's settings (the \"Tags: ...\" ones with these names). Ignored tags are under "
+                  "Better Organizing Tools' \"Tags to ignore\".")
+    if lb.get("bars") and ((list(lb.get("weights") or [1, 1, 1, 1]) + [0.0, 0.0])[:6] != (list(cfg["ai"].get("weights", (1, 1, 1, 1, 0))) + [0.0])[:6]
+                           or bool(lb.get("context", False)) != bool(cfg["ai"].get("context", True))):
+        add("bars_old", "warn", "The tags' bars were learned with other weights",
+            "Each tag's bar is learned on the combined score, so after changing a \"Tags: weight of ...\" setting (or turning "
+            "the performer / gallery / together signals on or off) they need learning again - until then tags are added "
+            "a little too often or too rarely. The nightly run does it too.",
+            actions=[{"kind": "task", "label": "Learn the bars again", "task": "Tags: learn each tag's bar (for look-alike tags)"}])
+    # 11. tags you took off that came back, and No answers that are on the item anyway
+    watch = _removed_file(TAG_WATCH) or {}
+    month = time.time() - 30 * 86400
+    came = [e for e in watch.get("back") or [] if (e.get("back") or 0) >= month and e["tag"] in names
+            and e["tag"] in b["item_tags"].get(e["key"], set())]
+    nos_on = []
+    try:
+        with open(os.path.join(plugin_dir, "tag_review_not.json")) as f:
+            for k, ts in json.load(f).items():
+                for t in ts:
+                    if t != MARKER_TOLD and t in b["item_tags"].get(k, set()) and t in names:
+                        nos_on.append((k, t))
+    except (OSError, ValueError):
+        pass
+    srcs = {}
+    with contextlib.suppress(Exception):
+        srcs = _tag_sources(stash, cfg, list({(e["key"], e["tag"]) for e in came[-60:]} | set(nos_on[:60])))
+
+    def ev_ref(key, t, **extra):
+        kind, _, iid = key.partition(":")
+        return {"id": t, "name": names.get(t, t), "item": key, "item_link": f"/{kind}s/{iid}",
+                "sources": [{"what": a, "fix": f, "actions": acts} for a, f, acts in srcs.get((key, t), [])],
+                "actions": [_fix("tag_off_items", "Take it off", f"Take {names.get(t, t)} off this {kind}?", tag=t, items=[key])], **extra}
+    if came:
+        by_job = Counter(e.get("by") or "" for e in came)
+        add("comeback", "warn", f"{len(came)} tag(s) you took off came back in the last 30 days",
+            "Each is shown with what put it back: a nightly job by name (it ran just before the tag reappeared), or "
+            "the likely sources when it happened outside the nightly jobs. The add-on's own jobs won't put these back "
+            "any more; Stash's Identify and Auto Tag can - see the fix under each.",
+            tags=[ev_ref(e["key"], e["tag"], by=e.get("by"), when=e.get("back")) for e in came[-40:][::-1]],
+            actions=[])
+        issues[-1]["by_job"] = [{"job": j or "outside the nightly jobs", "n": n} for j, n in by_job.most_common()]
+    elif watch.get("snap_at"):
+        add("comeback", "ok", "No tag you took off has come back",
+            f"Watching since {time.strftime('%b %d', time.localtime(watch.get('first_at') or watch['snap_at']))}: tags you "
+            "take off are noted when you open this page and at the start and end of the nightly jobs. The add-on's jobs "
+            "won't put them back, and if anything else does it shows here with what did it.")
+    if nos_on:
+        add("nos_on", "warn", f"{len(nos_on)} tag(s) you said No to in Review are on the item anyway",
+            "Something other than the suggestion you answered added them - usually a copy from the gallery or studio, "
+            "Auto Tag from the file name, or Identify. The likely source is shown under each.",
+            tags=[ev_ref(k, t) for k, t in nos_on[:40]])
+    issues.append({"id": "jobs", "level": "info", "title": "", "detail": "", "tags": [], "actions": [],
+                   "jobs": _health_jobs(stash, cfg, came)})
+    order_lvl = {"warn": 0, "info": 1, "ok": 2}
+    issues.sort(key=lambda x: order_lvl.get(x["level"], 3))
+    return {"numbers": numbers, "issues": issues,
+            "tags": sorted(([t["id"], t["name"]] for t in b["tags"]), key=lambda x: x[1].lower())}
+
+
+# Nightly jobs that put tags on items: whether they leave alone the tags you
+# take off, and combinations that copy, spread or teach wrong tags.
+HEALTH_TAG_JOBS = {
+    "Tags: tag scenes and images with no tags (look-alikes)": "the tags look-alikes are sure of, on items with none",
+    "Tags: tag scenes and images with no tags (AI model)": "the AI model's tags, on items with none",
+    "Tags: tag scenes and images not done yet (AI model, skips well-tagged ones)": "the AI model's tags, on items not done yet",
+    "Tags: add body tags to scenes and images not done yet": "body and clothing tags",
+    "Tags: add clothing tags from the look (quick)": "clothing tags",
+    "Tags: redo body tags on all scenes and images": "body tags, everything again",
+    "Schedules: run tonight's waiting steps for new items now": "new items' tags (look-alikes, AI model, body tags)",
+    "Markers: add their tags to their scenes": "markers' tags, on their scenes",
+    "Gallery images: add the gallery's tags, performers and studio": "each gallery's tags, on all its pictures",
+    "Top tags: tag studios' items with the studio's tags": "each studio's tags, on all its scenes and pictures",
+}
+
+
+def _health_jobs(stash, cfg, came):
+    order = (cfg["ai"].get("night_jobs") or {}).get("order") or []
+    label = lambda i: STASH_NIGHT_JOBS[i["stash"]][0] if "stash" in i else i.get("task", "")  # noqa: E731
+    names = [label(i) for i in order]
+    back = Counter(e.get("by") or "" for e in came)
+    def back_of(name):
+        return sum(n for j, n in back.items() if j and (j == name or j.startswith(name + " (")))
+    out = []
+    for i in order:
+        name, n = label(i), 0
+        if "stash" in i and i["stash"] == "identify":
+            opts = {}
+            with contextlib.suppress(Exception):
+                opts = stash.call("{ configuration { defaults { identify { options { fieldOptions { field strategy } setOrganized } } } } }"
+                                  )["configuration"]["defaults"]["identify"]["options"] or {}
+            tags_on = any(f["field"] == "tags" and f["strategy"] != "IGNORE" for f in opts.get("fieldOptions") or [])
+            if tags_on:
+                out.append({"job": name, "level": "warn", "adds": "scraped tags, on scenes linked to a stash-box",
+                            "keeps": False, "back": back_of(name),
+                            "note": "Puts back scraped tags you've taken off, every night.",
+                            "fix": "Stash → Settings → Tasks → Identify → options: set Tags to Ignore, or take the tags off the stash-box entry.",
+                            "actions": [_fix("identify_tags_ignore", "Identify: don't add tags", "Set Identify's Tags option to Ignore? "
+                                             "Identify then adds no tags to any scene (titles, performers etc. as before).")]})
+            if opts.get("setOrganized"):
+                out.append({"job": name, "level": "warn", "adds": "", "keeps": True, "back": 0,
+                            "note": "It marks the scenes it identifies organized. Organized means \"these tags are right\", so the add-on's guesses on those scenes are learned "
+                                    "from as if you'd added them - wrong ones then spread.",
+                            "fix": "Untick \"Set organized\" in Identify's options (Stash → Settings → Tasks → Identify), and mark "
+                                   "scenes organized yourself after checking them.",
+                            "actions": [_fix("identify_no_organized", "Identify: don't mark organized", "Untick \"Set organized\" in "
+                                             "Identify's options? Scenes it identifies are then left for you to mark organized.")]})
+            continue
+        if "stash" in i and i["stash"] == "autotag":
+            out.append({"job": name, "level": "warn" if back_of(name) else "info", "adds": "tags whose name is in the file name or folder",
+                        "keeps": False, "back": back_of(name),
+                        "note": "Puts a tag back if its name is in the file's path, whatever you took off.",
+                        "fix": "For a tag that keeps coming back: open it and tick \"Ignore Auto Tag\" (it then stops for every item) - "
+                               "the button is under each tag that came back, above.",
+                        "actions": [_fix("night_remove", "Take Auto Tag out of the nightly list", "Take Stash's Auto Tag out of the "
+                                         "nightly list? You can put it back on the Nightly jobs page.", job=i)]})
+            continue
+        what = HEALTH_TAG_JOBS.get(i.get("task"))
+        if what:
+            out.append({"job": name, "level": "ok", "adds": what, "keeps": True, "back": back_of(name),
+                        "note": "Leaves alone tags you took off or said No to."})
+    # combinations
+    have = set(names)
+    if {"Top tags: tag studios with their top tags", "Top tags: tag studios' items with the studio's tags"} <= have:
+        out.append({"job": "Top tags for studios + the studio's tags on its items", "level": "warn", "adds": "", "keeps": True, "back": 0,
+                    "note": "Together they spread tags: a tag on part of a studio's items becomes a studio top tag, then is "
+                            "copied onto all of its items - and more items with it make it stick.",
+                    "fix": "Keep only one of them in the nightly list.",
+                    "actions": [_fix("night_remove", "Stop copying studio tags onto items", "Take \"Top tags: tag studios' items with the "
+                                     "studio's tags\" out of the nightly list?", job={"task": "Top tags: tag studios' items with the studio's tags"})]})
+    scan_at = names.index("Tags: scan scenes and images for look-alikes (do this first)") if "Tags: scan scenes and images for look-alikes (do this first)" in have else None
+    tag_at = names.index("Tags: tag scenes and images with no tags (look-alikes)") if "Tags: tag scenes and images with no tags (look-alikes)" in have else None
+    if tag_at is not None and (scan_at is None or tag_at < scan_at):
+        out.append({"job": "Look-alike tagging before the look-alike scan", "level": "warn", "adds": "", "keeps": True, "back": 0,
+                    "note": "New items have no fingerprint yet when they're tagged, so they're skipped until the night after.",
+                    "fix": "Put \"Tags: scan scenes and images for look-alikes (do this first)\" before it on the nightly page.",
+                    "actions": [_fix("night_move_before", "Move the scan first", "Move the look-alike scan before look-alike tagging "
+                                     "in the nightly list?", job={"task": "Tags: scan scenes and images for look-alikes (do this first)"},
+                                     before={"task": "Tags: tag scenes and images with no tags (look-alikes)"})]})
+    if "Gallery images: add the gallery's tags, performers and studio" in have and not cfg["ai"]["tag_skip_tags"]:
+        out.append({"job": "Gallery tags copied onto every picture", "level": "info", "adds": "", "keeps": True, "back": 0,
+                    "note": "Every page of a comic or photo set gets the whole set's tags, even ones it doesn't show, and "
+                            "those pages then teach the look-alikes.",
+                    "fix": "Tag comics / drawn sets and add that tag to \"Tags: skip items with these tags\" (\"Don't learn from this "
+                           "gallery\" above does it for a gallery), or stop copying gallery tags.",
+                    "actions": [_fix("night_remove", "Stop copying gallery tags onto pictures", "Take \"Gallery images: add the gallery's "
+                                     "tags, performers and studio\" out of the nightly list? Tags already copied stay.",
+                                     job={"task": "Gallery images: add the gallery's tags, performers and studio"})]})
+    ai_jobs = [n for n in names if n.startswith("Tags: tag scenes and images") and "(AI model" in n]
+    if len(ai_jobs) > 1:
+        out.append({"job": " + ".join(ai_jobs), "level": "info", "adds": "", "keeps": True, "back": 0,
+                    "note": "Both run the AI model: the second covers the first, so one is enough (it's the slowest step).",
+                    "fix": "Keep \"not done yet\" only.",
+                    "actions": [_fix("night_remove", "Keep \"not done yet\" only", "Take \"Tags: tag scenes and images with no tags (AI "
+                                     "model)\" out of the nightly list?", job={"task": "Tags: tag scenes and images with no tags (AI model)"})]})
+    return out
+
+
+def run_tag_teachers(stash, plugin_dir, tag_id, limit=24):
+    """For a tag you keep saying No to: the tagged pictures behind those
+    suggestions - the ones that turn up most among the 20 closest look-alikes
+    of the items you said No to. {"asked", "teachers": [...], "gallery"}."""
+    cfg = settings(stash, plugin_dir)
+    _, excluded = tag_lookup(stash, cfg, plugin_dir)
+    tid = str(tag_id)
+    looks = LookIndex(stash, cfg, plugin_dir, excluded)
+    try:
+        with open(os.path.join(plugin_dir, "tag_review_not.json")) as f:
+            nos = [k for k, ts in json.load(f).items() if tid in ts]
+    except (OSError, ValueError):
+        nos = []
+    data = looks.cache.data
+    queries = [data[k]["e"] for k in nos if (data.get(k) or {}).get("e")]
+    if not queries or not looks.rows:
+        return {"asked": len(nos), "looked": 0, "teachers": []}
+    vectors = [data[r[0]]["e"] for r in looks.rows] + queries
+    n = len(looks.rows)
+    got = None
+    version = f"health-{n}-{int(time.time())}"
+    if _knn_post(cfg, "/knn_put", {"name": "health", "version": version, "vectors": vectors}) is not None:
+        got = (_knn_post(cfg, "/knn_stored", {"name": "health", "version": version, "lo": n, "hi": n + len(queries),
+                                              "base": list(range(n)), "k": LOOK_K}) or {}).get("results")
+    if got is None:
+        got = _knn_call(cfg, vectors, list(range(n)), LOOK_K)[n:]
+    count = Counter()
+    for near in got:
+        for j, _ in near:
+            if tid in looks.rows[j][2]:
+                count[looks.rows[j][0]] += 1
+    top = count.most_common(int(limit))
+    by_kind = defaultdict(list)
+    for key, _ in top:
+        kind, _, iid = key.partition(":")
+        by_kind[kind].append(iid)
+    info = {}
+    if by_kind.get("scene"):
+        for x in find_by_ids(stash, "findScenes", "scenes", by_kind["scene"], "id title paths { screenshot } files { basename } galleries { id }"):
+            info[f"scene:{x['id']}"] = (x.get("title") or (x.get("files") or [{}])[0].get("basename") or "", x["paths"]["screenshot"], None)
+    if by_kind.get("image"):
+        for x in find_by_ids(stash, "findImages", "images", by_kind["image"],
+                             "id title paths { thumbnail } visual_files { ... on BaseFile { basename } } galleries { id title files { basename } folder { path } }"):
+            g = (x.get("galleries") or [None])[0]
+            info[f"image:{x['id']}"] = (x.get("title") or ((x.get("visual_files") or [{}])[0] or {}).get("basename") or "",
+                                        x["paths"]["thumbnail"], (g["id"], gallery_name(g)) if g else None)
+    teachers, gal = [], Counter()
+    for key, c in top:
+        if key not in info:
+            continue
+        title, pic, g = info[key]
+        kind, _, iid = key.partition(":")
+        teachers.append({"key": key, "kind": kind, "id": iid, "title": title, "picture": re.sub(r"^https?://[^/]+", "", pic or ""),
+                         "link": f"/{kind}s/{iid}", "count": c, **({"gallery": g[1], "gallery_id": g[0]} if g else {})})
+        if g:
+            gal[g] += c
+    share = None
+    if gal and count:
+        (gid, gname), gc = gal.most_common(1)[0]
+        share = {"id": gid, "name": gname, "pct": round(100 * gc / sum(c for _, c in top))}
+    return {"asked": len(nos), "looked": len(queries), "teachers": teachers, "gallery": share}
+
+
+NIGHT_DONE = "night_review_done.json"
+
+
+def run_night_review(stash, plugin_dir, tag=None, limit=40, skip=(), nights=1):
+    """Review → Tags → Last night: tags the nightly jobs added (Stash's Auto Tag and Identify too), still on
+    the item and not answered yet. {"items", "total", "groups", "night", "jobs"}."""
+    try:
+        with open(os.path.join(_ai_data_dir(), NIGHT_ADDED)) as f:
+            all_nights = json.load(f).get("nights") or []
+    except (OSError, ValueError):
+        all_nights = []
+    chosen = [n for n in all_nights if n.get("added")][-max(1, int(nights)):]
+    if not chosen:
+        return {"items": [], "total": 0, "groups": [], "night": None, "jobs": [],
+                "note": "Nothing recorded yet: the tags each nightly job adds are noted from the next nightly run on."}
+    try:
+        with open(os.path.join(_ai_data_dir(), NIGHT_DONE)) as f:
+            done = json.load(f)
+    except (OSError, ValueError):
+        done = {}
+    have = all_item_tags(stash)
+    names = {t["id"]: t["name"] for t in stash.call("{ findTags(filter: {per_page: -1}) { tags { id name } } }")["findTags"]["tags"]}
+    skip, want = set(skip or ()), (str(tag) if tag else None)
+    rows = []
+    for n in chosen:
+        for kt, job in n["added"].items():
+            key, _, t = kt.partition("|")
+            if t not in names or t not in have.get(key, ()) or kt in done or f"{key}:{t}" in skip or (want and t != want):
+                continue
+            rows.append((job or "", t, key, n["at"]))
+    jobs = Counter(r[0] for r in rows)
+    per_tag = Counter(r[1] for r in rows)
+    rows.sort(key=lambda r: (r[0], -per_tag[r[1]], r[1], r[2]))
+    out = []
+    for at in range(0, min(len(rows), int(limit) * 3), 150):
+        chunk = rows[at:at + 150]
+        info = {}
+        for kind, q, f in (("scene", "findScenes", "scenes"), ("image", "findImages", "images")):
+            ids = sorted({k.split(":")[1] for _, _, k, _ in chunk if k.startswith(kind + ":")}, key=int)
+            if ids:
+                for x in find_by_ids(stash, q, f, ids, TAG_REVIEW_FIELDS[kind]):
+                    info[f"{kind}:{x['id']}"] = x
+        for job, t, key, when in chunk:
+            it = info.get(key)
+            if not it:
+                continue
+            kind, iid = key.split(":")
+            files = it.get("files") or it.get("visual_files") or [{}]
+            pic = (it.get("paths") or {}).get("screenshot" if kind == "scene" else "image") or ""
+            out.append({"kind": kind, "id": iid, "what": "t", "target": t, "name": names.get(t, t), "job": job, "when": when,
+                        "title": it.get("title") or (files[0] or {}).get("basename") or "",
+                        "picture": re.sub(r"^https?://[^/]+", "", pic), "tags": len(it.get("tags") or [])})
+            if len(out) >= int(limit):
+                break
+        if len(out) >= int(limit):
+            break
+    groups = [{"id": t, "name": names.get(t, t), "count": c} for t, c in per_tag.most_common()]
+    return {"items": out, "total": len(rows), "groups": groups, "night": chosen[-1]["at"],
+            "jobs": [{"job": j or "?", "n": c} for j, c in jobs.most_common()]}
+
+
+def run_night_answer_many(plugin_dir, pairs, keep, undo=False):
+    for key, tag in pairs or []:
+        run_night_answer(plugin_dir, key, tag, keep, undo)
+    return True
+
+
+def run_night_answer(plugin_dir, key, tag, keep, undo=False):
+    """Last night's tag answered: kept (it then counts as yours - look-alikes learn from it) or taken off (the
+    page removes it and says No). undo: forget the answer."""
+    kt = f"{key}|{tag}"
+    with locked_json(os.path.join(_ai_data_dir(), NIGHT_DONE)) as done:
+        prev = done.pop(kt, None) if undo else None
+        if not undo:
+            done[kt] = {"keep": bool(keep), "at": int(time.time())}
+    with locked_machine_tags(plugin_dir) as mt:
+        if not undo and keep and str(tag) in (mt.get(key) or []):
+            mt[key] = [x for x in mt[key] if x != str(tag)]
+            if not mt[key]:
+                del mt[key]
+            with locked_json(os.path.join(_ai_data_dir(), NIGHT_DONE)) as done:
+                done[kt]["was_mine"] = True
+        if undo and prev and prev.get("was_mine"):
+            mt.setdefault(key, []).append(str(tag))
+    return True
+
+
+def rule_items(stash, cfg, plugin_dir, tid, limit=200):
+    """A tag with a rule: who the rule depends on (performers / galleries / studios that have the tag) and the scenes and
+    images that break it (the tag on them, but none of those has it - or, for an umbrella tag, none of its child tags).
+    {"tag", "rule", "owners": [...], "items": [...], "broken": n}."""
+    tid = str(tid)
+    name = next((t["name"] for t in stash.call("{ findTags(filter: {per_page: -1}) { tags { id name } } }")["findTags"]["tags"] if t["id"] == tid), tid)
+    low = name.strip().lower()
+    rules = need_rules(cfg)
+    umbrella = low in set(cfg["ai"].get("parent_only") or [])
+    ok = set((_removed_file(HEALTH_OK) or {}).get("rule_items") or [])
+    has = {"value": [tid], "modifier": "INCLUDES", "depth": 0}
+    owners, owner_has = [], {"p": set(), "g": set(), "s": set()}
+    frm = rules.get(low, ())
+    for pre, q, f, fields in (("p", "findPerformers", "performers", "id name"), ("g", "findGalleries", "galleries", "id title files { basename } folder { path } image_count"),
+                              ("s", "findStudios", "studios", "id name")):
+        if pre not in frm:
+            continue
+        for x in stash.call(f"query($t: HierarchicalMultiCriterionInput) {{ {q}(filter: {{per_page: -1}}, {f[:-1] if f != 'galleries' else 'gallery'}_filter: {{tags: $t}}) "
+                            f"{{ {f} {{ {fields} }} }} }}", {"t": has})[q][f]:
+            owner_has[pre].add(x["id"])
+            owners.append({"kind": {"p": "performer", "g": "gallery", "s": "studio"}[pre], "id": x["id"],
+                           "name": x.get("name") or gallery_name(x) or f"Gallery {x['id']}",
+                           "picture": f"/performer/{x['id']}/image" if pre == "p" else f"/studio/{x['id']}/image" if pre == "s" else "",
+                           "link": f"/{ {'p': 'performers', 'g': 'galleries', 's': 'studios'}[pre] }/{x['id']}"})
+    kids = set()
+    if umbrella:
+        tags = stash.call("{ findTags(filter: {per_page: -1}) { tags { id parents { id } } } }")["findTags"]["tags"]
+        kids = {t["id"] for t in tags if tid in _tag_ancestors_ids(stash, t["id"])}
+    items, broken = [], 0
+    for kind, q, f, pic in (("scene", "findScenes", "scenes", "screenshot"), ("image", "findImages", "images", "thumbnail")):
+        for x in find_all(stash, q, f, f"tags {{ id }} performers {{ id }} galleries {{ id }} studio {{ id }} paths {{ {pic} }}", {"tags": has}):
+            key = f"{kind}:{x['id']}"
+            if f"{tid}|{key}" in ok:
+                continue
+            why = None
+            if frm:
+                fits = ("p" in frm and any(p0["id"] in owner_has["p"] for p0 in x.get("performers") or [])) or \
+                       ("g" in frm and any(g["id"] in owner_has["g"] for g in x.get("galleries") or [])) or \
+                       ("s" in frm and (x.get("studio") or {}).get("id") in owner_has["s"])
+                if not fits:
+                    who = " or ".join({"p": "performer", "g": "gallery", "s": "studio"}[k] for k in frm)
+                    why = f"its {who} doesn't have {name}"
+            if not why and umbrella and kids and not ({t["id"] for t in x.get("tags") or []} & kids):
+                why = f"none of {name}'s child tags"
+            if not why:
+                continue
+            broken += 1
+            if len(items) < limit:
+                items.append({"key": key, "kind": kind, "id": x["id"], "why": why, "link": f"/{kind}s/{x['id']}",
+                              "picture": re.sub(r"^https?://[^/]+", "", (x.get("paths") or {}).get(pic) or "")})
+    rule = ("only when its " + " or ".join({"p": "performer", "g": "gallery", "s": "studio"}[k] for k in frm) + f" has {name}") if frm else ""
+    if umbrella:
+        rule = (rule + "; " if rule else "") + "said by its child tags"
+    return {"tag": {"id": tid, "name": name}, "rule": rule, "owners": owners, "items": items, "broken": broken}
+
+
+def run_rule_items(stash, plugin_dir, tid):
+    return rule_items(stash, settings(stash, plugin_dir), plugin_dir, tid)
+
+
+def run_face_teachers(stash, plugin_dir, pid):
+    """The faces a performer is matched by: their profile picture, and each learned / accepted face with the picture it
+    came from and how it stands."""
+    cfg = settings(stash, plugin_dir)
+    entry = load_face_index(plugin_dir).get(str(pid)) or {}
+    out = []
+    keys = [x for x in face_sources(stash, cfg, plugin_dir, str(pid))]
+    by_kind = defaultdict(list)
+    for x in keys:
+        if x["item"]:
+            kind, _, iid = x["item"].partition(":")
+            by_kind[kind].append(iid)
+    pics = {}
+    for kind, q, f in (("scene", "findScenes", "scenes"), ("image", "findImages", "images")):
+        if by_kind.get(kind):
+            for it in find_by_ids(stash, q, f, sorted(set(by_kind[kind])), "id paths { " + ("screenshot" if kind == "scene" else "thumbnail") + " }"):
+                pics[f"{kind}:{it['id']}"] = re.sub(r"^https?://[^/]+", "", (it.get("paths") or {}).get("screenshot" if kind == "scene" else "thumbnail") or "")
+    for x in keys:
+        kind, _, iid = x["item"].partition(":")
+        out.append({**x, "picture": pics.get(x["item"], ""), "link": f"/{kind}s/{iid}" if iid else ""})
+    return {"performer": {"id": str(pid), "name": entry.get("name") or str(pid), "picture": f"/performer/{pid}/image"},
+            "faces": out, "profiles": len(entry.get("embs") or []), "nos": len(entry.get("not") or []), "never": len(entry.get("never") or []),
+            "no_learn": bool(entry.get("no_learn"))}
+
+
+def run_tag_explain(stash, plugin_dir, tag_id):
+    """Why a tag is or isn't suggested: [{level, text, action?}]."""
+    b = _health_base(stash, plugin_dir)
+    cfg, tid = b["cfg"], str(tag_id)
+    t = next((x for x in b["tags"] if x["id"] == tid), None)
+    if not t:
+        raise RuntimeError("no such tag")
+    name, low = t["name"], t["name"].lower()
+    out = []
+
+    def say(level, text, action=None):
+        out.append({"level": level, "text": text, **({"action": action} if action else {})})
+    total = uses(t)
+    say("info", f"{name} is on {t['scene_count']} scene(s), {t['image_count']} image(s), {t['gallery_count']} galler(y/ies) "
+        f"and {t['scene_marker_count']} marker(s).")
+    if low in cfg["exclude"]:
+        say("fail", "It's in \"Tags to ignore\" (Better Organizing Tools' settings): never suggested, added or learned from.",
+            {"kind": "remove-setting", "plugin": BASE_ID, "key": "excludeTags", "value": name, "label": "Stop ignoring it"})
+    elif tid in b["gallery_only"]:
+        say("fail", "It's a gallery's name (named after a gallery and only on its pictures), so it's left out of suggestions - "
+            "otherwise one big gallery would make it everyone's top tag.")
+    if low in BODY_TAG_NAMES:
+        say("info", "It's a body tag: added by \"Tags: add body tags to scenes and images not done yet\" from what the body "
+            "detector sees, not by look-alikes or the AI model.",
+            {"kind": "task", "task": "Tags: add body tags to scenes and images not done yet", "label": "Run body tags"})
+    if low in {n.lower() for n in pose_tag_names(stash)}:
+        say("info", "It's a pose tag: suggested in Review → Tags → Poses from the body shapes of pictures you've tagged with it "
+            f"(needs {POSE_MIN_EXAMPLES}+ tagged photos), never added by a task.",
+            {"kind": "link", "href": "/review?mode=tags_poses", "label": "Open Review → Poses"})
+    n = b["learn"].get(tid, 0)
+    if n == 0:
+        say("fail", "Look-alikes have nothing to learn it from: no fingerprinted item carries it as your own tag "
+            "(the add-on's guesses only count on organized items; items with \"skip\" tags don't count).")
+    elif n < HEALTH_FEW:
+        say("warn", f"Look-alikes learn it from only {n} item(s). It's suggested when it's on most of an item's 20 closest "
+            f"look-alikes, so with so few it rarely is. Tag {HEALTH_FEW - n}+ more clear examples.")
+    else:
+        share = n / max(b["learn_items"], 1)
+        pct = f"{round(share * 100)}%" if share >= 0.01 else "under 1%"
+        say("warn" if share >= HEALTH_BROAD else "ok",
+            f"Look-alikes learn it from {n} item(s) ({pct} of what they learn from)."
+            + (" That's a lot: it's suggested nearly everywhere." if share >= HEALTH_BROAD else ""))
+    c = _health_galleries(stash, b)[0].get(tid) or Counter()
+    g, gn = max(((g, x) for g, x in c.items() if g), key=lambda x: x[1], default=(None, 0))
+    if g and sum(c.values()) >= 10 and gn / sum(c.values()) >= HEALTH_GALLERY:
+        say("warn", f"{round(gn / sum(c.values()) * 100)}% of the pictures it's learned from are one gallery, so it learns that "
+            "set's look (room, person, style) more than the tag. Tag examples from elsewhere too.",
+            [{"kind": "link", "href": f"/galleries/{g}", "label": "Open that gallery"},
+             _fix("skip_gallery", "Don't learn from this gallery", "Tag that gallery so its pictures no longer teach the look-alikes? "
+                  "(They keep their tags.)", gallery=g),
+             _fix("tag_off_gallery_pics", "Take it off this gallery", f"Take {name} off that gallery and all its pictures?", tag=tid, gallery=g)])
+    in_skip = sum(1 for k, ts in b["item_tags"].items() if tid in ts and k in b["skip"])
+    if in_skip:
+        many = in_skip > max(n, 1) * 2
+        say("warn" if many else "info", f"{in_skip} of its items have a \"Tags: skip items with these tags\" tag, so they don't teach it"
+            + (f" - most of its pictures, which leaves only {n} to learn from. Tag it on more of your other pictures." if many else "."))
+    mine = sum(1 for k, ts in b["item_tags"].items() if tid in ts and tid in b["machine"].get(k, []) and k not in b["reviewed"])
+    if mine:
+        say("info", f"{mine} of its items got it from the add-on (and aren't organized), so they don't teach it - the add-on "
+            "doesn't learn from its own guesses.")
+    if tid in b["rejected"]:
+        a, k = b["rejected"][tid]
+        say("fail", f"It's no longer added: the add-on added it {a} time(s) and you kept it on only {k}. Put it on more items "
+            "yourself and it comes back.")
+    if b["nos"].get(tid):
+        say("info", f"You've said No to it {b['nos'][tid]} time(s) in Review (those items aren't asked again).")
+    if low in b["vocab"]:
+        rank = [x.lower() for x in b["vocab_names"]].index(low) + 1
+        say("ok", f"The AI model can choose it: #{rank} of the {len(b['vocab_names'])} most used tags it picks from.")
+    elif low not in cfg["exclude"] and tid not in b["gallery_only"]:
+        order = sorted((x for x in b["tags"] if x["id"] not in b["excluded"] and uses(x)), key=lambda x: -uses(x))
+        rank = next((i + 1 for i, x in enumerate(order) if x["id"] == tid), None)
+        say("warn", "The AI model can't choose it: it only picks from your "
+            f"{len(b['vocab_names'])} most used tags" + (f", and {name} is #{rank}." if rank else ", and it isn't on anything yet."),
+            {"kind": "setting", "plugin": AI_ID, "key": "aiTagCount", "value": rank, "label": f"Let it choose from {rank}"}
+            if rank and rank <= 1000 else None)
+    if MARKER_SKIP_TAGS.search(name):
+        say("info", "It isn't suggested for markers: it describes the person or the picture (hair, body, look), which a "
+            "marker's part of the scene doesn't change.")
+    if not any(x["level"] in ("fail", "warn") for x in out):
+        say("ok", "Nothing stops it. If it's still rarely suggested, its examples may look too different from each other - "
+            "check them for pictures that don't fit.")
+    return {"tag": {"id": tid, "name": name}, "reasons": out}
 
 
 # --- most typical tag pictures (AI add-on) ----------------------------------
@@ -5800,6 +7274,13 @@ def ai_settings(s):
         # is usually the same person
         "face_min": num_pct(s.get("faceSuggestMin"), 36),
         "face_auto_min": num_pct(s.get("faceAutoMin"), 50),
+        # look-alike pictures for performers (tested 2026-12-16): suggest from them where there's no face to match (0: off),
+        # how strongly they must lean to back or contradict a face match (0: off), the face likeness that's enough to add
+        # when they agree (0: the usual bar), and whether to add a face match they point away from anyway
+        "face_look_suggest": _pct_or_off(s.get("faceLookSuggest"), 70),
+        "face_look_agree": _pct_or_off(s.get("faceLookAgree"), 50),
+        "face_look_agree_add": _pct_or_off(s.get("faceLookAgreeAdd"), 36),
+        "face_look_anyway": bool(s.get("faceLookAddAnyway")),
         # which performers faces are suggested / added for (faces are still
         # compared with everyone's): favourites only, and / or performers in
         # at least this many scenes and images
@@ -5809,6 +7290,23 @@ def ai_settings(s):
         # are left out of face matching: CG art, drawings, look-alike sets
         "face_skip_tags": [n.strip().lower() for n in (s.get("faceSkipTags") or "").split(",") if n.strip()],
         "tag_skip_tags": [n.strip().lower() for n in (s.get("tagSkipTags") or "").split(",") if n.strip()],
+        "child_teach": not s.get("tagChildNoTeach"),
+        "context": not s.get("tagNoContext"),
+        "ai_support": num_pct(s.get("aiPickSupport"), 30),
+        "weights": tuple(_pct_weight(s.get(k)) for k in ("tagWeightLook", "tagWeightPerformer", "tagWeightGallery", "tagWeightTogether"))
+        + (_pct_weight(s.get("tagWeightStudio"), 0.0),)   # (the studio: off unless set - it added nothing in tests)
+        + (_ctx_look_min(s.get("tagContextLookMin")),),    # (performer / together need this from the look-alikes)
+        "need_context": [n.strip().lower() for n in (s.get("tagNeedsContext") or "").split(",") if n.strip()],
+        # umbrella tags never suggested or added themselves (their child tags say it), and tags only suggested when very sure
+        "parent_only": [n.strip().lower() for n in (s.get("tagParentOnly") or "").split(",") if n.strip()],
+        "strict": [n.strip().lower() for n in (s.get("tagStrict") or "").split(",") if n.strip()],
+        # ...and whose tag counts for it: performer, gallery, studio, or any mix (empty: all three)
+        "need_from": _need_from(s.get("tagNeedsContextFrom")),
+        # and per tag: only when the item's performer has it / only when its gallery has it
+        "need_perf": [n.strip().lower() for n in (s.get("tagNeedsPerformer") or "").split(",") if n.strip()],
+        "need_gal": [n.strip().lower() for n in (s.get("tagNeedsGallery") or "").split(",") if n.strip()],
+        "look_aim": num_pct(s.get("aiLookAim"), 60),
+        "review_order": (str(s.get("reviewTagOrder") or "best").strip().lower() or "best"),
         # new items: quick steps right away, AI model steps once at night
         "nightly": bool(s.get("aiNightly")),
         # the body tags task (items not checked yet) as part of the night run
@@ -6256,7 +7754,9 @@ def combine_picks(ai_picked, scores, have, looks, limit):
     them (not scanned / no helper), the AI's picks as they are."""
     if scores is None:
         return [(t, n, "ai") for t, n in ai_picked][:limit]
-    out = [(t, n, "both") for t, n in ai_picked if scores.get(t, 0) >= LOOK_SUPPORT and t not in looks.rejected]
+    support = (looks.cfg["ai"].get("ai_support") if getattr(looks, "cfg", None) else None) or LOOK_SUPPORT
+    out = [(t, n, "both") for t, n in ai_picked if scores.get(t, 0) >= support and t not in looks.rejected
+           and (t not in _STRICT_IDS or scores.get(t, 0) >= look_bar(t))]
     seen = {t for t, _, _ in out} | set(have)
     for t in look_picks(scores, seen, looks.names, limit):
         out.append((t, looks.names[t], "looks"))
@@ -6288,6 +7788,9 @@ def ai_tag_item(stash, cfg, vocab, names, kind, item, apply, have_too=(), looks=
         except Exception as e:
             log("debug", f"{kind} {item['id']}: look-alikes skipped ({e})")
     full = combine_picks(picked, scores, have, looks, cfg["ai"]["max_tags"])
+    if need_rules(cfg) and full:  # ("only suggest these when a performer, gallery or studio has it")
+        ok = set(need_context_ok(stash, cfg, kind, item["id"], [t for t, _, _ in full]))
+        full = [x for x in full if x[0] in ok]
     gone = removed_tags(kind, item["id"], [t["id"] for t in item.get("tags") or []])
     full = [x for x in full if str(x[0]) not in gone]
     picked = [(t, n) for t, n, _ in full]
@@ -6600,7 +8103,8 @@ LOOK_K = 20
 LOOK_TEMP = 0.02
 LOOK_SUGGEST = 0.3   # shown as a suggestion
 LOOK_SURE = 0.5      # added by the tasks; AI picks need LOOK_SUPPORT
-LOOK_SUPPORT = 0.15  # an AI pick is kept if the look-alikes give it this much
+LOOK_SUPPORT = 0.30  # an AI pick is kept if the look-alikes (and context) give it this much - setting "Tags: how much the AI model's picks must be backed (%)"
+# (15% before; tested 2026-12-15 on 60 items: 30% kept the same 21 right picks and dropped 12 wrong ones - 43% -> 57% right)
 LOOK_MIN_ITEMS = 100  # tagged, fingerprinted items needed before it's used
 REJECT_MIN = 4       # a tag added this often ...
 REJECT_KEPT = 0.5    # ... and kept on fewer than half: not added any more
@@ -6700,17 +8204,681 @@ def _ints(s):
     return [b - 256 if b > 127 else b for b in base64.b64decode(s)]
 
 
+# --- the item store: picture and face fingerprints in SQLite -----------------
+# look_items.json and face_items.json were read whole by every request and rewritten whole by every save: fine for
+# thousands of items, minutes and gigabytes for millions. They now live in better_organizing.db (SQLite, part of
+# Python), one row per item: a lookup reads one row, a save writes only the rows that changed. The rest of the code
+# still sees the same {key: {"p": path, "e": fingerprint, ...}} entries (StoreMap).
+# Journal mode is the classic rollback journal, not WAL: in tests on the folder Stash's Docker container shares
+# with a Mac, WAL corrupted the database within seconds with several writers, the rollback journal never did
+# (5 runs, 8 writers and 6 readers). Writes also take the add-on's own lock (_lock_path), like the JSON files did.
+# The first time, the JSON files are copied in and kept as <name>.before-db (store_export writes them back).
+STORE_FILE = "better_organizing.db"
+STORE_TABLES = {"look_items.json": "looks", "face_items.json": "faces"}
+_STORE_DB = {}
+
+
+def _store_dir(plugin_dir):
+    """The AI add-on's folder (Better Organizing Tools uses its records too)."""
+    if os.path.exists(os.path.join(plugin_dir, STORE_FILE)) or any(
+            os.path.exists(os.path.join(plugin_dir, n)) for n in STORE_TABLES):
+        return plugin_dir
+    ai = os.path.join(os.path.dirname(os.path.abspath(plugin_dir)), AI_ID)
+    return ai if os.path.isdir(ai) else plugin_dir
+
+
+STORE_MOVE_INLINE = 400 * 1000 * 1000  # JSON bytes moved by the request that first needs them (seconds); more: in the background
+STORE_MOVE_JOB = "store_move.json"     # the background move: {pid, started, progress, done, error}
+STORE_EXPORTED = "store_exported.json"  # "Data: write the records back as JSON files" was run: {name: file time then}
+_STORE_MOVER = [False]                 # (this process is the move: no size limit, progress noted)
+
+
+class _StoreLock:
+    """Every use of the database goes through the add-on's own lock, in this computer's temp folder: SQLite's own
+    file locks don't hold on a folder Docker Desktop shares with a Mac (four requests opening a new database at once
+    gave "disk I/O error" / "file is not a database"). Reads share it, writes and opening take it alone. Reentrant
+    within a process. (On Windows only writes are locked here: there SQLite's own locks work.)"""
+
+    def __init__(self, path):
+        self.path, self.fh, self.depth, self.excl = path, None, 0, False
+
+    @contextlib.contextmanager
+    def hold(self, exclusive):
+        if self.depth and (self.excl or not exclusive):
+            self.depth += 1
+            try:
+                yield
+            finally:
+                self.depth -= 1
+            return
+        if self.depth:
+            raise RuntimeError("the add-on's database: a write was started while reading")
+        if self.fh is None:
+            self.fh = open(_lock_path(self.path), "w")  # noqa: SIM115
+        if fcntl is not None:
+            fcntl.flock(self.fh, fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH)
+        elif exclusive:
+            _lock_file(self.fh)
+        self.depth, self.excl = 1, exclusive
+        try:
+            yield
+        finally:
+            self.depth, self.excl = 0, False
+            if fcntl is not None:
+                fcntl.flock(self.fh, fcntl.LOCK_UN)
+            elif exclusive:
+                _unlock_file(self.fh)
+
+
+_STORE_LOCKS = {}
+
+
+def _store_lock(path):
+    lk = _STORE_LOCKS.get(path)
+    if lk is None:
+        lk = _STORE_LOCKS[path] = _StoreLock(path)
+    return lk
+
+
+def _store_read(plugin_dir, sql, args=(), one=False):
+    """A query under the shared lock (fetched before it's let go)."""
+    db = store_db(plugin_dir)
+    with _store_lock(os.path.join(_store_dir(plugin_dir), STORE_FILE)).hold(False):
+        cur = db.execute(sql, args)
+        return cur.fetchone() if one else cur.fetchall()
+
+
+class StoreMoving(NotReady):
+    """The records are being moved into the database in the background: pages say how far along it is."""
+
+
+def _store_pending(plugin_dir):
+    """The JSON files waiting to be brought in: [(name, path, bytes)] - from before the database, or written by an
+    older version of the add-on since (not ones "write the records back" made and nothing has changed since)."""
+    d = _store_dir(plugin_dir)
+    try:
+        with open(os.path.join(d, STORE_EXPORTED)) as fh:
+            exported = json.load(fh)
+    except (OSError, ValueError):
+        exported = {}
+    out = []
+    for name in STORE_TABLES:
+        src = os.path.join(d, name)
+        try:
+            st = os.stat(src)
+        except OSError:
+            continue
+        if exported.get(name) == st.st_mtime_ns:
+            continue  # (made by the export and untouched: the database already has all of it)
+        out.append((name, src, st.st_size))
+    return out
+
+
+def _store_job(plugin_dir):
+    try:
+        with open(os.path.join(_store_dir(plugin_dir), STORE_MOVE_JOB)) as fh:
+            return json.load(fh)
+    except (OSError, ValueError):
+        return {}
+
+
+def _store_note(plugin_dir, **kw):
+    path = os.path.join(_store_dir(plugin_dir), STORE_MOVE_JOB)
+    with contextlib.suppress(OSError):
+        with locked_json(path) as job:
+            job.update(kw)
+
+
+def _store_files_sig(pending):
+    return [[n, os.stat(p).st_size, os.stat(p).st_mtime_ns] for n, p, _ in pending if os.path.exists(p)]
+
+
+def _store_moving(job):
+    """Whether a background move is going on now."""
+    pid = job.get("pid") or 0
+    return not job.get("done") and not job.get("error") and (
+        (pid > 0 and pid_running(pid, "--store-move")) or (pid < 0 and time.time() - job.get("started", 0) < 60))
+
+
+def _store_moving_text(job):
+    pct = round(100 * (job.get("progress") or 0))
+    took = time.time() - job.get("started", time.time())
+    left = f", about {max(1, round(took / max(job['progress'], 0.01) * (1 - job['progress']) / 60))} min left" if (job.get("progress") or 0) > 0.05 else ""
+    return (f"Moving your scan records into the add-on's database ({pct}%{left}). This happens once, after updating to "
+            f"1.13 - it carries on by itself, and this works again when it's done.")
+
+
+def _store_precheck(plugin_dir, need):
+    """Room and write access for the move, or a NotReady that says what to do."""
+    d = _store_dir(plugin_dir)
+    try:
+        free = shutil.disk_usage(d).free
+    except OSError:
+        free = None
+    if free is not None and free < need * 1.1 + 100e6:
+        raise NotReady(f"Not enough disk space to move your scan records into the add-on's database: it needs about "
+                       f"{(need * 1.1 + 100e6) / 1e9:.1f} GB free next to {d}, and there's {free / 1e9:.1f} GB. Free some "
+                       f"space there and try again (nothing was changed). See Troubleshooting in the add-on's docs.")
+    if not os.access(d, os.W_OK):
+        raise NotReady(f"The add-on can't write to its folder ({d}), so it can't make its database. Give Stash write "
+                       f"access to its plugins folder.")
+
+
+def _store_move_start(plugin_dir):
+    """Starts the background move (unless it's going already)."""
+    with locked_json(os.path.join(_store_dir(plugin_dir), STORE_MOVE_JOB)) as job:
+        if _store_moving(job):
+            return dict(job)
+        job.clear()
+        job.update(started=time.time(), progress=0.0, pid=-1, files=_store_files_sig(_store_pending(plugin_dir)))
+    proc = _spawn_self(_store_dir(plugin_dir), "--store-move")
+    _store_note(plugin_dir, pid=proc.pid)
+    log("info", "Moving the scan records into the add-on's database in the background (once, after updating).")
+    return _store_job(plugin_dir)
+
+
+def store_db(plugin_dir):
+    """The open database (one connection per process). The first time - and whenever an older version of the add-on
+    has written its JSON files since - those are brought in first: right away when they're small, in the
+    background when they're big (StoreMoving until it's done)."""
+    try:
+        import sqlite3  # noqa: PLC0415
+    except ImportError as e:  # (part of Python, but a few trimmed-down Linux Pythons leave it out)
+        raise NotReady(f"This Python ({sys.executable}) has no SQLite module ({e}), which the add-on keeps its scan records "
+                       f"in since 1.13. Install it - e.g. 'apt install libsqlite3-0 python3' on Debian/Ubuntu, or use the "
+                       f"python.org Python - or set Stash's Python under Settings → System.") from None
+    path = os.path.join(_store_dir(plugin_dir), STORE_FILE)
+    db = _STORE_DB.get(path)
+    if db is not None:
+        return db
+    pending = _store_pending(plugin_dir)
+    if pending and not _STORE_MOVER[0]:
+        job = _store_job(plugin_dir)
+        if _store_moving(job):
+            raise StoreMoving(_store_moving_text(job))
+        if job.get("error") and job.get("files") == _store_files_sig(pending):
+            # (it failed on these very files: starting again would only fail again - say why, until they change or the
+            #  task "move ... now" is run)
+            raise NotReady(f"Moving your scan records into the add-on's database stopped: {job['error']}. Nothing was lost. "
+                           f'Fix that (see Troubleshooting in the docs), then run the task "Data: move the scan records into the '
+                           f'database now".')
+        need = sum(n for _, _, n in pending)
+        _store_precheck(plugin_dir, need)
+        if need > STORE_MOVE_INLINE:
+            raise StoreMoving(_store_moving_text(_store_move_start(plugin_dir)))
+    lock = _store_lock(path)
+    moved = []  # (JSON files brought in: renamed to .before-db only once that's saved)
+    db = None
+    try:
+        with lock.hold(True):  # (opening, the tables and bringing JSON files in: nobody else in the database meanwhile)
+            db = sqlite3.connect(path, timeout=120, isolation_level=None)
+            db.execute("PRAGMA journal_mode=DELETE")
+            db.execute("PRAGMA busy_timeout=120000")
+            db.execute("PRAGMA synchronous=FULL")
+            _STORE_DB[path] = db
+            with _store_locked(path, db) as w:
+                w.execute("CREATE TABLE IF NOT EXISTS looks (key TEXT PRIMARY KEY, p TEXT, e BLOB)")
+                w.execute("CREATE TABLE IF NOT EXISTS faces (key TEXT PRIMARY KEY, p TEXT, x TEXT)")
+                w.execute("CREATE TABLE IF NOT EXISTS meta (name TEXT PRIMARY KEY, value TEXT)")
+                todo = _store_pending(plugin_dir)  # (again, under the lock: another request may have just done it)
+                total, done = sum(n for _, _, n in todo) or 1, 0
+                for name, src, size in todo:
+                    table, rows, batch = STORE_TABLES[name], 0, []
+
+                    def at_bytes(n, done=done):
+                        if _STORE_MOVER[0]:
+                            _store_note(plugin_dir, progress=round(min(0.99, (done + n) / total), 3))
+                    for kv in iter_json_object(src, on_bytes=at_bytes):  # (a piece at a time: it may not fit in memory)
+                        batch.append(kv)
+                        if len(batch) >= 5000:
+                            _store_put(w, table, batch, bump=False)
+                            rows += len(batch)
+                            batch = []
+                    _store_put(w, table, batch, bump=False)
+                    rows += len(batch)
+                    done += size
+                    moved.append((name, src, rows))
+                    w.execute("INSERT OR REPLACE INTO meta VALUES (?, ?)", (f"moved:{table}", json.dumps({"rows": rows, "at": time.time()})))
+                    _store_bump(w, table)
+    except BaseException:
+        _STORE_DB.pop(path, None)  # (one transaction: nothing was kept and the JSON files are where they were)
+        if db is not None:
+            db.close()
+        raise
+    for name, src, rows in moved:
+        with contextlib.suppress(OSError):
+            _replace(src, src + ".before-db")
+        log("info", f"{name}: {rows} item(s) moved into {STORE_FILE} (the old file is kept as {name}.before-db).")
+    if moved:
+        with contextlib.suppress(OSError):
+            os.remove(os.path.join(_store_dir(plugin_dir), STORE_EXPORTED))
+    return db
+
+
+def store_move_main(plugin_dir):
+    """Background (better_tagging_ai.py --store-move): bring the JSON files into the database, noting how far along."""
+    _STORE_MOVER[0] = True
+    _store_note(plugin_dir, pid=os.getpid(), started=_store_job(plugin_dir).get("started") or time.time(), progress=0.0)
+    print(time.strftime("%Y-%m-%d %H:%M:%S"), "moving the scan records into the database", flush=True)
+    try:
+        store_db(plugin_dir)
+        _store_note(plugin_dir, progress=1.0, done=time.time())
+        print(time.strftime("%Y-%m-%d %H:%M:%S"), "moved", flush=True)
+    except Exception as e:  # noqa: BLE001
+        _store_note(plugin_dir, error=f"{type(e).__name__}: {e}", failed=time.time())
+        print(time.strftime("%Y-%m-%d %H:%M:%S"), "moving the scan records failed:", e, flush=True)
+
+
+def iter_json_object(path, chunk=1 << 20, on_bytes=None):
+    """(key, value) for each entry of a JSON file holding one object, read a megabyte at a time - for files too
+    big to load whole (the json module reads all of it at once). on_bytes(n): how far into the file it's read."""
+    dec = json.JSONDecoder()
+    with open(path, encoding="utf-8") as fh:
+        buf, pos, eof = "", 0, False
+
+        def more():
+            nonlocal buf, pos, eof
+            got = fh.read(chunk)
+            if not got:
+                eof = True
+            buf, pos = buf[pos:] + got, 0
+            if on_bytes:
+                with contextlib.suppress(Exception):
+                    on_bytes(fh.buffer.tell() if hasattr(fh, "buffer") else 0)
+
+        def skip_ws():
+            nonlocal pos
+            while True:
+                while pos < len(buf) and buf[pos] in " \t\r\n":
+                    pos += 1
+                if pos < len(buf) or eof:
+                    return
+                more()
+
+        more()
+        skip_ws()
+        if pos >= len(buf) or buf[pos] != "{":
+            raise ValueError(f"{path}: not a JSON object")
+        pos += 1
+        while True:
+            skip_ws()
+            if pos < len(buf) and buf[pos] == "}":
+                return
+            if pos < len(buf) and buf[pos] == ",":
+                pos += 1
+                skip_ws()
+            while True:  # key, colon, value - read more until a whole entry is in the buffer
+                try:
+                    key, end = dec.raw_decode(buf, pos)
+                    while end < len(buf) and buf[end] in " \t\r\n":
+                        end += 1
+                    if end >= len(buf) or buf[end] != ":":
+                        raise ValueError("no colon yet")
+                    end += 1
+                    while end < len(buf) and buf[end] in " \t\r\n":
+                        end += 1
+                    value, end = dec.raw_decode(buf, end)
+                    after = end
+                    while after < len(buf) and buf[after] in " \t\r\n":
+                        after += 1
+                    if after >= len(buf) or buf[after] not in ",}":
+                        # (a number cut off at the end of what's read - "-1." of "-1.5e3" - reads as a shorter one:
+                        #  only a value followed by , or } is whole)
+                        raise ValueError("value may go on")
+                    break
+                except ValueError:
+                    if eof:
+                        raise
+                    more()
+            yield key, value
+            pos = end
+
+
+class store_write:  # noqa: N801  (used like locked_json: with store_write(plugin_dir) as db: ...)
+    """A write to the store: the add-on's own lock, then one SQLite transaction (all of it or none)."""
+
+    def __init__(self, plugin_dir):
+        self.plugin_dir = plugin_dir
+        self.path = os.path.join(_store_dir(plugin_dir), STORE_FILE)
+
+    def __enter__(self):
+        db = store_db(self.plugin_dir)  # (opened - and moved in - before the lock is taken)
+        self.inner = _store_locked(self.path, db)
+        return self.inner.__enter__()
+
+    def __exit__(self, *exc):
+        return self.inner.__exit__(*exc)
+
+
+class _store_locked:  # noqa: N801
+    """The add-on's lock on the database, then one transaction on `db` (committed, or rolled back on an error)."""
+
+    def __init__(self, path, db):
+        self.path, self.db = path, db
+
+    def __enter__(self):
+        self.held = _store_lock(self.path).hold(True)
+        self.held.__enter__()
+        try:
+            self.db.execute("BEGIN IMMEDIATE")
+        except BaseException:
+            self.held.__exit__(None, None, None)
+            raise
+        return self.db
+
+    def __exit__(self, kind, *rest):
+        try:
+            self.db.execute("ROLLBACK" if kind else "COMMIT")
+        finally:
+            self.held.__exit__(None, None, None)
+        return False
+
+
+def _store_bump(db, table):
+    """Counts each change to a table: what scans_sig reports for it (results worked out from it stay valid while
+    it's the same)."""
+    db.execute("INSERT INTO meta VALUES (?, '1') ON CONFLICT(name) DO UPDATE SET value = CAST(value AS INTEGER) + 1",
+               (f"ver:{table}",))
+
+
+def _store_put(db, table, items, bump=True):
+    """Writes {key: entry} rows (entry None: the row is removed)."""
+    rows, gone = [], []
+    for key, v in items:
+        if v is None:
+            gone.append((key,))
+        elif table == "looks":
+            rows.append((key, v.get("p"), base64.b64decode(v["e"]) if v.get("e") else None))
+        else:
+            rows.append((key, v.get("p"), json.dumps({k: x for k, x in v.items() if k != "p"}, separators=(",", ":"))))
+    if rows:
+        # (an update keeps its row's place, as a key kept its place in the JSON file: items are read back in that
+        #  order, and look-alike searches break exact ties by it)
+        col = "e" if table == "looks" else "x"
+        db.executemany(f"INSERT INTO {table} VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET p = excluded.p, {col} = excluded.{col}", rows)
+    if gone:
+        db.executemany(f"DELETE FROM {table} WHERE key = ?", gone)
+    if bump and (rows or gone):
+        _store_bump(db, table)
+
+
+def store_save(plugin_dir, table, items):
+    """Saves {key: entry} (entry None removes it) in one transaction."""
+    items = list(items.items() if isinstance(items, dict) else items)
+    if items:
+        with store_write(plugin_dir) as db:
+            _store_put(db, table, items)
+
+
+def store_delete(plugin_dir, table, keys):
+    store_save(plugin_dir, table, [(k, None) for k in keys])
+
+
+def store_version(plugin_dir, table):
+    row = _store_read(plugin_dir, "SELECT value FROM meta WHERE name = ?", (f"ver:{table}",), one=True)
+    return int(row[0]) if row else 0
+
+
+def store_count(plugin_dir, table, prefix=""):
+    if prefix:
+        return _store_read(plugin_dir, f"SELECT count(*) FROM {table} WHERE key >= ? AND key < ?", (prefix, prefix + "\uffff"), one=True)[0]
+    return _store_read(plugin_dir, f"SELECT count(*) FROM {table}", one=True)[0]
+
+
+def store_export_json(plugin_dir):
+    """Task "Data: write the records back as JSON files": look_items.json and face_items.json again, written a row at
+    a time, for going back to a version of the add-on from before the database (1.12 or older). Updating again later
+    brings in anything that version scanned meanwhile (and nothing twice)."""
+    d = _store_dir(plugin_dir)
+    db = store_db(plugin_dir)
+    size = os.path.getsize(os.path.join(d, STORE_FILE))
+    if shutil.disk_usage(d).free < size * 1.5 + 100e6:
+        raise NotReady(f"Not enough disk space to write the JSON files: about {(size * 1.5 + 100e6) / 1e9:.1f} GB is needed next to {d}.")
+    marks = {}
+    for name, table in STORE_TABLES.items():
+        path = os.path.join(d, name)
+        tmp, n, total = f"{path}.{os.getpid()}.tmp", 0, store_count(plugin_dir, table) or 1
+        with open(tmp, "w", encoding="utf-8") as fh:
+            fh.write("{")
+            for key, v in StoreMap(plugin_dir, table).items():
+                fh.write(("," if n else "") + json.dumps(key) + ":" + json.dumps(v, separators=(",", ":")))
+                n += 1
+                if n % 20000 == 0:
+                    progress(0.5 * (list(STORE_TABLES).index(name) + n / total))
+            fh.write("}")
+        _replace(tmp, path)
+        marks[name] = os.stat(path).st_mtime_ns
+        log("info", f"{name}: {n} item(s) written back.")
+    with open(os.path.join(d, STORE_EXPORTED), "w") as fh:
+        json.dump(marks, fh)
+    log("info", f"Done: an older version of the add-on (1.12 or before) can now be installed and will find its files. "
+                f"Keep {STORE_FILE}: when you update again, what the older version scanned meanwhile is brought in.")
+
+
+def store_checks(plugin_dir, thorough=False):
+    """The database's health, for the setup check and "Data: check the database": [_check(...)] with what to do."""
+    out, g = [], "Database"
+    d = _store_dir(plugin_dir)
+    path = os.path.join(d, STORE_FILE)
+    job, pending = _store_job(plugin_dir), _store_pending(plugin_dir)
+    backups = [n + ".before-db" for n in STORE_TABLES if os.path.exists(os.path.join(d, n + ".before-db"))]
+    if _store_moving(job):
+        out.append(_check(g, "Moving your records into the database", "warn", _store_moving_text(job),
+                          "Nothing to do: it carries on by itself. Pages that need the records wait until it's done."))
+    elif job.get("error") and pending:
+        out.append(_check(g, "Moving your records into the database", "fail", f"The last try stopped: {job['error']}",
+                          'Nothing was lost (the old files are untouched). Fix what the message says - usually disk space - then run the task '
+                          '"Data: move the scan records into the database now". Troubleshooting in the docs has more.'))
+    elif pending:
+        mb = sum(n for _, _, n in pending) / 1e6
+        out.append(_check(g, "Records waiting to be moved in", "warn",
+                          f"{', '.join(n for n, _, _ in pending)} ({mb:.0f} MB): from before the database, or written by an older version since.",
+                          'They\'re brought in by themselves the next time they\'re needed, or run "Data: move the scan records into the database now".'))
+    if not os.path.exists(path):
+        if not pending:
+            out.append(_check(g, "Database", "ok", "Not made yet: nothing has been scanned. It's made with the first scan."))
+        return out
+    try:
+        db = store_db(plugin_dir) if not pending else None
+    except Exception as e:  # noqa: BLE001
+        out.append(_check(g, "Database opens", "fail", f"{type(e).__name__}: {e}",
+                          'Run "Data: check the database" for details; see Troubleshooting in the docs.'))
+        return out
+    if db is None:
+        return out
+    size = os.path.getsize(path)
+    counts = {t: store_count(plugin_dir, t) for t in ("looks", "faces")}
+    out.append(_check(g, "Database opens", "ok", f"{path} ({size / 1e6:.0f} MB): {counts['looks']:,} picture fingerprints, "
+                                                f"{counts['faces']:,} items' faces."))
+    mode = _store_read(plugin_dir, "PRAGMA journal_mode", one=True)[0]
+    out.append(_check(g, "Safe saving", "ok" if mode == "delete" else "fail", f"journal mode: {mode}",
+                      "" if mode == "delete" else "Restart Stash; if it stays, report it - WAL mode isn't safe on a folder shared into Docker."))
+    for leftover in (path + "-wal", path + "-shm"):
+        if os.path.exists(leftover):
+            out.append(_check(g, "No WAL files", "warn", f"{os.path.basename(leftover)} is next to the database.",
+                              "Stop Stash, make sure nothing else uses the database, and start Stash again."))
+    try:
+        t0 = time.time()
+        with store_write(plugin_dir):
+            pass
+        out.append(_check(g, "Can save", "ok", f"took the lock and saved in {time.time() - t0:.2f} s."))
+    except Exception as e:  # noqa: BLE001
+        out.append(_check(g, "Can save", "fail", f"{type(e).__name__}: {e}",
+                          "Another job may be saving for a long time (a scan): try again when it's done. If it says the database "
+                          "is locked with nothing running, restart Stash."))
+    if thorough:
+        res = _store_read(plugin_dir, "PRAGMA quick_check")
+        ok = res == [("ok",)]
+        out.append(_check(g, "Database is intact", "ok" if ok else "fail", "quick_check: " + "; ".join(r[0] for r in res[:5]),
+                          "" if ok else 'Your records can be rebuilt: rename better_organizing.db (keep it, in case), then either let the '
+                          '.before-db files be brought in again (rename them back to .json) or run the scans again. See Troubleshooting.'))
+    with contextlib.suppress(OSError):
+        free = shutil.disk_usage(d).free
+        out.append(_check(g, "Room to grow", "ok" if free > max(1e9, size * 0.3) else "warn", f"{free / 1e9:.1f} GB free next to the database.",
+                          "" if free > max(1e9, size * 0.3) else "Free some disk space: scans can't save new records when the disk is full."))
+    if backups:
+        mb = sum(os.path.getsize(os.path.join(d, b)) for b in backups) / 1e6
+        out.append(_check(g, "Old files kept", "ok", f"{', '.join(backups)} ({mb:.0f} MB) - the records from before the move.",
+                          "You can delete them once the add-on has worked well for a while (they're not used)."))
+    return out
+
+
+def run_store_check(plugin_dir):
+    """Task "Data: check the database": the checks above, thoroughly, in the log."""
+    worst = "ok"
+    for c0 in store_checks(plugin_dir, thorough=True):
+        lvl = {"ok": "info", "warn": "warning", "fail": "error"}[c0["status"]]
+        log(lvl, f"{c0['title']}: {c0['detail']}" + (f" -> {c0['fix']}" if c0.get("fix") and c0["status"] != "ok" else ""))
+        worst = c0["status"] if (worst, c0["status"]) in (("ok", "warn"), ("ok", "fail"), ("warn", "fail")) else worst
+    log("info" if worst == "ok" else "warning", "The database is fine." if worst == "ok" else
+        "See the lines above for what to do (Troubleshooting in the add-on's docs has more).")
+
+
+def run_store_move(plugin_dir):
+    """Task "Data: move the scan records into the database now": in this task (no size limit), with progress - or,
+    when the background move is going, following it until it's done."""
+    job = _store_job(plugin_dir)
+    if _store_moving(job):
+        log("info", "The move is already going in the background - following it.")
+        while _store_moving(job := _store_job(plugin_dir)):
+            progress(job.get("progress") or 0)
+            time.sleep(2)
+        if job.get("error"):
+            raise NotReady(f"The move stopped: {job['error']}")
+        log("info", "Done.")
+        return
+    pending = _store_pending(plugin_dir)
+    if not pending:
+        store_db(plugin_dir)
+        log("info", "Nothing to move: your records are in the database.")
+        return
+    need = sum(n for _, _, n in pending)
+    _store_precheck(plugin_dir, need)
+    log("info", f"Moving {', '.join(n for n, _, _ in pending)} ({need / 1e6:.0f} MB) into {STORE_FILE}...")
+    _STORE_MOVER[0] = True
+    _store_note(plugin_dir, pid=os.getpid(), started=time.time(), progress=0.0, error=None, done=None,
+                files=_store_files_sig(pending))
+    stop = threading.Event()
+
+    def follow():
+        while not stop.wait(2):
+            progress(_store_job(plugin_dir).get("progress") or 0)
+    threading.Thread(target=follow, daemon=True).start()
+    try:
+        store_db(plugin_dir)
+        _store_note(plugin_dir, progress=1.0, done=time.time())
+    except Exception as e:
+        _store_note(plugin_dir, error=f"{type(e).__name__}: {e}", failed=time.time())
+        raise
+    finally:
+        stop.set()
+        _STORE_MOVER[0] = False
+    log("info", "Done: your records are in the database. The old files are kept as .before-db.")
+
+
+def _store_row(table, p, v):
+    if table == "looks":
+        return {"p": p, "e": base64.b64encode(v).decode() if v is not None else None}
+    out = json.loads(v) if v else {}
+    out["p"] = p
+    return out
+
+
+class StoreMap:
+    """A table of the store, read like the dict its JSON file was: {key: entry}. Reads go to the database (one row,
+    or all of them a page at a time); `hidden` keys look missing (FaceCache's skipped items). Changes go through
+    store_save / store_delete, not through this."""
+
+    PAGE = 5000
+
+    def __init__(self, plugin_dir, table, hidden=None):
+        self.plugin_dir, self.table, self.hidden = plugin_dir, table, set(hidden or ())
+        self.db = store_db(plugin_dir)
+        self.lock = _store_lock(os.path.join(_store_dir(plugin_dir), STORE_FILE))
+
+    def _q(self, sql, args=(), one=False):
+        with self.lock.hold(False):  # (see _StoreLock)
+            cur = self.db.execute(sql, args)
+            return cur.fetchone() if one else cur.fetchall()
+
+    def get(self, key, default=None):
+        if key in self.hidden:
+            return default
+        row = self._q(f"SELECT p, {'e' if self.table == 'looks' else 'x'} FROM {self.table} WHERE key = ?", (key,), one=True)
+        return _store_row(self.table, *row) if row else default
+
+    def __getitem__(self, key):
+        v = self.get(key, _MISSING)
+        if v is _MISSING:
+            raise KeyError(key)
+        return v
+
+    def __contains__(self, key):
+        return key not in self.hidden and self._q(f"SELECT 1 FROM {self.table} WHERE key = ?", (key,), one=True) is not None
+
+    def __len__(self):
+        n = self._q(f"SELECT count(*) FROM {self.table}", one=True)[0]
+        return n - len(self._raw_keys(self.hidden)) if self.hidden else n
+
+    def _raw_keys(self, among):
+        among = list(among)
+        out = set()
+        for at in range(0, len(among), 900):
+            part = among[at:at + 900]
+            out |= {r[0] for r in self._q(f"SELECT key FROM {self.table} WHERE key IN ({','.join('?' * len(part))})", part)}
+        return out
+
+    def items(self):
+        """Every entry, in the order they were first saved (as the JSON file kept them), a page at a time."""
+        col = "e" if self.table == "looks" else "x"
+        last = 0
+        while True:
+            rows = self._q(f"SELECT rowid, key, p, {col} FROM {self.table} WHERE rowid > ? ORDER BY rowid LIMIT ?",
+                           (last, self.PAGE))
+            for _, key, p, v in rows:
+                if key not in self.hidden:
+                    yield key, _store_row(self.table, p, v)
+            if len(rows) < self.PAGE:
+                return
+            last = rows[-1][0]
+
+    def keys(self):
+        last = 0
+        while True:
+            rows = self._q(f"SELECT rowid, key FROM {self.table} WHERE rowid > ? ORDER BY rowid LIMIT ?",
+                           (last, self.PAGE * 4))
+            for _, key in rows:
+                if key not in self.hidden:
+                    yield key
+            if len(rows) < self.PAGE * 4:
+                return
+            last = rows[-1][0]
+
+    __iter__ = keys
+
+    def __bool__(self):
+        return self._q(f"SELECT 1 FROM {self.table} LIMIT 1", one=True) is not None
+
+    def values(self):
+        return (v for _, v in self.items())
+
+    def pop(self, key, default=None):
+        """Hides the key for this reader only (the row stays: see store_delete)."""
+        v = self.get(key, default)
+        self.hidden.add(key)
+        return v
+
+
+_MISSING = object()
+
+
 class LookCache:
     """look_items.json: each item's picture fingerprint (or None when there
     was nothing to look at), merged back in batches."""
 
     def __init__(self, plugin_dir):
-        self.path = os.path.join(plugin_dir, "look_items.json")
-        try:
-            with open(self.path) as f:
-                self.data = json.load(f)
-        except (OSError, ValueError):
-            self.data = {}
+        self.plugin_dir = plugin_dir
+        self.data = StoreMap(plugin_dir, "looks")  # (better_organizing.db: read a row at a time, not the whole file)
         self.new = {}
         self.save_every = 50  # new fingerprints between saves (None: only when save() is called)
 
@@ -6735,9 +8903,7 @@ class LookCache:
     def save(self):
         if not self.new:
             return
-        with locked_json(self.path) as data:
-            data.update(self.new)
-            self.data = dict(data)
+        store_save(self.plugin_dir, "looks", self.new)
         self.new = {}
 
 
@@ -6788,6 +8954,8 @@ def removed_tags(kind, item_id, have=()):
     out = {str(t) for t in _removed_file("tag_review_not.json").get(key, [])}
     have = {str(t) for t in have}
     out |= {str(t) for t in _removed_file("machine_tags.json").get(key, [])} - have
+    # (tags you took off yourself, noticed by Healthy tags' snapshots: never put back)
+    out |= {str(t) for t in ((_removed_file(TAG_WATCH).get("gone") or {}).get(key) or {})}
     return out
 
 
@@ -6803,8 +8971,19 @@ def record_machine_tags(plugin_dir, kind, item_id, tag_ids):
             rec[key] = sorted(set(rec.get(key, [])) | {str(t) for t in tag_ids}, key=int)
 
 
+_ITEM_TAGS_ONCE = {}  # (while Healthy tags is worked out: every tagged item listed once, not three times)
+
+
 def all_item_tags(stash):
     """{"scene:ID" / "image:ID": {tag ids}} for every item with tags."""
+    if "on" in _ITEM_TAGS_ONCE:
+        if "got" not in _ITEM_TAGS_ONCE:
+            _ITEM_TAGS_ONCE["got"] = _all_item_tags(stash)
+        return {k: set(v) for k, v in _ITEM_TAGS_ONCE["got"].items()}
+    return _all_item_tags(stash)
+
+
+def _all_item_tags(stash):
     out = {}
     for kind, (query, field, _, _) in ITEM_KINDS.items():
         for items in iter_pages(stash, query, field, "tags { id }", {"tag_count": {"value": 0, "modifier": "GREATER_THAN"}}, 5000):
@@ -6834,6 +9013,302 @@ def rejected_tags(item_tags, machine):
     return {t: (n, kept[t]) for t, n in added.items() if n >= REJECT_MIN and kept[t] < n * REJECT_KEPT}
 
 
+# Parent tags: an item tagged with a child tag (Standing Blowjob) teaches its
+# parents too (Blowjob), so a parent with few pictures of its own gets its
+# children's - and a parent is never suggested for an item whose child tag
+# already says it. Setting "Tags: child tags don't teach their parent tags".
+_ANCESTORS = None
+
+
+def tag_ancestors(stash):
+    """{tag id: set of all its parent tags, up the tree} (once per run)."""
+    global _ANCESTORS
+    if _ANCESTORS is None:
+        tags = stash.call("{ findTags(filter: {per_page: -1}) { tags { id parents { id } } } }")["findTags"]["tags"]
+        par = {t["id"]: [p["id"] for p in t.get("parents") or []] for t in tags}
+        out = {}
+        for t in par:
+            seen, todo = set(), list(par[t])
+            while todo:
+                x = todo.pop()
+                if x not in seen and x != t:
+                    seen.add(x)
+                    todo += par.get(x, [])
+            out[t] = seen
+        _ANCESTORS = out
+    return _ANCESTORS
+
+
+def implied_tags(have):
+    """The parent tags an item's tags already say (needs tag_ancestors loaded)."""
+    out = set()
+    for t in have or ():
+        out |= (_ANCESTORS or {}).get(str(t), set())
+    return out
+
+
+# Per-tag bars: how sure the look-alikes must be before a task adds a tag.
+# One bar (50%) for every tag was right for some (Outdoor 90% right) and
+# wrong for others (Bondage 27%); a bar per tag, learned from your library so
+# each tag is right about as often as "Tags: how often look-alike tags should
+# be right" asks, took the look-alike tags from 46% to 59% right with as many
+# found (tested 2026-12-14). Learned by "Tags: learn each tag's bar"; a tag
+# without enough data keeps 50%. Review shows a suggestion from the lower of
+# its bar and 50%.
+LOOK_BARS = "look_bars.json"
+BAR_MIN, BAR_MAX = 0.25, 0.9
+BAR_MIN_ADDED = 5      # a bar needs at least this many suggestions to judge by
+
+
+STRICT_BAR = 0.85  # "Tags: only suggest these when very sure"
+_STRICT_IDS = set()  # (set by LookIndex from the setting)
+
+
+def look_bar(t):
+    bar = (_removed_file(LOOK_BARS).get("bars") or {}).get(str(t), LOOK_SURE)
+    return max(bar, STRICT_BAR) if str(t) in _STRICT_IDS else bar
+
+
+class _NotSuggested(dict):
+    """Tags the look-alikes don't add or suggest: the ones you mostly removed again ({tag: (added, kept)}, listed in the
+    log), and - also counted by `in` - umbrella tags whose child tags say it ("Tags: don't suggest these themselves")."""
+    extra = frozenset()
+
+    def __contains__(self, t):
+        return dict.__contains__(self, t) or t in self.extra
+
+
+def no_suggest_ids(stash, cfg):
+    """{tag id} for "Tags: don't suggest these themselves" (umbrella tags) and {tag id} for "only suggest these when
+    very sure" - by name."""
+    want_p, want_s = set(cfg["ai"].get("parent_only") or []), set(cfg["ai"].get("strict") or [])
+    if not want_p and not want_s:
+        return set(), set()
+    memo = (tuple(sorted(want_p)), tuple(sorted(want_s)))
+    if _NO_SUGGEST_MEMO.get("k") == memo and time.time() - _NO_SUGGEST_MEMO.get("at", 0) < 60:
+        return _NO_SUGGEST_MEMO["v"]
+    p, s0 = set(), set()
+    for t in stash.call("{ findTags(filter: {per_page: -1}) { tags { id name } } }")["findTags"]["tags"]:
+        low = t["name"].strip().lower()
+        if low in want_p:
+            p.add(t["id"])
+        if low in want_s:
+            s0.add(t["id"])
+    _NO_SUGGEST_MEMO.update(k=memo, at=time.time(), v=(p, s0))
+    return p, s0
+
+
+_NO_SUGGEST_MEMO = {}
+
+
+# What else says a tag fits, besides the look (tested 2026-12-15, leave-one-out on
+# 4,000 tagged items, gallery-mates hidden from the look-alikes): the share of
+# the item's performer's other items that have it, the share of its gallery's
+# other pictures, and how often it goes with the tags the item has (Bondage ->
+# BDSM). Combined with the look-alikes (1 - (1-look)(1-performer)(1-gallery)
+# (1-together)), the share of your tags found at 65% right went from 45% to 75%
+# (at 75% right: 37% -> 70%). Setting "Tags: don't use performers, galleries
+# and tags that go together".
+CONTEXT_MIN_ITEMS = 3    # a performer / gallery needs this many other items you've tagged
+CONTEXT_MIN_PAIR = 5     # a tag needs this many items to say what goes with it
+CONTEXT_MIN_SHARE = 0.1  # (smaller shares are left out: they say nothing)
+
+
+def _pct_or_off(v, default):
+    """A % setting where 0 turns the thing off: a fraction, 0.0 for off, the default when empty."""
+    try:
+        if str(v).strip() == "" or v is None:
+            return default / 100
+        return max(0.0, min(1.0, float(v) / 100))
+    except (TypeError, ValueError):
+        return default / 100
+
+
+def _ctx_look_min(v):
+    """The setting "Tags: performer and together need this much from the look-alikes (%)": 0-100 as a
+    fraction, empty: CONTEXT_LOOK_MIN."""
+    try:
+        return max(0.0, min(1.0, float(v) / 100)) if str(v).strip() != "" else CONTEXT_LOOK_MIN
+    except (TypeError, ValueError):
+        return CONTEXT_LOOK_MIN
+
+
+def _pct_weight(v, default=1.0):
+    """A weight setting in % (100 = as tested; 0 = left out) as a factor."""
+    try:
+        n = float(v)
+        return max(0.0, min(3.0, n / 100)) if str(v).strip() != "" else default
+    except (TypeError, ValueError):
+        return default
+
+
+NEED_FROM_ALL = ("p", "g", "s")
+
+
+def need_rules(cfg):
+    """{tag name (lower case): who counts ("p" / "g" / "s")} from the three "only suggest these when ..." settings
+    (a tag in more than one: any of them)."""
+    out = defaultdict(set)
+    frm = tuple(cfg["ai"].get("need_from") or NEED_FROM_ALL)
+    for n in cfg["ai"].get("need_context") or []:
+        out[n].update(frm)
+    for n in cfg["ai"].get("need_perf") or []:
+        out[n].add("p")
+    for n in cfg["ai"].get("need_gal") or []:
+        out[n].add("g")
+    return {n: tuple(sorted(v)) for n, v in out.items()}
+
+
+def _need_from(v):
+    """The setting "Tags: ... count the tag on the item's" (performer, gallery, studio - any of them, by commas)
+    as a tuple of "p" / "g" / "s"; empty or unreadable: all three."""
+    got = []
+    for w in str(v or "").lower().replace("/", ",").replace("+", ",").replace(" and ", ",").split(","):
+        w = w.strip()
+        k = "p" if w.startswith("perf") else "g" if w.startswith("gal") else "s" if w.startswith("stud") else None
+        if k and k not in got:
+            got.append(k)
+    return tuple(k for k in NEED_FROM_ALL if k in got) or NEED_FROM_ALL
+
+
+# The performer's and "tags that go together" signals count only when the look-alikes back the tag a little
+# (tested 2026-12-15 on 4,000 items: tags carried by them alone, with look-alikes under 10%, were right 41% and
+# 29% of the time - a performer's usual tags, Bondage -> BDSM - while the gallery's were right 96%. Needing 10%
+# from the look-alikes left 835 such picks, 96% right, for 1-3 points fewer of your tags found.)
+# Setting "Tags: performer and together need this much from the look-alikes (%)"; 0 turns it off.
+CONTEXT_LOOK_MIN = 0.10
+
+
+def blend(look, ctx, w=(1.0, 1.0, 1.0, 1.0, 0.0)):
+    """The look-alikes' score and the context's (performer, gallery, together, studio) in one 0-1 score. w: the
+    settings "Tags: weight of ..." (each signal is multiplied by its weight, at most 1), and as a 6th value
+    the look-alike score the performer and together signals need (CONTEXT_LOOK_MIN)."""
+    ctx = tuple(ctx or (0, 0, 0, None))
+    p, g, c = ctx[:3]
+    st = ctx[4] if len(ctx) > 4 else 0.0
+    if len(w) > 5 and (look or 0) < w[5]:
+        p = c = 0.0
+    out = 1.0
+    for v, wt in zip(((look or 0), p, g, c, st), (tuple(w) + (0.0,) * 5)[:5]):
+        out *= 1 - min(1.0, v * wt)
+    return 1 - out
+
+
+class TagContext:
+    """Performers, galleries and tags that go together - for every item, once per run."""
+
+    def __init__(self, stash, cfg, rows):
+        self.learned = {r[0]: r[2] for r in rows}
+        self.perf_of, self.gal_of, self.studio_of = {}, {}, {}
+        for kind, q, f in (("scene", "findScenes", "scenes"), ("image", "findImages", "images")):
+            for x in find_all(stash, q, f, "performers { id } galleries { id } studio { id }"):
+                k = f"{kind}:{x['id']}"
+                self.perf_of[k] = [p["id"] for p in x.get("performers") or []]
+                self.gal_of[k] = [g["id"] for g in x.get("galleries") or []]
+                self.studio_of[k] = (x.get("studio") or {}).get("id")
+        self.perf_cnt, self.perf_n = defaultdict(Counter), Counter()
+        self.gal_cnt, self.gal_n = defaultdict(Counter), Counter()
+        self.stu_cnt, self.stu_n = defaultdict(Counter), Counter()
+        self.tc, self.pair = Counter(), defaultdict(Counter)
+        for k, ts in self.learned.items():
+            if self.studio_of.get(k):
+                self.stu_cnt[self.studio_of[k]].update(ts)
+                self.stu_n[self.studio_of[k]] += 1
+            for p in self.perf_of.get(k, []):
+                self.perf_cnt[p].update(ts)
+                self.perf_n[p] += 1
+            for g in self.gal_of.get(k, []):
+                self.gal_cnt[g].update(ts)
+                self.gal_n[g] += 1
+            self.tc.update(ts)
+            for a in ts:
+                for b in ts:
+                    if a != b:
+                        self.pair[a][b] += 1
+        # "Tags: only suggest these when a performer, gallery or studio has it" (e.g. Celeb) - counting only the
+        # owners chosen in "... count the tag on the item's"
+        self.need = set()
+        self.need_of = {}  # tag id -> who counts for it ("p" / "g" / "s")
+        self.owner_tags = {}
+        rules = need_rules(cfg)
+        if rules:
+            self.need_of = {t["id"]: rules[t["name"].strip().lower()]
+                            for t in stash.call("{ findTags(filter: {per_page: -1}) { tags { id name } } }")["findTags"]["tags"]
+                            if t["name"].strip().lower() in rules}
+            self.need = set(self.need_of)
+            wanted = {pre for v in self.need_of.values() for pre in v}
+            for q, f, pre in (("findPerformers", "performers", "p"), ("findGalleries", "galleries", "g"), ("findStudios", "studios", "s")):
+                if pre not in wanted:
+                    continue
+                for x in find_all(stash, q, f, "tags { id }"):
+                    got = {t["id"] for t in x.get("tags") or []} & self.need
+                    if got:
+                        self.owner_tags[f"{pre}:{x['id']}"] = got
+
+    def scores(self, key, have):
+        """{tag: (performer share, gallery share, together, the tag it goes with)} - the item itself left out."""
+        own = self.learned.get(key, frozenset())
+        out = {}
+
+        def put(t, i, v, why=None):
+            if v < CONTEXT_MIN_SHARE:
+                return
+            cur = list(out.get(t, (0.0, 0.0, 0.0, None, 0.0)))
+            if v > cur[i]:
+                cur[i] = v
+                if i == 2:
+                    cur[3] = why
+            out[t] = tuple(cur)
+        for i, (of, cnt, num) in enumerate(((self.perf_of, self.perf_cnt, self.perf_n), (self.gal_of, self.gal_cnt, self.gal_n))):
+            for o in of.get(key, []):
+                n = num[o] - (1 if own else 0)
+                if n < CONTEXT_MIN_ITEMS:
+                    continue
+                for t, c in cnt[o].items():
+                    put(t, i, (c - (t in own)) / n)
+        so = self.studio_of.get(key)
+        if so and self.stu_n[so] - (1 if own else 0) >= CONTEXT_MIN_ITEMS:
+            n = self.stu_n[so] - (1 if own else 0)
+            for t, c in self.stu_cnt[so].items():
+                put(t, 4, (c - (t in own)) / n)
+        for s_ in have or ():
+            base = self.tc[s_] - (s_ in own)
+            if base < CONTEXT_MIN_PAIR:
+                continue
+            for t, c in self.pair[s_].items():
+                put(t, 2, (c - (s_ in own and t in own)) / base, s_)
+        return out
+
+    def allowed(self, key, t):
+        if t not in self.need:
+            return True
+        frm = self.need_of.get(t, NEED_FROM_ALL)
+        owners = ([f"p:{p}" for p in self.perf_of.get(key, [])] if "p" in frm else []) \
+            + ([f"g:{g}" for g in self.gal_of.get(key, [])] if "g" in frm else [])
+        if self.studio_of.get(key) and "s" in frm:
+            owners.append(f"s:{self.studio_of[key]}")
+        return any(t in self.owner_tags.get(o, ()) for o in owners)
+
+
+def need_context_ok(stash, cfg, kind, item_id, tag_ids):
+    """For one item outside a LookIndex: the tags allowed by "only suggest these when a performer, gallery or
+    studio has it"."""
+    rules = need_rules(cfg)
+    if not rules:
+        return list(tag_ids)
+    q, f = ("findScenes", "scenes") if kind == "scene" else ("findImages", "images")
+    x = (find_by_ids(stash, q, f, [str(item_id)], "id tags { id } performers { tags { name } } galleries { tags { name } } studio { tags { name } }") or [{}])[0]
+    has = {"p": {t["name"].strip().lower() for o in x.get("performers") or [] for t in o.get("tags") or []},
+           "g": {t["name"].strip().lower() for o in x.get("galleries") or [] for t in o.get("tags") or []},
+           "s": {t["name"].strip().lower() for t in (x.get("studio") or {}).get("tags") or []}}
+    names = {t["id"]: t["name"].strip().lower() for t in find_by_ids(stash, "findTags", "tags", [str(t) for t in tag_ids], "id name")}
+
+    def ok(t):
+        n = names.get(str(t), "")
+        return n not in rules or any(n in has[pre] for pre in rules[n])
+    return [t for t in tag_ids if ok(t)]
+
+
 class LookIndex:
     """Everything needed to guess tags from look-alikes, loaded once per run."""
 
@@ -6848,13 +9323,18 @@ class LookIndex:
                 machine = json.load(f)
         except (OSError, ValueError):
             machine = {}
-        self.rejected = rejected_tags(tags, machine)
+        self.rejected = _NotSuggested(rejected_tags(tags, machine))
+        self.rejected.extra, strict = no_suggest_ids(stash, cfg)
+        _STRICT_IDS.clear()
+        _STRICT_IDS.update(strict)
         # an organized item has been looked over: the AI's tags still on it
         # count as yours
         reviewed = organized_keys(stash)
         self.names = {t["id"]: t["name"] for t in stash.call("{ findTags(filter: {per_page: -1}) { tags { id name } } }")["findTags"]["tags"]
                       if t["id"] not in excluded}
         self.skip = tag_skip_keys(stash, cfg)  # ("Tags: skip items with these tags")
+        child_teach = cfg["ai"].get("child_teach", True)
+        tag_ancestors(stash)  # (implied_tags below, and look_picks)
         self.rows = []  # (key, fingerprint, tags you gave it)
         for key, ent in self.cache.data.items():
             if key in self.skip:
@@ -6862,8 +9342,17 @@ class LookIndex:
             t = tags.get(key)
             if t and ent.get("e"):
                 t = t - set(excluded) - (set() if key in reviewed else set(machine.get(key, [])))
+                if t and child_teach:
+                    t = (t | implied_tags(t)) - set(excluded)
                 if t:
                     self.rows.append((key, _ints(ent["e"]), frozenset(t)))
+        self.item_tags = tags
+        self.why = {}
+        self.ctx = None
+        if cfg["ai"].get("context", True) or need_rules(cfg):
+            with contextlib.suppress(Exception):
+                self.ctx = TagContext(stash, cfg, self.rows)
+        self.use_ctx = bool(self.ctx) and cfg["ai"].get("context", True)
 
     def ready(self):
         return len(self.rows) >= LOOK_MIN_ITEMS
@@ -6885,11 +9374,31 @@ class LookIndex:
                 out[t] += w
         return {t: s / total for t, s in out.items() if t not in self.rejected}
 
+    def blended(self, key, look, have):
+        """Look-alike scores with the item's context (performers, gallery, tags that go together) and the
+        "only suggest these when..." rule. {tag: score}; also self.why[(key, tag)] for Review's cards."""
+        out = dict(look or {})
+        if self.use_ctx:
+            ctx = self.ctx.scores(key, have)
+            for t in set(out) | set(ctx):
+                if t in self.names and t not in self.rejected:
+                    out[t] = blend(out.get(t, 0.0), ctx.get(t), self.cfg["ai"].get("weights", (1.0, 1.0, 1.0, 1.0, 0.0)))
+                    if t in ctx:
+                        self.why[(key, t)] = ctx[t]
+        if self.ctx and self.ctx.need:
+            out = {t: v for t, v in out.items() if self.ctx.allowed(key, t)}
+        return out
+
     def for_item(self, stash, kind, item, compute=True):
         if f"{kind}:{item['id']}" in self.skip:
             return None  # (no look-alike opinion, so the AI's own picks stand - combine_picks; {} would drop them all)
         vec = self.cache.vector(stash, self.cfg, kind, item, compute=compute)
         out = self.scores(vec, skip=f"{kind}:{item['id']}") if vec else None
+        if self.ctx:
+            key = f"{kind}:{item['id']}"
+            have = {t["id"] for t in item.get("tags") or []} if "tags" in item else self.item_tags.get(key, set())
+            b = self.blended(key, out, have)
+            out = b if (out is not None or b) else None
         if kind == "scene":
             # what its markers look like (each marker: a part of the scene):
             # a tag they're sure of in 2+ markers counts in full; in only one,
@@ -6993,9 +9502,175 @@ def run_look_scan(stash, plugin_dir):
         "tasks and the edit page.")
 
 
+def run_tag_bars(stash, plugin_dir, preview=False):
+    """Task: learn each tag's bar from your library. Every tagged, fingerprinted
+    item is scored from its closest look-alikes as if it had no tags (its own
+    gallery's pictures left out, so a set can't vouch for itself); for each tag,
+    the lowest bar where its suggestions were right as often as the setting
+    asks becomes its bar. Saved to look_bars.json."""
+    cfg = settings(stash, plugin_dir)
+    _, excluded = tag_lookup(stash, cfg, plugin_dir)
+    looks = load_look_index(stash, cfg, plugin_dir, excluded)
+    if not looks or not looks.ready():
+        return
+    aim = cfg["ai"]["look_aim"]
+    rows = looks.rows
+    keys = [r[0] for r in rows]
+    gal_of = {f"image:{x['id']}": x["galleries"][0]["id"] for x in
+              find_all(stash, "findImages", "images", "galleries { id }", {"galleries": {"modifier": "NOT_NULL"}}) if x.get("galleries")}
+    # your No answers in Review count too: a suggestion you turned down was wrong
+    try:
+        with open(os.path.join(plugin_dir, "tag_review_not.json")) as f:
+            said_no = {k: set(ts) for k, ts in json.load(f).items() if (looks.cache.data.get(k) or {}).get("e") and k not in looks.skip}
+    except (OSError, ValueError):
+        said_no = {}
+    at = {k: i for i, k in enumerate(keys)}
+    extra = [k for k in said_no if k not in at]
+    log("info", f"Learning each tag's bar from {len(rows)} tagged item(s) and {sum(len(v) for v in said_no.values())} No "
+        f"answer(s), aiming at {round(aim * 100)}% right...")
+    nn = look_knn(cfg, [looks.cache.data[k]["e"] for k in keys + extra], list(range(len(rows))), LOOK_K + 30,
+                  lambda f: progress(0.9 * f))
+    per_tag = defaultdict(list)  # tag -> [(score, right)]
+    for i, near in enumerate(nn):
+        key = (keys + extra)[i]
+        if i >= len(rows):  # (an item you said No to that teaches nothing: only its No's count)
+            g = gal_of.get(key)
+            near = [(j, d) for j, d in near if g is None or gal_of.get(keys[j]) != g][:LOOK_K]
+            if not near:
+                continue
+            top = near[0][1] / 16129
+            out, total = defaultdict(float), 0.0
+            for j, dot in near:
+                w = math.exp((dot / 16129 - top) / LOOK_TEMP)
+                total += w
+                for t in rows[j][2]:
+                    out[t] += w
+            sc_all = {t: v / total for t, v in out.items()}
+            if looks.ctx:
+                sc_all = looks.blended(key, sc_all, looks.item_tags.get(key, set()))
+            for t in said_no.get(key, ()):
+                if sc_all.get(t, 0) >= BAR_MIN - 0.05:
+                    per_tag[t].append((sc_all[t], False))
+            continue
+        g = gal_of.get(keys[i])
+        near = [(j, d) for j, d in near if j != i and (g is None or gal_of.get(keys[j]) != g)][:LOOK_K]
+        if not near:
+            continue
+        top = near[0][1] / 16129
+        out, total = defaultdict(float), 0.0
+        for j, dot in near:
+            w = math.exp((dot / 16129 - top) / LOOK_TEMP)
+            total += w
+            for t in rows[j][2]:
+                out[t] += w
+        nos_here = said_no.get(keys[i], set())
+        sc_all = {t: v / total for t, v in out.items()}
+        if looks.ctx:  # (with the item's performers, gallery and other tags - itself left out)
+            sc_all = looks.blended(keys[i], sc_all, rows[i][2])
+        for t, sc in sc_all.items():
+            if sc >= BAR_MIN - 0.05 and t not in looks.rejected:
+                per_tag[t].append((sc, t in rows[i][2] and t not in nos_here))
+    bars, stats = {}, {}
+    for t, lst in per_tag.items():
+        lst.sort(key=lambda x: -x[0])
+        right, best = 0, None
+        for n, (sc, ok) in enumerate(lst, 1):
+            right += ok
+            if n >= BAR_MIN_ADDED and right / n >= aim:
+                best = sc  # (the lowest bar so far where everything above it is right often enough)
+        if best is not None:
+            bars[t] = round(min(max(best, BAR_MIN), BAR_MAX), 3)
+        elif len(lst) >= BAR_MIN_ADDED * 2:
+            bars[t] = BAR_MAX  # never right often enough: only when the look-alikes are nearly unanimous
+        if t in bars:
+            above = [ok for sc, ok in lst if sc >= bars[t]]
+            stats[t] = [len(above), sum(above)]
+    progress(1)
+    lower = sum(1 for b in bars.values() if b < LOOK_SURE)
+    higher = sum(1 for b in bars.values() if b > LOOK_SURE)
+    names = looks.names
+    ex = sorted(bars.items(), key=lambda x: x[1])
+    log("info", f"{'Preview: ' if preview else ''}{len(bars)} tag(s) got a bar of their own: {lower} lower than 50% "
+        f"(suggested more), {higher} higher (added only when surer); the rest keep 50%. "
+        f"Lowest: {', '.join(f'{names.get(t, t)} {round(b * 100)}%' for t, b in ex[:5])}. "
+        f"Highest: {', '.join(f'{names.get(t, t)} {round(b * 100)}%' for t, b in ex[::-1][:5])}.")
+    if preview:
+        return {"bars": bars, "stats": stats}
+    with locked_json(os.path.join(_ai_data_dir(), LOOK_BARS)) as d:
+        d.clear()
+        d.update(at=int(time.time()), aim=aim, bars=bars, stats=stats, weights=list(cfg["ai"].get("weights", (1, 1, 1, 1, 0))),
+                 context=bool(cfg["ai"].get("context", True)), nos=_count_nos(plugin_dir))
+    with contextlib.suppress(OSError):
+        os.remove(os.path.join(plugin_dir, "tag_review_cache.json"))  # (Review's suggestions use the new bars)
+    return {"bars": bars, "stats": stats}
+
+
+def run_weights_test(stash, plugin_dir, sample=4000):
+    """Task (no changes): how many of your tags the suggestions find at a set accuracy, with your weights and
+    with others - leave-one-out on your tagged items (each item's own gallery hidden from its look-alikes,
+    each tag hidden from "tags that go together")."""
+    import random  # noqa: PLC0415
+    cfg = settings(stash, plugin_dir)
+    _, excluded = tag_lookup(stash, cfg, plugin_dir)
+    looks = load_look_index(stash, cfg, plugin_dir, excluded)
+    if not looks or not looks.ready() or not looks.ctx:
+        return
+    rows = looks.rows
+    keys = [r[0] for r in rows]
+    gal_of = {k: (looks.ctx.gal_of.get(k) or [None])[0] for k in keys}
+    log("info", f"Testing tag weights on {min(sample, len(rows))} of your {len(rows)} tagged item(s)...")
+    random.seed(1)
+    test = sorted(random.sample(range(len(rows)), min(sample, len(rows))))
+    nn = look_knn(cfg, [looks.cache.data[keys[i]]["e"] for i in test] + [looks.cache.data[k]["e"] for k in keys],
+                  list(range(len(test), len(test) + len(rows))), LOOK_K + 30, lambda f: progress(0.8 * f))[:len(test)]
+    cands = []  # (look, perf, gallery, together, right)
+    for i, near in zip(test, nn):
+        g = gal_of.get(keys[i])
+        near = [(j - len(test), d) for j, d in near if j - len(test) != i and (g is None or gal_of.get(keys[j - len(test)]) != g)][:LOOK_K]
+        if not near:
+            continue
+        top = near[0][1] / 16129
+        out, total = defaultdict(float), 0.0
+        for j, dot in near:
+            wt = math.exp((dot / 16129 - top) / LOOK_TEMP)
+            total += wt
+            for t in rows[j][2]:
+                out[t] += wt
+        ctx = looks.ctx.scores(keys[i], rows[i][2])
+        for t in set(out) | set(ctx):
+            cx = tuple(ctx.get(t) or (0, 0, 0, None, 0.0))
+            cands.append((out.get(t, 0) / total, cx[0], cx[1], cx[2], t in rows[i][2], cx[4] if len(cx) > 4 else 0.0))
+    total_right = sum(x[4] for x in cands) or 1
+
+    def found(w):
+        xs = sorted(((blend(x[0], x[1:4] + (None, x[5]), w), x[4]) for x in cands), key=lambda z: -z[0])
+        res = []
+        for aim in (0.55, 0.65, 0.75):
+            right = n = best = 0
+            for _, ok in xs:
+                n += 1
+                right += ok
+                if n >= 50 and right / n >= aim:
+                    best = right
+            res.append(f"{round(100 * best / total_right)}%")
+        return " / ".join(res)
+    mine = tuple(cfg["ai"].get("weights", (1, 1, 1, 1, 0, CONTEXT_LOOK_MIN)))
+    gate = mine[5] if len(mine) > 5 else CONTEXT_LOOK_MIN
+    log("info", "Share of your tags found when suggestions are right 55% / 65% / 75% of the time:")
+    for label, w in (("your settings: weights " + ", ".join(f"{round(x * 100)}" for x in mine[:5]) + f", performer/together need {round(gate * 100)}%", mine),
+                     ("all 100, studio 0 (as tested)", (1, 1, 1, 1, 0, CONTEXT_LOOK_MIN)),
+                     ("performer/together without the look-alikes' backing", (1, 1, 1, 1, 0, 0.0)),
+                     ("look-alikes only", (1, 0, 0, 0, 0)), ("look-alikes 150", (1.5, 1, 1, 1, 0, gate)), ("performer 150", (1, 1.5, 1, 1, 0, gate)),
+                     ("gallery 50", (1, 1, 0.5, 1, 0, gate)), ("tags that go together 150", (1, 1, 1, 1.5, 0, gate)), ("studio 50", (1, 1, 1, 1, 0.5, gate)),
+                     ("studio 100", (1, 1, 1, 1, 1, gate))):
+        log("info", f"  {label}: {found(w)}")
+    progress(1)
+
+
 def look_picks(scores, have, names_by_id, limit):
     """Tags the look-alikes are sure of that the item doesn't have."""
-    picks = sorted(((s, t) for t, s in scores.items() if s >= LOOK_SURE and t not in have and t in names_by_id),
+    have = set(have) | implied_tags(have)  # (a parent the item's child tag already says)
+    picks = sorted(((s, t) for t, s in scores.items() if s >= look_bar(t) and t not in have and t in names_by_id),
                    reverse=True)
     return [t for _, t in picks[:limit]]
 
@@ -7089,7 +9764,7 @@ def run_look_suggest(stash, plugin_dir, kind, item_id):
     # sees what's shown: look-alike guesses for them are left out
     best = sorted(((s, t) for t, s in scores.items()
                    if s >= cut and t in names and names[t].strip().lower() not in BODY_TAG_NAMES), reverse=True)
-    return [{"id": t, "name": names[t], "score": round(s, 2), "sure": s >= LOOK_SURE} for s, t in best[:12]]
+    return [{"id": t, "name": names[t], "score": round(s, 2), "sure": s >= look_bar(t)} for s, t in best[:12]]
 
 
 
@@ -7587,6 +10262,9 @@ def run_body_looks(stash, plugin_dir, preview=False):
         if near:
             near_new[f"image:{it['id']}"] = near
             nears += 1
+        if worn and cfg["ai"].get("parent_only"):
+            umbrella = no_suggest_ids(stash, cfg)[0]
+            worn = [x for x in worn if x[0] not in umbrella]
         if not worn:
             continue
         tagged += 1
@@ -7687,6 +10365,9 @@ def body_item(stash, cfg, body, kind, item, apply, plugin_dir=None, rejected=(),
                 nd[key] = [[t, why] for t, why in near]
             else:
                 nd.pop(key, None)
+    if apply and picks and cfg["ai"].get("parent_only"):
+        umbrella = no_suggest_ids(stash, cfg)[0]
+        picks = [x for x in picks if x[0] not in umbrella]
     if apply and picks:
         stash.call(f"mutation($i: {'BulkSceneUpdateInput' if kind == 'scene' else 'BulkImageUpdateInput'}!) "
                    f"{{ {'bulkSceneUpdate' if kind == 'scene' else 'bulkImageUpdate'}(input: $i) {{ id }} }}",
@@ -8124,6 +10805,9 @@ def run_job_list(stash, plugin_dir, which="night"):
         if kind == "stash":
             row["stash_job"] = j
         rows.append(row)
+    if which == "night":  # (what you took off since the last look: before any job runs; and a new night's list)
+        with contextlib.suppress(Exception):
+            tag_watch(stash, plugin_dir, None, full=True, night_start=True)
     _start_next_rows(stash, rows, meta)
     with locked_json(os.path.join(plugin_dir, meta["last"])) as last:
         last.clear()
@@ -8193,6 +10877,19 @@ def _spawn_self(plugin_dir, *args):
                                 stdout=logf, stderr=logf, close_fds=True, **extra)
 
 
+def _watch_after(stash, plugin_dir, which, rows, full):
+    """Tag watch after a nightly job: tags you took off that it put back are pinned on it."""
+    if which != "night":
+        return
+    done = [r for r in rows if r.get("job") is not None or r["status"] in ("finished", "failed", "stopped")]
+    if not done or (done[-1].get("watched") and not full):
+        return
+    done[-1]["watched"] = True
+    # (at the end, a whole new snapshot: what the jobs took off isn't counted as yours)
+    with contextlib.suppress(Exception):
+        tag_watch(stash, plugin_dir, done[-1]["label"], full=full)
+
+
 def night_track_main(plugin_dir, which="night"):
     """Background: follow a list's queued jobs until each one finishes, and
     note how it went. Stash keeps only its last few finished jobs, so it
@@ -8238,15 +10935,18 @@ def night_track_main(plugin_dir, which="night"):
                     settled = time.time() - idle_since >= JOB_LIST_SETTLE_MIN  # (follow-ups can take a moment to appear)
                     if settled and not busy or time.time() - idle_since > JOB_LIST_SETTLE_MAX:
                         last.pop("idle_since", None)
+                        _watch_after(stash, plugin_dir, which, last["jobs"], full=True)
                         if _start_next_rows(stash, last["jobs"], JOB_LISTS.get(which, JOB_LISTS["night"])):
                             continue
                     if not any(r["status"] == "waiting" for r in last["jobs"]):
                         last["done"] = True
                         last["ended"] = time.strftime("%Y-%m-%dT%H:%M:%S%z")
+                        _watch_after(stash, plugin_dir, which, last["jobs"], full=True)
                         return
                 else:
                     last["done"] = True
                     last["ended"] = time.strftime("%Y-%m-%dT%H:%M:%S%z")
+                    _watch_after(stash, plugin_dir, which, last["jobs"], full=True)
                     return
         time.sleep(15)
 
@@ -8352,9 +11052,8 @@ def _task_left(stash, plugin_dir, cfg, what):
         return 0
 
     def keys(name, prefix):
-        with contextlib.suppress(OSError, ValueError):
-            with open(os.path.join(plugin_dir, name)) as fh:
-                return sum(1 for k in json.load(fh) if k.startswith(prefix))
+        with contextlib.suppress(Exception):
+            return store_count(plugin_dir, STORE_TABLES[name], prefix)
         return 0
 
     tag_kinds = cfg["ai"]["tag_kinds"]
@@ -8468,9 +11167,8 @@ def _task_needs(stash, plugin_dir, cfg, needs):
                         "fix": "" if ok else 'Run "Markers: download the video model (needed first)" first (Markers & positions).'})
         elif need == "looks":
             n = 0
-            with contextlib.suppress(OSError, ValueError):
-                with open(os.path.join(plugin_dir, "look_items.json")) as fh:
-                    n = len(json.load(fh))
+            with contextlib.suppress(Exception):
+                n = store_count(plugin_dir, "looks")
             ok = n >= 50
             out.append({"what": "The look-alike scan", "ok": ok,
                         "fix": "" if ok else 'Run "Tags: scan scenes and images for look-alikes (do this first)" first.'})
@@ -9975,11 +12673,17 @@ FACE_FRAME_POINTS = (0.1, 0.25, 0.4, 0.55, 0.7, 0.85)
 FACE_EXTRA_PHOTOS = 3
 FACE_MAX_TAGGED = 12   # fingerprints learned from tagged items, per performer
 FACE_MAX_CONF = 12     # ... and from accepted matches
+FACE_NEVER_SAME = 0.95  # a face this alike to one you stopped learning counts as that face (the same picture, scanned again)
 FACE_SAME_AS_PROFILE = 0.45  # a tagged face must be this alike to count as them
 FACE_MARGIN = 0.05     # a confident match is this far ahead of anyone else
 FACE_DUPLICATE_MIN = 0.55
 FACE_MAX_IMAGE_BYTES = 15 * 1024 * 1024
 FACE_LOOKALIKE_MIN = 0.45  # "Might also be in" lists the whole library, so it's stricter
+
+
+# The face helper has a second look for faces (SCRFD, when its first detector finds none): items scanned before it
+# with no face at all are looked at again, once ("d": 2 in face_items.json marks a scan with the second look).
+FACE_SECOND_LOOK = [False]
 
 
 def face_helper(cfg, pictures):
@@ -9989,7 +12693,9 @@ def face_helper(cfg, pictures):
         req = urllib.request.Request(cfg["ai"]["face_url"] + "/faces", data=body, headers={"Content-Type": "application/json"})
         try:
             with urllib.request.urlopen(req, timeout=120) as resp:
-                return json.loads(resp.read())["results"]
+                got = json.loads(resp.read())
+                FACE_SECOND_LOOK[0] = bool(got.get("second_look"))
+                return got["results"]
         except urllib.error.HTTPError as e:
             raise ValueError(f"the face helper couldn't read it ({e.code})")  # this item only
         except urllib.error.URLError as e:
@@ -10082,7 +12788,8 @@ def update_face_index(stash, cfg, plugin_dir, only=None, quiet=False):
                             embs.append(f["emb"])
                 old = index.get(p["id"]) or {}
                 index[p["id"]] = {"name": p["name"], "img": p["image_path"], "embs": embs,
-                                  "tagged": old.get("tagged", []), "conf": old.get("conf", []), "not": old.get("not", [])}
+                                  "tagged": old.get("tagged", []), "tagged_src": old.get("tagged_src", []), "conf": old.get("conf", []), "not": old.get("not", []),
+                                  "never": old.get("never", []), **({"no_learn": True} if old.get("no_learn") else {})}
                 learned += bool(embs)
             except RuntimeError:
                 raise
@@ -10130,6 +12837,111 @@ FACE_ITEM_FIELDS = {
 _FACE_SKIP = {}
 
 
+HEALTH_OK = "health_ok.json"  # Healthy tags rows you said are right ({group: [keys]})
+# Does a picture look drawn? Its look-alike fingerprint (CLIP) against words for drawings and for photos (tested on the
+# author's library: comic galleries 96-98% "drawn", Celeb / Outdoor / Cosplay 3-5%)
+DRAWN_WORDS = ["a drawing", "a comic book page", "an anime illustration", "a cartoon", "a 3D render"]
+PHOTO_WORDS = ["a photograph", "a photo of a person", "a selfie", "a still from a video"]
+_DRAWN_TEXT = {}
+
+
+_GAL_DRAWN = {}
+
+
+GAL_DRAWN_FILE = "gallery_drawn.json"  # each gallery's answer: {"sig": look scan, gallery id: [pictures, drawn]}
+
+
+def gallery_looks_drawn(stash, gid, count=None):
+    """True if most of a gallery's pictures look drawn (40%+), False if they look like photos, None if it can't tell
+    (pictures not fingerprinted, or no text model in the face helper). With count (the gallery's image_count) the
+    answer is kept in gallery_drawn.json until the gallery's size or the look-alike scan changes (it was worked out
+    again on every Review -> Faces load)."""
+    gid = str(gid)
+    if gid in _GAL_DRAWN:
+        return _GAL_DRAWN[gid]
+    here = os.path.dirname(os.path.abspath(__file__))
+    ai_dir = _store_dir(here)
+    path, sig = os.path.join(ai_dir, GAL_DRAWN_FILE), scans_sig(ai_dir, "look_items.json")
+    if count is not None:
+        saved = _read_json_once(path)
+        hit = saved.get(gid)
+        if saved.get("sig") == sig and hit and hit[0] == count:
+            _GAL_DRAWN[gid] = hit[1]
+            return hit[1]
+    try:
+        cfg = settings(stash, ai_dir)
+        if "look" not in _GAL_DRAWN:
+            _GAL_DRAWN["look"] = LookCache(ai_dir).data
+        ims = stash.call("query($g: [ID!]) { findImages(image_filter: {galleries: {value: $g, modifier: INCLUDES}}, filter: {per_page: -1}) "
+                         "{ images { id } } }", {"g": [gid]})["findImages"]["images"]
+        fps = [(_GAL_DRAWN["look"].get(f"image:{x['id']}") or {}).get("e") for x in ims]
+        v = [x for x in looks_drawn(cfg, [f for f in fps if f]) if x is not None]
+        _GAL_DRAWN[gid] = (sum(v) / len(v) >= 0.4) if len(v) >= 5 else None
+        if count is not None and _GAL_DRAWN[gid] is not None:  # (not "can't tell": the helper may just be off)
+            with contextlib.suppress(OSError):
+                with locked_json(path) as d:
+                    if d.get("sig") != sig:
+                        d.clear()
+                        d["sig"] = sig
+                    d[gid] = [count, _GAL_DRAWN[gid]]
+    except Exception:
+        _GAL_DRAWN[gid] = None
+    return _GAL_DRAWN[gid]
+
+
+def looks_drawn(cfg, fingerprints):
+    """For each picture fingerprint (q8, from look_items.json): True if it looks drawn, or None for each when the
+    face helper can't turn words into fingerprints."""
+    if "t" not in _DRAWN_TEXT:
+        try:
+            req = urllib.request.Request(cfg["ai"]["face_url"] + "/text", data=json.dumps({"texts": DRAWN_WORDS + PHOTO_WORDS}).encode(),
+                                         headers={"Content-Type": "application/json"})
+            with urllib.request.urlopen(req, timeout=60) as resp:
+                _DRAWN_TEXT["t"] = json.loads(resp.read())["results"]
+        except Exception:
+            _DRAWN_TEXT["t"] = None
+    T = _DRAWN_TEXT["t"]
+    if not T:
+        return [None] * len(fingerprints)
+    out = []
+    for fp in fingerprints:
+        e = unq8(fp)
+        n = math.sqrt(sum(x * x for x in e)) or 1.0
+        sims = [_dot(e, t) / n * 100 for t in T]
+        m = max(sims)
+        ex = [math.exp(v - m) for v in sims]
+        out.append(sum(ex[:len(DRAWN_WORDS)]) / sum(ex) >= 0.5)
+    return out
+
+
+def _top_tags_record():
+    """Better Organizing Tools' auto_tags.json (the tags Top tags put on performers, studios and galleries), from
+    whichever of the two plugin folders has it."""
+    here = os.path.dirname(os.path.abspath(__file__))
+    for d in (here, os.path.join(os.path.dirname(here), "BetterTaggingTools")):
+        with contextlib.suppress(OSError, ValueError):
+            with open(os.path.join(d, "auto_tags.json")) as f:
+                return json.load(f)
+    return {}
+
+
+_ANC_MEMO = {}
+
+
+def _tag_ancestors_ids(stash, tid):
+    """A tag's parents, their parents... (ids)."""
+    if "tags" not in _ANC_MEMO:
+        _ANC_MEMO["tags"] = {t["id"]: [p["id"] for p in t.get("parents") or []]
+                             for t in stash.call("{ findTags(filter: {per_page: -1}) { tags { id parents { id } } } }")["findTags"]["tags"]}
+    out, todo = set(), list(_ANC_MEMO["tags"].get(tid, []))
+    while todo:
+        x = todo.pop()
+        if x not in out:
+            out.add(x)
+            todo += _ANC_MEMO["tags"].get(x, [])
+    return out
+
+
 def _skip_keys(stash, names, what, memo):
     """The items "<what>: skip items with these tags" covers: {"scene:1", "image:2", ...} - those with one of the
     tags or a child tag, and the images in galleries that have one."""
@@ -10148,15 +12960,81 @@ def _skip_keys(stash, names, what, memo):
         has = {"value": ids, "modifier": "INCLUDES", "depth": -1}
         keys |= {f"scene:{x['id']}" for x in find_all(stash, "findScenes", "scenes", "", {"tags": has})}
         keys |= {f"image:{x['id']}" for x in find_all(stash, "findImages", "images", "", {"tags": has})}
+        # (a gallery counts for the skip tags you gave it - not ones Top tags gave it because some of its
+        # pictures have them: that would make a whole set "drawn" because part of it is)
+        auto = _top_tags_record()
+        skip_ids = set(ids) | {t["id"] for t in tags if any(a in ids for a in _tag_ancestors_ids(stash, t["id"]))}
         gals = [g["id"] for g in stash.call(
             "query($t: HierarchicalMultiCriterionInput) { findGalleries(gallery_filter: {tags: $t}, filter: {per_page: -1}) "
-            "{ galleries { id } } }", {"t": has})["findGalleries"]["galleries"]]
+            "{ galleries { id image_count tags { id } } } }", {"t": has})["findGalleries"]["galleries"]
+            if {t["id"] for t in g.get("tags") or []} & skip_ids - set(auto.get(f"gallery:{g['id']}", []))
+            or gallery_looks_drawn(stash, g["id"], g.get("image_count")) is not False]
         if gals:
-            keys |= {f"image:{x['id']}" for x in stash.call(
-                "query($g: [ID!]) { findImages(image_filter: {galleries: {value: $g, modifier: INCLUDES}}, filter: {per_page: -1}) "
-                "{ images { id } } }", {"g": gals})["findImages"]["images"]}
+            keys |= {f"image:{x['id']}" for x in find_all(stash, "findImages", "images", "",
+                                                          {"galleries": {"value": gals, "modifier": "INCLUDES"}})}
     memo[names] = frozenset(keys)
     return memo[names]
+
+
+_FACE_AT = {}
+
+
+def face_sources(stash, cfg, plugin_dir, pid, items_all=None, skip=None):
+    """A performer's learned faces ("tagged") and accepted ones ("conf"), each with the item it came from and how it
+    stands: [{"fp", "kind", "item", "status": ok / drawing / not_on / gone, "like": likeness to their profile}]."""
+    entry = load_face_index(plugin_dir).get(pid) or {}
+    items_all = items_all if items_all is not None else _face_items_all(plugin_dir)
+    skip = skip if skip is not None else face_skip_keys(stash, cfg)
+    if _FACE_AT.get("of") is not items_all:  # (built once per scan file read)
+        at = {}
+        for key, v in items_all.items():
+            for g in v.get("f") or []:
+                for x in g:
+                    at.setdefault(x, key)
+        _FACE_AT.update(of=items_all, at=at)
+    at = _FACE_AT["at"]
+    mine = set()
+    for kind, q, f in (("scene", "findScenes", "scenes"), ("image", "findImages", "images")):
+        for x in find_all(stash, q, f, "", {"performers": {"value": [str(pid)], "modifier": "INCLUDES"}}):
+            mine.add(f"{kind}:{x['id']}")
+    prof = entry.get("embs") or []
+    out = []
+    srcs = list(entry.get("tagged_src") or [])
+    for kind in ("tagged", "conf"):
+        for n, fp in enumerate(entry.get(kind, [])):
+            key = (srcs[n] if kind == "tagged" and n < len(srcs) and srcs[n] else None) or at.get(fp) or ""
+            status = "gone" if not key or key not in items_all else "drawing" if key in skip else "not_on" if key not in mine else "ok"
+            e = unq8(fp)
+            out.append({"fp": fp, "kind": kind, "item": key, "status": status,
+                        "like": round(100 * max((_dot(e, p) for p in prof), default=0))})
+    return out
+
+
+_JSON_READ = {}
+
+
+def _read_json_once(path):
+    """A big data file read once per request (Review -> Faces reads face_items.json in several places): kept while
+    its size and time are the same. Callers get their own top-level dict; the entries are shared - don't change them."""
+    try:
+        st = os.stat(path)
+    except OSError:
+        return {}
+    sig = (st.st_size, st.st_mtime_ns)
+    hit = _JSON_READ.get(path)
+    if not hit or hit[0] != sig:
+        try:
+            with open(path) as f:
+                hit = (sig, json.load(f))
+        except (OSError, ValueError):
+            return {}
+        _JSON_READ[path] = hit
+    return dict(hit[1])
+
+
+def _face_items_all(plugin_dir):
+    """Every item's faces as saved, skipped items included (read from better_organizing.db as needed)."""
+    return StoreMap(plugin_dir, "faces")
 
 
 def face_skip_keys(stash, cfg):
@@ -10182,20 +13060,15 @@ class FaceCache:
     faces (what was found in them stays on disk, for if the tag goes)."""
 
     def __init__(self, plugin_dir, stash=None, cfg=None):
-        self.path = os.path.join(plugin_dir, "face_items.json")
-        try:
-            with open(self.path) as f:
-                self.data = json.load(f)
-        except (OSError, ValueError):
-            self.data = {}
+        self.plugin_dir = plugin_dir
+        self.data = StoreMap(plugin_dir, "faces")  # (better_organizing.db)
         self.new = {}
         self.save_every = 25  # new results between saves (None: only when save() is called)
         self.skip = face_skip_keys(stash, cfg) if stash is not None and cfg is not None else frozenset()
         self._hide()
 
     def _hide(self):
-        for k in self.skip:
-            self.data.pop(k, None)
+        self.data.hidden |= set(self.skip)
 
     def groups(self, stash, cfg, kind, item, compute=True):
         """The faces in each picture of the item: [[fingerprint, ...], ...]
@@ -10206,13 +13079,16 @@ class FaceCache:
             return []
         hit = self.new.get(key) or self.data.get(key)
         if hit and hit.get("p") == sig:
-            return [[unq8(x) for x in g] for g in hit["f"]]
+            own = hit["f"][:hit.get("n", len(hit["f"]))]  # (a scene's own frames; its markers' pictures follow)
+            if not (FACE_SECOND_LOOK[0] and hit.get("d", 1) < 2 and not any(own)):
+                return [[unq8(x) for x in g] for g in hit["f"]]
+            # (no face before the helper had its second look: look again, once)
         if not compute:
             return None
         pics = item_face_pictures(stash, kind, item)
         found = face_helper(cfg, pics) if pics else []
         groups = [[f["emb"] for f in faces] for faces in found]
-        entry = {"p": sig, "f": [[q8(e) for e in g] for g in groups]}
+        entry = {"p": sig, "f": [[q8(e) for e in g] for g in groups], **({"d": 2} if FACE_SECOND_LOOK[0] else {})}
         f0 = (item.get("files") or [None])[0] or {}
         dur = content_end(stash, f0) if kind == "scene" and f0.get("path") and f0.get("duration") else 0
         if kind == "scene" and dur and len(groups) == len(FACE_FRAME_POINTS):
@@ -10286,10 +13162,7 @@ class FaceCache:
     def save(self):
         if not self.new:
             return
-        with locked_json(self.path) as data:
-            data.update(self.new)
-            self.data = dict(data)
-        self._hide()
+        store_save(self.plugin_dir, "faces", self.new)
         self.new = {}
 
 
@@ -10312,6 +13185,8 @@ def face_candidates(stash, cfg, index, kind, item, cache=None):
             for score, pid, name in scored[:3]:
                 if score < cfg["ai"]["face_min"]:
                     break
+                if score < face_bar(cfg, pid, "suggest"):
+                    continue  # (a "magnet" performer: needs more)
                 b = best.setdefault(pid, {"id": pid, "name": name, "score": 0.0, "pictures": 0, "emb": None})
                 if score > b["score"]:
                     b["score"], b["emb"] = score, q8(emb)
@@ -10345,13 +13220,32 @@ def face_targets_text(cfg):
     return who + (f" in at least {least} scenes and images" if least else "")
 
 
+# Each performer's own face bars (face_bars.json, "Faces: learn each performer's bar"): tested 2026-12-16 on 4,600 items
+# with one performer and 468 No answers, learned on half and checked on the other half - adding by itself with each
+# performer's bar: 5-7% wrong -> 3-4%, the right ones it no longer adds still suggested in Review. Review keeps one bar,
+# raised only for "magnets" (performers whose suggestions are often wrong: a face that looks like many people).
+FACE_BARS = "face_bars.json"
+FACE_BAR_ADD_AIM = 0.97      # adding by itself: right at least this often
+FACE_BAR_SUGGEST_AIM = 0.90  # suggesting: ... and only bars from here up are kept (the magnets)
+FACE_BAR_MAGNET = 0.60
+FACE_BAR_MIN_JUDGED = 5
+
+
+def face_bar(cfg, pid, which):
+    """A performer's bar: "add" (by itself) or "suggest" (Review, the edit page) - their own, else the setting's."""
+    own = ((_removed_file(FACE_BARS) or {}).get(which) or {}).get(str(pid))
+    if which == "add":
+        return own if own is not None else cfg["ai"]["face_auto_min"]
+    return max(cfg["ai"]["face_min"], own or 0.0)
+
+
 def confident(cfg, kind, c, cands):
     """Good enough to add without asking: a high likeness, clearly ahead of
     everyone else who looks similar (look-alikes are close together), and in
     a scene the closest match in at least two frames, and in the most."""
     others = [o for o in cands if o["id"] != c["id"]]
     # one photo is weaker evidence than several frames of a scene
-    if c["score"] < cfg["ai"]["face_auto_min"] + (0.05 if kind == "image" else 0):
+    if c["score"] < face_bar(cfg, c["id"], "add") + (0.05 if kind == "image" else 0):
         return False
     if others and c["score"] - max(o["score"] for o in others) < FACE_MARGIN:
         return False
@@ -10394,6 +13288,11 @@ def run_face_confirm(plugin_dir, performer_id, emb_b64):
         entry = index.get(str(performer_id))
         if not entry:
             return False
+        if entry.get("no_learn"):  # ("Stop learning faces for them")
+            return False
+        if entry.get("never"):  # (you said it's them: no longer one to stop learning)
+            e = unq8(emb_b64)
+            entry["never"] = [x for x in entry["never"] if _dot(unq8(x), e) < FACE_NEVER_SAME]
         return _add_fingerprint(entry, "conf", emb_b64, FACE_MAX_CONF)
 
 
@@ -10513,9 +13412,16 @@ GROUPS_CACHE_MAX = 24 * 3600  # Review's "New" groups: kept until their scans ch
 
 def scans_sig(plugin_dir, *names):
     """Size and time of the scan files a result was worked out from: while
-    they're the same, so is the result (new scans or learned faces change them)."""
+    they're the same, so is the result (new scans or learned faces change them).
+    For look_items.json / face_items.json (now tables of better_organizing.db): how many times the table changed."""
     out = []
     for n in names:
+        if n in STORE_TABLES:
+            try:
+                out.append(["db", store_version(plugin_dir, STORE_TABLES[n])])
+            except Exception:
+                out.append(None)
+            continue
         try:
             st = os.stat(os.path.join(plugin_dir, n))
             out.append([st.st_size, int(st.st_mtime)])
@@ -10545,7 +13451,6 @@ def run_tag_review_answer(plugin_dir, key, tag_id, no=True):
 # Tag review on a big library (more fingerprints than KNN_PART) takes minutes, too long to wait for on the page:
 # it's worked out in the background (better_tagging_ai.py --tag-review), the page shows how far along it is, and the
 # result is kept until the look-alike scan changes (a small library's for 15 minutes, as it's quick to redo).
-LOOK_FILE_BYTES = 800  # look_items.json per fingerprint, about: how big the library is, without reading it
 
 
 class Working(Exception):
@@ -10578,11 +13483,55 @@ def _tag_review_compute(stash, cfg, plugin_dir, excluded, progress_cb=None):
             for t in rows[j][2]:
                 out[t] += w
                 count[t] += 1
-        for t, w in out.items():
-            sc = w / total
-            if sc >= LOOK_SURE and t in looks.names and t not in looks.rejected:
-                found.append([key, t, round(sc, 3), count[t]])
+        look = {t: w / total for t, w in out.items()}
+        have = looks.item_tags.get(key, set())
+        sc_all = looks.blended(key, look, have) if looks.ctx else look
+        kept = 0
+        for t, sc in sorted(sc_all.items(), key=lambda x: -x[1]):
+            if t not in looks.names or t in looks.rejected:
+                continue
+            why = looks.why.get((key, t))
+            ctx = [round(why[0], 2), round(why[1], 2), round(why[2], 2), why[3]] if why else None
+            # (with the context the scores run higher than the look alone: each tag's own bar, learned on these scores;
+            # the look alone keeps the old rule - the lower of the bar and 50%)
+            if sc >= (look_bar(t) if looks.use_ctx else min(look_bar(t), LOOK_SURE)):
+                found.append([key, t, round(sc, 3), count.get(t, 0), ctx])
+            elif not have and kept < UNTAGGED_IDEAS and sc >= UNTAGGED_MIN and t not in have:
+                # an item with no tags: its best few ideas, even under the bar (Review only)
+                kept += 1
+                found.append([key, t, round(sc, 3), count.get(t, 0), ctx, 1])
+    # (items without a fingerprint but with a performer or gallery: context alone)
+    if looks.use_ctx:
+        done = set(keys)
+        for key, ps in looks.ctx.perf_of.items():
+            if key in done or key in looks.skip or looks.item_tags.get(key) or not (ps or looks.ctx.gal_of.get(key)):
+                continue
+            sc_all = looks.blended(key, {}, set())
+            for t, sc in sorted(sc_all.items(), key=lambda x: -x[1])[:UNTAGGED_IDEAS]:
+                if sc >= UNTAGGED_MIN and t in looks.names and t not in looks.rejected and (t not in _STRICT_IDS or sc >= look_bar(t)):
+                    why = looks.why.get((key, t))
+                    found.append([key, t, round(sc, 3), 0, [round(why[0], 2), round(why[1], 2), round(why[2], 2), why[3]] if why else None, 1])
     return found, looks.names, len(keys)
+
+
+def _ctx_text(ctx, untagged, names):
+    """What else backs a suggestion, for its Review card."""
+    bits = []
+    if ctx:
+        p, g, c, with_t = ctx
+        if p >= CONTEXT_MIN_SHARE:
+            bits.append(f"{round(p * 100)}% of its performer's other items have it")
+        if g >= CONTEXT_MIN_SHARE:
+            bits.append(f"{round(g * 100)}% of its gallery")
+        if c >= CONTEXT_MIN_SHARE and with_t:
+            bits.append(f"goes with {names.get(with_t, with_t)} ({round(c * 100)}%)")
+    if untagged:
+        bits.append("it has no tags yet - its best guess")
+    return " · ".join(bits)
+
+
+UNTAGGED_IDEAS = 3    # an item with no tags: its best ideas shown in Review, even under the bar
+UNTAGGED_MIN = 0.3
 
 
 def _tag_review_save(plugin_dir, found, names, n, sig, secs, skip=()):
@@ -10664,7 +13613,7 @@ def _tag_review_candidates(stash, cfg, plugin_dir, excluded, fresh=False):
     if saved and not fresh:
         if time.time() - saved.get("at", 0) < TAG_REVIEW_CACHE_SECONDS or (saved.get("big") and saved.get("sig") == sig):
             return saved["found"], saved["names"]
-    n = saved["n"] if saved and saved.get("n") else ((sig[0] or [0])[0] // LOOK_FILE_BYTES)
+    n = saved["n"] if saved and saved.get("n") else store_count(plugin_dir, "looks")
     if n <= KNN_PART:  # (seconds: worked out while you wait)
         started = time.time()
         found, names, n = _tag_review_compute(stash, cfg, plugin_dir, excluded)
@@ -10690,7 +13639,60 @@ TAG_REVIEW_FIELDS = {
 }
 
 
-def run_tag_review(stash, plugin_dir, tag=None, limit=40, skip=(), fresh=False):
+# Rare tags in Review → Tags → Suggested: a tag on 1-4 of your pictures is
+# never 50% of an item's 20 closest look-alikes, so it's looked for the other
+# way round - the pictures most like its few pictures (as "Find more pictures
+# for this tag" does), a few per tag, mixed in with the rest.
+RARE_MAX = 4
+RARE_PER_TAG = 3
+RARE_MIN_LIKE = 0.75   # likeness to the tag's pictures needed to be suggested
+
+
+def _rare_candidates(stash, cfg, plugin_dir, excluded, fresh=False):
+    """[[key, tag id, likeness, examples]] for tags with RARE_MAX or fewer examples (kept 15 minutes)."""
+    path = os.path.join(plugin_dir, "tag_rare_cache.json")
+    sig = scans_sig(plugin_dir, "look_items.json")
+    saved = None
+    with contextlib.suppress(OSError, ValueError):
+        with open(path) as f:
+            saved = json.load(f)
+    if saved and not fresh and saved.get("sig") == sig and time.time() - saved.get("at", 0) < TAG_REVIEW_CACHE_SECONDS:
+        return saved["found"]
+    looks = LookIndex(stash, cfg, plugin_dir, excluded)
+    count = Counter(t for r in looks.rows for t in r[2])
+    rare = [t for t, n in count.items() if 1 <= n <= RARE_MAX and t in looks.names and t not in looks.rejected
+            and looks.names[t].strip().lower() not in BODY_TAG_NAMES]
+    found = []
+    if rare:
+        vecs = defaultdict(list)
+        for r in looks.rows:
+            for t in r[2]:
+                if t in count and count[t] <= RARE_MAX:
+                    vecs[t].append(r[1])
+        queries = [q8(_unit([sum(col) / len(vecs[t]) for col in zip(*vecs[t])])) for t in rare]
+        results, where = _picsearch_query(stash, plugin_dir, cfg, queries, 60)
+        for t, near in zip(rare, results):
+            best = {}
+            for j, dot in near:
+                kind, iid, _ = where[j]
+                key = f"{kind}:{iid}"
+                if key in looks.skip:
+                    continue
+                v = dot / PICSEARCH_SCALE
+                if v > best.get(key, -9):
+                    best[key] = v
+            for key, v in sorted(best.items(), key=lambda x: -x[1])[:RARE_PER_TAG * 4]:
+                if v >= RARE_MIN_LIKE and (not looks.ctx or looks.ctx.allowed(key, t)):
+                    found.append([key, t, round(v, 3), count[t]])
+    with contextlib.suppress(OSError):
+        tmp = f"{path}.{os.getpid()}.tmp"
+        with open(tmp, "w") as f:
+            json.dump({"at": time.time(), "sig": sig, "found": found}, f)
+        _replace(tmp, path)
+    return found
+
+
+def run_tag_review(stash, plugin_dir, tag=None, limit=40, skip=(), fresh=False, order=None):
     """Tag review page: confident look-alike tags (the ones the tasks would
     add, 50%+ of the closest look-alikes' vote) that items don't have yet and
     you haven't turned down. Body tags are left out (the body detector does
@@ -10717,7 +13719,11 @@ def run_tag_review(stash, plugin_dir, tag=None, limit=40, skip=(), fresh=False):
     skip = set(skip or ())
     want = str(tag) if tag else None
     picks = []
-    for key, t, sc, n in found:
+    ctx_of = {}
+    for row in found:
+        key, t, sc, n = row[:4]
+        if len(row) > 4 and (row[4] or len(row) > 5):
+            ctx_of[(key, t)] = (row[4], len(row) > 5)
         if want and t != want:
             continue
         if t in excluded or names.get(t, "").strip().lower() in BODY_TAG_NAMES:
@@ -10813,8 +13819,21 @@ def run_tag_review(stash, plugin_dir, tag=None, limit=40, skip=(), fresh=False):
         names.setdefault(t, pose_names.get(t, t))
         pose_only.append((sc, 0, key, t, {"body": why}))
     pose_only.sort(key=lambda x: -(x[0] + looks(x[2])))
+    # tags on only a few of your pictures (see _rare_candidates)
+    rare_only = []
+    with contextlib.suppress(Exception):
+        taken = {(k, t) for _, _, k, t, _ in both + looks_only + video_only + near_only + marker_only + pose_only}
+        per_tag = Counter()
+        for key, t, v, n in sorted(_rare_candidates(stash, cfg, plugin_dir, excluded, fresh), key=lambda x: -x[2]):
+            if (want and t != want) or t in excluded or (key, t) in taken or t in have.get(key, ()) or t in nots.get(key, ())\
+                    or f"{key}:{t}" in skip or per_tag[t] >= RARE_PER_TAG or str(t) in removed_tags(*key.split(":"), have.get(key, ())):
+                continue
+            per_tag[t] += 1
+            rare_only.append((v, 0, key, t, {"body": f"only {n} of your pictures {'has' if n == 1 else 'have'} this tag - this one looks like them"}))
     picks = list(both)
-    while looks_only or video_only or near_only or pose_only or marker_only:
+    while looks_only or video_only or near_only or pose_only or marker_only or rare_only:
+        picks += rare_only[:1]
+        del rare_only[:1]
         picks += looks_only[:4]
         del looks_only[:4]
         picks += marker_only[:2]
@@ -10827,6 +13846,19 @@ def run_tag_review(stash, plugin_dir, tag=None, limit=40, skip=(), fresh=False):
         del pose_only[:1]
     # (the saved suggestions can be older than a tag you've deleted since)
     picks = [p for p in picks if p[3] in live]
+    tag_ancestors(stash)
+    picks = [p for p in picks if p[3] not in implied_tags(have.get(p[2], ()))]  # (a child tag already says it)
+    # the order chosen under "Review: order of tag suggestions"
+    # (the page sends the one just picked; else the setting, read fresh)
+    order = str(order or plugin_settings(stash, None, AI_ID).get("reviewTagOrder") or "best").strip().lower()
+    if order.startswith("most"):      # the tags suggested for the most items first
+        per_t = Counter(p[3] for p in picks)
+        picks.sort(key=lambda p: (-per_t[p[3]], p[3], -p[0]))
+    elif order.startswith("untag") or order.startswith("no"):  # items with no tags (or fewest) first
+        picks.sort(key=lambda p: (len(have.get(p[2], ())), -p[0]))
+    elif order.startswith("few") or order.startswith("rare"):  # tags on the fewest items first
+        uses_t = Counter(t for ts in have.values() for t in ts)
+        picks.sort(key=lambda p: (uses_t.get(p[3], 0), p[3], -p[0]))
     # a scene's markers first: when one of its markers is suggested the same
     # tag, the card is that marker's (a clearer idea of what's going on, and
     # tagging the marker tags the scene too - marker_tags_to_scene)
@@ -10870,7 +13902,8 @@ def run_tag_review(stash, plugin_dir, tag=None, limit=40, skip=(), fresh=False):
                 # the page is opened from the phone too: no localhost address
                 "picture": re.sub(r"^https?://[^/]+", "", link), "tags": len(it.get("tags") or []),
                 **({"frames": v["frames"], "looked": v["looked"], "times": v["times"]} if v and "frames" in v else {}),
-                **({"why": v["body"]} if v and "body" in v else {}),
+                **({"why": v["body"]} if v and "body" in v else
+                   {"why": _ctx_text(*ctx_of[(key, t)], names)} if (key, t) in ctx_of else {}),
                 **({"times": mk["times"][:6], "markers": mk["count"],
                     "why": (f"its marker at {_marker_clock(mk['times'][0])} looks like it" if mk["count"] == 1
                             else f"seen in {mk['count']} of its markers")} if mk and not (v and "frames" in v) else {}),
@@ -11019,10 +14052,15 @@ def run_new_performers(stash, plugin_dir, limit=30, skip=(), fresh=False, assign
             if (time.time() - saved.get("at", 0) < GROUPS_CACHE_MAX and saved.get("same") == NEW_PERF_SAME
                     and saved.get("sig") == scans_sig(plugin_dir, "face_items.json", "face_index.json")):
                 found = saved["found"]
+    # (only the items it needs: those in the face groups and the account studios' cards - not every item; on a big
+    # library listing all of them with these fields took most of Review -> Faces' load)
     items = {}
-    for kind, query, field in (("scene", "findScenes", "scenes"), ("image", "findImages", "images")):
-        got = find_all(stash, query, field, NEW_PERF_FIELDS[kind])
-        items.update({f"{kind}:{x['id']}": x for x in got})
+
+    def fetch(keys, fields, into):
+        for kind, query, field in (("scene", "findScenes", "scenes"), ("image", "findImages", "images")):
+            ids = sorted({k.split(":")[1] for k in keys if k.startswith(kind + ":") and k not in into}, key=int)
+            for at in range(0, len(ids), 1000):
+                into.update({f"{kind}:{x['id']}": x for x in find_by_ids(stash, query, field, ids[at:at + 1000], fields[kind])})
 
     def path_of(x):
         return (((x.get("files") or x.get("visual_files") or [{}])[0]) or {}).get("path") or ""
@@ -11033,9 +14071,9 @@ def run_new_performers(stash, plugin_dir, limit=30, skip=(), fresh=False, assign
         "{ findTags(filter: {per_page: -1}) { tags { id scene_count image_count } } }")["findTags"]["tags"]}
     # ... and isn't spread over lots of different performers either
     tag_people = defaultdict(set)
-    for x in items.values():
-        pids = {p["id"] for p in x.get("performers") or []}
-        if pids:
+    for kind, query, field in (("scene", "findScenes", "scenes"), ("image", "findImages", "images")):
+        for x in find_all(stash, query, field, "performers { id } tags { id }", {"performer_count": {"value": 0, "modifier": "GREATER_THAN"}}):
+            pids = {p["id"] for p in x.get("performers") or []}
             for t in x.get("tags") or []:
                 tag_people[t["id"]] |= pids
 
@@ -11049,9 +14087,12 @@ def run_new_performers(stash, plugin_dir, limit=30, skip=(), fresh=False, assign
         cache = FaceCache(plugin_dir, stash, cfg)
         if not cache.data:
             raise NotReady('nothing is scanned yet - run "Faces: scan scenes and images" first')
+        light = {}  # (just the path and tags of the scanned items, to leave drawn ones out)
+        fetch([k for k, e in cache.data.items() if any(e.get("f") or [])],
+              {"scene": "id files { path } tags { name }", "image": "id visual_files { ... on BaseFile { path } } tags { name }"}, light)
 
         def drawn(key):
-            x = items.get(key)
+            x = light.get(key)
             if not x:
                 return True
             if re.search(r"\.(zip|cbz|cbr|rar|7z)[\\/]", path_of(x).lower()):
@@ -11089,6 +14130,11 @@ def run_new_performers(stash, plugin_dir, limit=30, skip=(), fresh=False, assign
         _replace(tmp, path)
 
     # performers whose face is known: if their face didn't match, it isn't them
+    want = {k for g in found for k in g["keys"]}
+    with contextlib.suppress(Exception):
+        want |= {k for it in run_studio_perf_review(stash, plugin_dir, limit=100000)["items"]
+                 for k in list(it.get("keys") or []) + [f"{it['kind']}:{it['id']}"]}
+    fetch(want, NEW_PERF_FIELDS, items)
     face_known = {pid for pid, entry in load_face_index(plugin_dir).items() if known_embs(entry)}
     with locked_new_perf_not(plugin_dir) as data:
         turned_down = [set(g) for g in data.get("groups", [])]
@@ -11525,6 +14571,19 @@ def run_check(stash, plugin_dir, limit=40, skip=(), fresh=False, group=None, onl
         if f"{what}:{xid}" in kept.get(key, ()) or f"{key}:{what}:{xid}" in skip:
             continue
         picks.append((sc, key, what, xid, extra))
+    # (the suspects are kept 15 minutes: one whose performer / gallery has been taken off since - or whose item was
+    #  deleted - isn't counted in its group either, or Batch view showed a group of 1 with nothing in it)
+    if any(w == "p" for _, _, w, _, _ in picks):
+        on = items_with_performers(stash)
+        picks = [x for x in picks if x[2] != "p" or x[3] in (on.get(x[1]) or ((),))[0]]
+    if any(w == "g" for _, _, w, _, _ in picks):
+        gal = {}
+        for kind, query, field in (("scene", "findScenes", "scenes"), ("image", "findImages", "images")):
+            ids = sorted({x[1].split(":")[1] for x in picks if x[2] == "g" and x[1].startswith(kind + ":")}, key=int)
+            for at in range(0, len(ids), 1000):
+                for x in find_by_ids(stash, query, field, ids[at:at + 1000], "id galleries { id }"):
+                    gal[f"{kind}:{x['id']}"] = {g0["id"] for g0 in x.get("galleries") or []}
+        picks = [x for x in picks if x[2] != "g" or x[3] in gal.get(x[1], ())]
     picks.sort(key=lambda x: x[0])
     out = []
     for at in range(0, len(picks), 150):
@@ -11645,10 +14704,10 @@ def run_face_review(stash, plugin_dir, performer=None, limit=40, skip=(), favour
         favs = {p["id"] for p in stash.call("{ findPerformers(performer_filter: {filter_favorites: true}, filter: {per_page: -1}) "
                                             "{ performers { id } } }")["findPerformers"]["performers"]}
     skip = set(skip or ())
-    tagged = {}  # item key -> performer ids already on it
-    for kind, query, field in (("scene", "findScenes", "scenes"), ("image", "findImages", "images")):
-        got = find_all(stash, query, field, "performers { id }")
-        tagged.update({f"{kind}:{x['id']}": {p["id"] for p in x["performers"]} for x in got})
+    # item key -> performer ids already on it, for items that have any (on a big library most have nobody, so not
+    # every item is listed; the cards' items are looked up again below, which drops ones deleted since their scan)
+    perf_items = items_with_performers(stash)
+    tagged = {k: v[0] for k, v in perf_items.items()}
     strong = []
     for (key, pid), h in hits.items():
         kind, iid = key.split(":")
@@ -11658,13 +14717,11 @@ def run_face_review(stash, plugin_dir, performer=None, limit=40, skip=(), favour
             continue
         if targets is not None and pid not in targets:
             continue
-        if h["score"] < floor + (0.05 if kind == "image" else 0) or h["score"] - h["rival"] < FACE_MARGIN:
+        if h["score"] < max(floor, face_bar(cfg, pid, "suggest")) + (0.05 if kind == "image" else 0) or h["score"] - h["rival"] < FACE_MARGIN:
             continue
         if kind == "scene" and len(h["pics"]) < 2:
             continue
         if key in (index.get(pid) or {}).get("not", []) or f"{key}:{pid}" in skip or pid in tagged.get(key, ()):
-            continue
-        if key not in tagged:  # (deleted from Stash since its faces were found)
             continue
         strong.append((h["score"], kind, iid, pid, h))
     strong.sort(key=lambda x: -x[0])
@@ -11711,7 +14768,7 @@ def run_face_review(stash, plugin_dir, performer=None, limit=40, skip=(), favour
                 break
         if len(out) >= limit:
             break
-    extra = _face_review_extra(stash, plugin_dir, index, tagged, skip, want, favs, targets,
+    extra = _face_review_extra(stash, plugin_dir, index, perf_items, skip, want, favs, targets,
                                {(f"{k}:{i}", p) for _, k, i, p, _ in strong})
     out = (extra + out)[:limit]
     # the Batch view: how many there are for each performer, biggest first
@@ -11722,7 +14779,7 @@ def run_face_review(stash, plugin_dir, performer=None, limit=40, skip=(), favour
             **({"note": f"Only {limited} (Faces settings)."} if limited else {})}
 
 
-def _face_review_extra(stash, plugin_dir, index, tagged, skip, want, favs, targets, seen):
+def _face_review_extra(stash, plugin_dir, index, perf_items, skip, want, favs, targets, seen):
     """Faces -> Suggested, besides face matches: items a performer you have most likely is in for another
     reason - in their account's studio with nobody on them, or in a group of look-alike faces that already
     has them on a good share - one card per item, with why. ("Not them" is remembered like a face match's.)"""
@@ -11735,7 +14792,7 @@ def _face_review_extra(stash, plugin_dir, index, tagged, skip, want, favs, targe
     def ok(key, pid):
         return not ((want and pid != want) or (favs is not None and pid not in favs) or (targets is not None and pid not in targets)
                     or key in no or key in (index.get(pid) or {}).get("not", []) or f"{key}:{pid}" in skip
-                    or key not in tagged or tagged.get(key) or (key, pid) in seen)
+                    or key in perf_items or (key, pid) in seen)  # (only items nobody is on)
     host = lambda u: re.sub(r"^https?://[^/]+", "", u or "")  # noqa: E731
     with contextlib.suppress(Exception):
         for it in run_studio_perf_review(stash, plugin_dir, limit=100000)["items"]:
@@ -11762,7 +14819,34 @@ def _face_review_extra(stash, plugin_dir, index, tagged, skip, want, favs, targe
                 out.append({"kind": kind, "id": iid, "performer": pid, "name": g["performer"]["name"], "score": None,
                             "rival": 0, "pictures": 0, "emb": None, "times": [], "best_at": None, "others": 0,
                             "title": a.get("title", ""), "picture": host(a.get("picture")), "why": why})
-    out.sort(key=lambda x: -(x["score"] if x.get("score") is not None else -1))
+    with contextlib.suppress(Exception):
+        cfg = settings(stash, plugin_dir)
+        bar = cfg["ai"]["face_look_suggest"]
+        if bar:
+            have_face_card = {k for k, _ in seen}
+            votes = look_votes_for_review(stash, cfg, plugin_dir, perf_items)
+            cards = [(k, v) for k, v in votes.items() if k not in have_face_card and v[1] >= bar and ok(k, str(v[0]))]
+            ids = defaultdict(list)
+            for k, _ in cards:
+                ids[k.split(":")[0]].append(k.split(":")[1])
+            info = {}
+            for kind, q, f in (("scene", "findScenes", "scenes"), ("image", "findImages", "images")):
+                if ids.get(kind):
+                    for x in find_by_ids(stash, q, f, ids[kind][:600], FACE_REVIEW_FIELDS[kind]):
+                        info[f"{kind}:{x['id']}"] = x
+            for k, (pid, share, n) in sorted(cards, key=lambda x: -x[1][1])[:600]:
+                it = info.get(k)
+                if not it:
+                    continue
+                kind, iid = k.split(":")
+                files = it.get("files") or it.get("visual_files") or [{}]
+                out.append({"kind": kind, "id": iid, "performer": str(pid), "name": (index.get(str(pid)) or {}).get("name", ""),
+                            "score": None, "rival": 0, "pictures": 0, "emb": None, "times": [], "best_at": None, "others": 0,
+                            "title": it.get("title") or (files[0] or {}).get("basename") or "",
+                            "picture": host((it.get("paths") or {}).get("screenshot" if kind == "scene" else "image")),
+                            "why": f"no face to match - {round(share * 100)}% of its {n} closest look-alike pictures are them",
+                            "look": round(share * 100)})
+    out.sort(key=lambda x: -(x["score"] if x.get("score") is not None else (x.get("look") or 0) / 1000 - 1))
     return out
 
 
@@ -11834,9 +14918,23 @@ def scan_frame_time(ent, g, duration):
     return None
 
 
+_STUDIO_PERF = {}
+
+
 def run_studio_perf_review(stash, plugin_dir, performer=None, limit=40, skip=()):
     """Review -> Faces -> From studio: scenes and photos in an account's studio with no
     performers, each with the performer the account most likely is (and their face from it)."""
+    if not performer and not skip and limit >= 100000:  # (Review -> Faces asks for all of them twice per load)
+        hit = _STUDIO_PERF.get(id(stash))
+        if hit and time.time() - hit[0] < 60:
+            return hit[1]
+        out = _run_studio_perf_review(stash, plugin_dir, None, limit, ())
+        _STUDIO_PERF[id(stash)] = (time.time(), out)
+        return out
+    return _run_studio_perf_review(stash, plugin_dir, performer, limit, skip)
+
+
+def _run_studio_perf_review(stash, plugin_dir, performer=None, limit=40, skip=()):
     with contextlib.suppress(Exception):
         prune_deleted(stash, plugin_dir)
     studios = account_studios(stash)
@@ -12010,6 +15108,12 @@ def run_faces(stash, plugin_dir, kinds, preview=False, limit=None, ids=None):
                " - only writing suggestions to the log, as \"Faces: add confident matches automatically\" is off"))
     cache = FaceCache(plugin_dir, stash, cfg)
     cache.save_every = None  # saved here, by time
+    looks = {}
+    if cfg["ai"]["face_look_agree"]:
+        try:
+            looks = look_performer_votes(stash, cfg, plugin_dir, [f"{k}:{i}" for k, v in todo.items() for i in v])
+        except Exception as e:
+            log("info", f"Look-alike pictures not used this time ({e})")
     added = found = 0
     saved = time.monotonic()
     try:
@@ -12018,7 +15122,7 @@ def run_faces(stash, plugin_dir, kinds, preview=False, limit=None, ids=None):
                 progress(n / max(total, 1))
                 if item.get("performers"):
                     continue  # (got performers since it was listed)
-            res = _face_one(stash, cfg, index, kind, item, cache, targets, apply)
+            res = _face_one(stash, cfg, index, kind, item, cache, targets, apply, looks.get(f"{kind}:{item['id']}"))
             found += res is not None
             added += bool(res)
             saved = save_by_time(cache, saved)
@@ -12030,7 +15134,7 @@ def run_faces(stash, plugin_dir, kinds, preview=False, limit=None, ids=None):
             + (f"; added performers to {added}" if apply else "") + ("." if apply else ". Nothing was saved."))
 
 
-def _face_one(stash, cfg, index, kind, item, cache, targets, apply):
+def _face_one(stash, cfg, index, kind, item, cache, targets, apply, look=None):
     """run_faces for one item: None (no likeness, or it failed), else
     whether performers were added."""
     name = os.path.basename(item_path(kind, item)) or f"{kind} {item['id']}"
@@ -12044,6 +15148,25 @@ def _face_one(stash, cfg, index, kind, item, cache, targets, apply):
     if not cands:
         return None
     sure = [c for c in cands if confident(cfg, kind, c, cands) and (targets is None or c["id"] in targets)]
+    held = []
+    agree = cfg["ai"]["face_look_agree"]
+    if look and agree and look[1] >= agree:
+        lp = str(look[0])
+        # the look-alike pictures back the face match: enough at a lower likeness (tested: every one right)
+        lo = cfg["ai"]["face_look_agree_add"]
+        if lo:
+            for c in cands:
+                others = [o["score"] for o in cands if o["id"] != c["id"]]
+                if (str(c["id"]) == lp and c not in sure and c["score"] >= lo and (targets is None or c["id"] in targets)
+                        and (not others or c["score"] - max(others) >= FACE_MARGIN)):
+                    sure.append(c)
+        # ... or they point to someone else: left for Review (tested: those face matches were right 72% of the time)
+        if not cfg["ai"]["face_look_anyway"]:
+            held = [c for c in sure if str(c["id"]) != lp]
+            sure = [c for c in sure if str(c["id"]) == lp]
+    if held:
+        log("info", f'{os.path.basename(item_path(kind, item)) or item["id"]}: not adding {", ".join(c["name"] for c in held)} - '
+            f'its look-alike pictures are mostly {(index.get(str(look[0])) or {}).get("name", look[0])} (left for Review)')
     text = ", ".join(f'{c["name"]} {round(c["score"] * 100)}%' + (f' in {c["pictures"]} frames' if kind == "scene" else "")
                      for c in cands[:3])
     if sure and apply:
@@ -12120,8 +15243,13 @@ def run_face_scan(stash, plugin_dir, kinds=("scene", "image")):
 
 def run_face_learn_tagged(stash, plugin_dir):
     """Task: learn more of each performer's faces from scenes and images
-    where they're the only performer (and that face looks like them)."""
+    where they're the only performer (and that face looks like them).
+    Each run rebuilds those learned faces from the items that have the
+    performer today, so a face learned from an item you've since taken them
+    off is forgotten (it would keep suggesting them for faces like it), and
+    items on "Faces: skip items with these tags" (drawings) never teach."""
     cfg = settings(stash, plugin_dir)
+    skip = face_skip_keys(stash, cfg)
     index = update_face_index(stash, cfg, plugin_dir)
     base = {pid: v["embs"] for pid, v in index.items() if v.get("embs")}
     cache = FaceCache(plugin_dir, stash, cfg)
@@ -12141,6 +15269,8 @@ def run_face_learn_tagged(stash, plugin_dir):
             progress(n / max(total, 1))
             if len(item.get("performers") or []) != 1 or item["performers"][0]["id"] not in base:
                 continue  # (its performers changed since it was listed)
+            if f"{kind}:{item['id']}" in skip:
+                continue  # (a drawing or the like: its faces don't teach)
             pid = item["performers"][0]["id"]
             try:
                 groups = cache.groups(stash, cfg, kind, item)
@@ -12153,25 +15283,270 @@ def run_face_learn_tagged(stash, plugin_dir):
                 for emb in faces:
                     score = max(_dot(emb, e) for e in base[pid])
                     if score >= FACE_SAME_AS_PROFILE:
-                        found[pid].append((score, emb))
+                        found[pid].append((score, emb, f"{kind}:{item['id']}"))
             saved = save_by_time(cache, saved)
     finally:
         cache.save()
-    grew = 0
+    # Each learned face remembers the item it came from ("tagged_src"). It's forgotten when that item still
+    # exists but no longer has the performer (you took them off a wrong photo) or is skipped (a drawing);
+    # a face whose item is gone (deleted, rescanned) is kept. Faces learned before sources were kept are
+    # matched to their item once, here.
+    on_items = defaultdict(set)  # performer id -> keys of the items they're on today
+    for k in ("scene", "image"):
+        for i in iter_items(stash, k, {"performer_count": {"value": 0, "modifier": "GREATER_THAN"}}, "id performers { id }"):
+            for p in i.get("performers") or []:
+                on_items[p["id"]].add(f"{k}:{i['id']}")
+    face_at, decoded = {}, None  # fingerprint -> the item it's in; and all faces decoded (only if needed)
+    for key, v in _face_items_all(plugin_dir).items():  # (skipped items too: the cache hides them)
+        for g in v.get("f") or []:
+            for x in g:
+                face_at.setdefault(x, key)
+
+    face_keys = set(face_at.values())  # (items that still exist)
+
+    def source_of(x):
+        nonlocal decoded
+        if x in face_at:
+            return face_at[x]
+        if decoded is None:
+            decoded = [(unq8(y), key) for y, key in face_at.items()]
+        e = unq8(x)
+        best = max(decoded, key=lambda d: _dot(e, d[0]), default=None)
+        return best[1] if best and _dot(e, best[0]) >= 0.98 else ""   # ("": its item is gone)
+    grew, forgot, forgot_who = 0, 0, []
     with locked_face_index(plugin_dir) as idx:
-        for pid, faces in found.items():
-            entry = idx.get(pid)
-            if not entry:
+        for pid, entry in idx.items():
+            if pid not in base:
                 continue
-            before = len(entry.get("tagged", []))
-            # most like them first, but keep a spread (near copies are skipped)
-            for _, emb in sorted(faces, key=lambda x: -x[0]):
-                if len(entry.get("tagged", [])) >= FACE_MAX_TAGGED:
+            if entry.get("no_learn"):  # ("Stop learning faces for them": their profile picture only)
+                entry["tagged"], entry["tagged_src"] = [], []
+                continue
+            old = list(entry.get("tagged", []))
+            src = list(entry.get("tagged_src") or [])
+            src = (src + [None] * len(old))[:len(old)]
+            keep, keep_src = [], []
+            for x, k in zip(old, src):
+                if k is None:
+                    k = source_of(x)
+                # (from a skipped item - a drawing - or one that still exists but no longer has them)
+                stale = bool(k) and (k in skip or (k in face_keys and k not in on_items.get(pid, ())))
+                if not stale:
+                    keep.append(x)
+                    keep_src.append(k)
+            gone = len(old) - len(keep)
+            if gone:
+                forgot += gone
+                forgot_who.append(f"{entry.get('name') or pid} ({gone})")
+            # then today's new ones: most like them first, keeping a spread (near copies skipped), never a face you
+            # stopped learning ("Stop learning this face" on Healthy tags)
+            never = [unq8(x) for x in entry.get("never") or []]
+            fresh = {"tagged": keep}
+            for _, emb, k in sorted(found.get(pid, []), key=lambda x: -x[0]):
+                if len(fresh["tagged"]) >= FACE_MAX_TAGGED:
                     break
-                _add_fingerprint(entry, "tagged", q8(emb), FACE_MAX_TAGGED)
-            grew += len(entry.get("tagged", [])) > before
+                if never and any(_dot(unq8(q8(emb)), n) >= FACE_NEVER_SAME for n in never):
+                    continue
+                if _add_fingerprint(fresh, "tagged", q8(emb), FACE_MAX_TAGGED):
+                    keep_src.append(k)
+            grew += len(fresh["tagged"]) > len(keep)
+            entry["tagged"] = fresh["tagged"]
+            conf_keep = [x for x in entry.get("conf", []) if source_of(x) not in skip]
+            if len(conf_keep) < len(entry.get("conf", [])):
+                gone_c = len(entry["conf"]) - len(conf_keep)
+                forgot += gone_c
+                forgot_who.append(f"{entry.get('name') or pid} ({gone_c} accepted, from skipped items)")
+                entry["conf"] = conf_keep
+            entry["tagged_src"] = keep_src[-len(fresh["tagged"]):] if fresh["tagged"] else []
     progress(1)
-    log("info", f"Done: learned more faces for {grew} performer(s).")
+    log("info", f"Done: learned more faces for {grew} performer(s)."
+        + (f" Forgot {forgot} face(s) learned from items that no longer have the performer (or are skipped): "
+           + ", ".join(forgot_who[:20]) + (" ..." if len(forgot_who) > 20 else "") if forgot else ""))
+
+
+FACE_LOOK_K = 20  # look-alike pictures that vote
+
+
+_PERF_ITEMS = {}
+
+
+def items_with_performers(stash):
+    """{item key: (performer ids, gallery ids)} for every scene and image that has a performer: what Review -> Faces
+    needs to know about the library (on a big one most items have nobody, so they aren't all listed). Listed once
+    per request."""
+    hit = _PERF_ITEMS.get(id(stash))
+    if hit and time.time() - hit[0] < 60:
+        return hit[1]
+    out = {}
+    for kind, q, f in (("scene", "findScenes", "scenes"), ("image", "findImages", "images")):
+        for x in find_all(stash, q, f, "performers { id } galleries { id }", {"performer_count": {"value": 0, "modifier": "GREATER_THAN"}}):
+            out[f"{kind}:{x['id']}"] = ({p0["id"] for p0 in x.get("performers") or []}, {g["id"] for g in x.get("galleries") or []})
+    _PERF_ITEMS[id(stash)] = (time.time(), out)
+    return out
+
+
+FACE_LOOK_VOTES = "face_look_votes.json"  # Review -> Faces' look-alike votes, kept FACE_LOOK_VOTES_SECS
+FACE_LOOK_VOTES_SECS = 30 * 60
+FACE_LOOK_REVIEW_MAX = 20000  # items nobody is on asked about at a time, newest first (a big library has millions)
+
+
+def look_votes_for_review(stash, cfg, plugin_dir, perf_items):
+    """look_performer_votes for the items nobody is on, for Review -> Faces: worked out over the whole library (a
+    look-alike search of every such picture) at most every 30 minutes, or when the look-alike scan changes - not on
+    every page load. Answers since are still honoured: an item that got a performer, or a No, is left out live."""
+    path = os.path.join(plugin_dir, FACE_LOOK_VOTES)
+    sig = [scans_sig(plugin_dir, "look_items.json"), sorted(cfg["ai"].get("face_skip_tags") or [])]
+    with contextlib.suppress(OSError, ValueError, KeyError, TypeError):
+        with open(path) as f:
+            saved = json.load(f)
+        if time.time() - saved["at"] < FACE_LOOK_VOTES_SECS and saved["sig"] == json.loads(json.dumps(sig)):
+            return {k: tuple(v) for k, v in saved["votes"].items()}
+    looks = LookCache(plugin_dir).data
+    skip = face_skip_keys(stash, cfg)
+    empty = [k for k, e in looks.items() if (e or {}).get("e") and k.split(":")[0] in ("scene", "image")
+             and k not in perf_items and k not in skip]
+    empty.sort(key=lambda k: -int(k.split(":")[1]))
+    votes = look_performer_votes(stash, cfg, plugin_dir, empty[:FACE_LOOK_REVIEW_MAX], perf_items, looks)
+    tmp = f"{path}.{os.getpid()}.tmp"
+    with contextlib.suppress(OSError):
+        with open(tmp, "w") as f:
+            json.dump({"at": time.time(), "sig": sig, "votes": votes}, f)
+        _replace(tmp, path)
+    return votes
+
+
+def look_performer_votes(stash, cfg, plugin_dir, keys, perf_items=None, looks=None):
+    """For each item key: (performer id, share of the weighted votes, how many voted) from its closest look-alike
+    pictures that have performers (CLIP fingerprints; the item itself, its gallery-mates and skipped items - drawings -
+    left out). Items without a fingerprint are missing from the result."""
+    looks = looks if looks is not None else LookCache(plugin_dir).data
+    skip = face_skip_keys(stash, cfg)
+    perf_items = perf_items if perf_items is not None else items_with_performers(stash)
+    perf_of = {k: sorted(v[0]) for k, v in perf_items.items() if k not in skip and (looks.get(k) or {}).get("e")}
+    gal_of = {k: v[1] for k, v in perf_items.items()}
+    base = sorted(perf_of)
+    qs = [k for k in keys if (looks.get(k) or {}).get("e") and k not in skip]
+    # (the galleries of the items asked about that nobody is on - looked up for those only, not the whole library)
+    for kind, q, f in (("scene", "findScenes", "scenes"), ("image", "findImages", "images")):
+        ids = [k.split(":")[1] for k in qs if k.startswith(kind + ":") and k not in gal_of]
+        for at in range(0, len(ids), 1000):
+            for x in find_by_ids(stash, q, f, ids[at:at + 1000], "id galleries { id }"):
+                gal_of[f"{kind}:{x['id']}"] = {g["id"] for g in x.get("galleries") or []}
+    if not base or not qs:
+        return {}
+    nn = look_knn(cfg, [looks[k]["e"] for k in qs] + [looks[k]["e"] for k in base], list(range(len(qs), len(qs) + len(base))), FACE_LOOK_K + 30)
+    out = {}
+    for k, near in zip(qs, nn[:len(qs)]):
+        g = gal_of.get(k) or set()
+        near = [(j - len(qs), d) for j, d in near if base[j - len(qs)] != k and not (g & (gal_of.get(base[j - len(qs)]) or set()))][:FACE_LOOK_K]
+        if not near:
+            continue
+        top = near[0][1] / 16129
+        votes, tot = defaultdict(float), 0.0
+        for j, d in near:
+            w = math.exp((d / 16129 - top) / LOOK_TEMP)
+            tot += w
+            for p0 in perf_of[base[j]]:
+                votes[p0] += w
+        p0, v = max(votes.items(), key=lambda x: x[1])
+        out[k] = (p0, v / tot, len(near))
+    return out
+
+
+def run_face_bars(stash, plugin_dir, preview=False):
+    """Task: learn each performer's face bars from your library - every item where you tagged one performer (their faces
+    learned from that item hidden, so it can't vouch for itself) and your No answers in Review → Faces. For adding by
+    itself: the lowest likeness where matches of them were right 97% of the time; for suggesting, a higher bar only for
+    "magnets" (often wrong). Performers with too little to judge keep the settings' bars. Saved to face_bars.json."""
+    cfg = settings(stash, plugin_dir)
+    face_helper(cfg, [])  # (fails early if the helper isn't running)
+    index = load_face_index(plugin_dir)
+    items_all = _face_items_all(plugin_dir)
+    skip = face_skip_keys(stash, cfg)
+    known, owner, src = [], [], []
+    for pid, e in index.items():
+        for v in e.get("embs") or []:
+            known.append(q8(v)); owner.append(pid); src.append(None)
+        srcs = list(e.get("tagged_src") or [])
+        for n, x in enumerate(e.get("tagged") or []):
+            known.append(x); owner.append(pid); src.append(srcs[n] if n < len(srcs) else None)
+        for x in e.get("conf") or []:
+            known.append(x); owner.append(pid); src.append(None)
+    if not known:
+        log("info", "No performer faces known yet - run \"Faces: learn performers' faces\" first.")
+        return
+    one = {}
+    for kind in ("scene", "image"):
+        for x in iter_items(stash, kind, {"performer_count": {"value": 1, "modifier": "EQUALS"}}, "id performers { id }"):
+            k = f"{kind}:{x['id']}"
+            if k not in skip and x.get("performers") and x["performers"][0]["id"] in index:
+                one[k] = x["performers"][0]["id"]
+    said_no = [(k, pid) for pid, e in index.items() for k in (e.get("not") or []) if k not in skip]
+    keys = sorted(set(one) | {k for k, _ in said_no})
+    faces, face_item = [], []
+    for k in keys:
+        v = items_all.get(k) or {}
+        for g in (v.get("f") or [])[:v.get("n", len(v.get("f") or []))]:
+            for x in g:
+                faces.append(x); face_item.append(k)
+    log("info", f"Learning performers' face bars from {len(one):,} item(s) with one performer and {len(said_no):,} No answer(s) "
+        f"({len(faces):,} faces, {len(known):,} known faces)...")
+    nn = _knn_call(cfg, faces + known, list(range(len(faces), len(faces) + len(known))), 60) if faces else []
+    best = defaultdict(dict)  # item -> {performer: best likeness}
+    for fi, near in enumerate(nn[:len(faces)]):
+        k = face_item[fi]
+        progress(0.8 * fi / max(len(faces), 1))
+        for j, dot in near:
+            j -= len(faces)
+            if j < 0 or src[j] == k or dot >= 0.98 * 16129:
+                continue  # (learned from this item, or this very face: hidden)
+            p, v = owner[j], dot / 16129
+            if v > best[k].get(p, -1):
+                best[k][p] = v
+    judged = defaultdict(list)  # performer -> [(likeness, right)]
+    def top_of(k):
+        b = sorted(best.get(k, {}).items(), key=lambda x: -x[1])
+        if not b or (len(b) > 1 and b[0][1] - b[1][1] < FACE_MARGIN):
+            return None
+        return b[0]
+    for k, truth in one.items():
+        t = top_of(k)
+        if t:
+            judged[t[0]].append((t[1], t[0] == truth))
+    for k, pid in said_no:
+        t = top_of(k)
+        if t and t[0] == pid:
+            judged[pid].append((t[1], False))
+    bars = {"add": {}, "suggest": {}}
+    for which, aim in (("add", FACE_BAR_ADD_AIM), ("suggest", FACE_BAR_SUGGEST_AIM)):
+        for pid, lst in judged.items():
+            lst.sort(key=lambda x: -x[0])
+            bar, right, n = None, 0, 0
+            for v, ok in lst:
+                n += 1
+                right += ok
+                if n >= FACE_BAR_MIN_JUDGED and right / n >= aim:
+                    bar = v
+            if bar is None and len(lst) >= 2 * FACE_BAR_MIN_JUDGED:
+                bar = 0.9  # (never right often enough: only near-certain matches)
+            if bar is None:
+                continue
+            bar = round(min(0.9, max(0.30, bar)), 3)
+            if which == "add" or bar >= FACE_BAR_MAGNET:
+                bars[which][pid] = bar
+    progress(1)
+    nm = lambda p: (index.get(p) or {}).get("name") or p
+    high = sorted(bars["add"].items(), key=lambda x: -x[1])[:6]
+    log("info", f"{'Preview: ' if preview else ''}{len(bars['add'])} performer(s) got their own bar for adding by itself "
+        f"(the rest keep {round(cfg['ai']['face_auto_min'] * 100)}%); {len(bars['suggest'])} \"magnet(s)\" need more to be suggested: "
+        + ", ".join(f"{nm(p)} {round(v * 100)}%" for p, v in sorted(bars["suggest"].items(), key=lambda x: -x[1])[:12])
+        + ". Strictest for adding: " + ", ".join(f"{nm(p)} {round(v * 100)}%" for p, v in high) + ".")
+    if preview:
+        log("info", "Preview done: nothing was saved.")
+        return
+    with locked_json(os.path.join(plugin_dir, FACE_BARS)) as d:
+        d.clear()
+        d.update(at=int(time.time()), **bars)
+    log("info", "Done: saved. Adding by itself now uses each performer's bar; Review raises it only for the magnets.")
 
 
 def run_look_similar(stash, plugin_dir, kind, item_id, limit=40):
@@ -12287,7 +15662,7 @@ def run_face_lookalikes(stash, plugin_dir, performer_id, limit=80):
             continue
         if len(out) >= limit:
             break
-        sure = (best >= cfg["ai"]["face_auto_min"] + (0.05 if kind == "image" else 0) and best - rival >= FACE_MARGIN
+        sure = (best >= face_bar(cfg, performer_id, "add") + (0.05 if kind == "image" else 0) and best - rival >= FACE_MARGIN
                 and (kind == "image" or pictures >= 2))
         out.append({"kind": kind, "id": iid, "score": round(best * 100), "pictures": pictures,
                     "rival": round(rival * 100), "sure": sure, "emb": q8(emb)})
@@ -14245,8 +17620,8 @@ def run_capabilities(stash, plugin_dir):
         out["ollama"] = want in names
     with contextlib.suppress(Exception):
         out["auto_seek"] = _video_model_ready(video_model_dir(plugin_dir)) or bool(auto_seek_dir(plugin_dir))
-    with contextlib.suppress(OSError):
-        out["looks"] = os.path.getsize(os.path.join(plugin_dir, "look_items.json")) > 1000
+    with contextlib.suppress(Exception):
+        out["looks"] = store_count(plugin_dir, "looks") > 1
     # for the setup guide: where things are looked for
     out["docker"] = os.path.exists("/.dockerenv")
     out["windows"] = os.name == "nt"  # (Stash itself on Windows: the setup page shows setup.ps1)
@@ -14278,12 +17653,16 @@ def run_diagnose(stash, plugin_dir):
     try:
         usage = shutil.disk_usage(plugin_dir)
         free_gb = usage.free / 1e9
-        size = sum(os.path.getsize(os.path.join(plugin_dir, f)) for f in os.listdir(plugin_dir) if f.endswith(".json"))
+        size = sum(os.path.getsize(os.path.join(plugin_dir, f)) for f in os.listdir(plugin_dir) if f.endswith((".json", ".db")))
         out.append(_check("Stash", "Disk space", "ok" if free_gb > 2 else "warn",
                           f"{free_gb:.1f} GB free; the add-on's saved data uses {size / 1e6:.1f} MB.",
                           "" if free_gb > 2 else "Free up some space: scans and the saved fingerprints need room to grow."))
     except OSError:
         pass
+    try:  # (the database the scan records are kept in, since 1.13)
+        out += store_checks(plugin_dir)
+    except Exception as e:  # noqa: BLE001
+        out.append(_check("Database", "Database", "fail", f"{type(e).__name__}: {e}", 'Run "Data: check the database" for details.'))
     try:
         out.append(_check("Stash", "ffmpeg (video frames)", "ok", ffmpeg_path(stash)))
     except Exception as e:
@@ -15826,7 +19205,7 @@ def marker_scene_tags(stash, cfg, plugin_dir, excluded, fresh=False):
     or look-alikes."""
     try:
         ai_tag = ai_marker_tag(stash, create=False)[0]
-        markers = all_markers(stash, f"{MARKER_REVIEW_FIELDS} screenshot")
+        markers = review_markers(stash)
         if not markers:
             return {}
         found, _ = _marker_tag_candidates(stash, cfg, plugin_dir, excluded, markers, ai_tag, fresh)
@@ -15938,7 +19317,7 @@ def run_marker_tag_review(stash, plugin_dir, tag=None, limit=40, skip=(), fresh=
     cfg = settings(stash, plugin_dir)
     live, excluded = tag_lookup(stash, cfg, plugin_dir)
     ai_tag = ai_marker_tag(stash, create=False)[0]
-    markers = all_markers(stash, MARKER_REVIEW_FIELDS)
+    markers = review_markers(stash)
     if not markers:
         raise NotReady('no markers yet - add some with "AI markers" on a scene, or the AI markers task')
     found, names = _marker_tag_candidates(stash, cfg, plugin_dir, excluded, markers, ai_tag, fresh)
@@ -16183,7 +19562,7 @@ def _pose_candidates(stash, cfg, plugin_dir, excluded, fresh=False):
     if not names:
         raise NotReady("no pose tags yet: make tags named " + ", ".join(pose_tag_names(stash)[:5])
                            + "… (or set your own in the add-on's settings, \"Poses: pose tags to suggest\"), then tag a few pictures with each")
-    markers = all_markers(stash, MARKER_REVIEW_FIELDS)
+    markers = review_markers(stash)
     scene_of = {f"marker:{m['id']}": m["scene"]["id"] for m in markers}
     have = {k: v for k, v in all_item_tags(stash).items() if k.startswith("image:")}
     for m in markers:
@@ -16964,3 +20343,351 @@ def run_tag_outline_undo(stash, plugin_dir):
     log("info", f"Tag hierarchy undone: {len(target)} tag(s) back under their old parents, {removed} new tag(s) removed"
                 + (f"; kept (in use now): {', '.join(kept)}" if kept else "") + ".")
     return {"restored": len(target), "removed": removed, "kept": kept}
+
+
+# --- Healthy tags: the buttons that do a suggested fix ---------------------
+# Each fix is {"kind": "fix", "op": ..., "label", "confirm", ...}; the page
+# asks first, runs it here and offers Undo with what this returns.
+HEALTH_SKIP_TAG = "Skip learning"   # (the tag "Don't learn from this gallery" puts on a gallery, when no skip tag is set yet)
+IDENTIFY_FIELDS = ("fieldOptions { field strategy createMissing } setCoverImage setOrganized includeMalePerformers "
+                   "performerGenders skipMultipleMatches skipMultipleMatchTag skipSingleNamePerformers skipSingleNamePerformerTag")
+
+
+def _fix(op, label, confirm, **args):
+    return {"kind": "fix", "op": op, "label": label, "confirm": confirm, **args}
+
+
+def _bulk_tag(stash, kind, ids, tag, mode):
+    ids = [str(i) for i in ids]
+    if not ids:
+        return
+    m = {"scene": "bulkSceneUpdate(input: $i) { id }", "image": "bulkImageUpdate(input: $i) { id }",
+         "gallery": "bulkGalleryUpdate(input: $i) { id }"}[kind]
+    t = {"scene": "BulkSceneUpdateInput", "image": "BulkImageUpdateInput", "gallery": "BulkGalleryUpdateInput"}[kind]
+    for i in range(0, len(ids), BULK_BATCH):
+        stash.call(f"mutation($i: {t}!) {{ {m} }}", {"i": {"ids": ids[i:i + BULK_BATCH], "tag_ids": {"ids": [str(tag)], "mode": mode}}})
+
+
+def _owner_tags_set(stash, kind, oid, tag, on):
+    """A studio's or marker's tags, with this tag put on or taken off. True when something changed."""
+    if kind == "studio":
+        x = stash.call(f"{{ findStudio(id: {oid}) {{ tags {{ id }} }} }}")["findStudio"]
+        q, t = "studioUpdate(input: $i) { id }", "StudioUpdateInput"
+    else:
+        x = next(iter(stash.call("query($i: [ID!]) { findSceneMarkers(ids: $i) { scene_markers { id tags { id } } } }",
+                                 {"i": [str(oid)]})["findSceneMarkers"]["scene_markers"]), None)
+        q, t = "sceneMarkerUpdate(input: $i) { id }", "SceneMarkerUpdateInput"
+    if not x:
+        return False
+    have = [y["id"] for y in x.get("tags") or []]
+    new = (have + [str(tag)]) if on and str(tag) not in have else [y for y in have if y != str(tag)] if not on else have
+    if new == have:
+        return False
+    stash.call(f"mutation($i: {t}!) {{ {q} }}", {"i": {"id": str(oid), "tag_ids": new}})
+    return True
+
+
+def _identify_defaults(stash):
+    d = stash.call("{ configuration { defaults { identify { sources { source { stash_box_index stash_box_endpoint scraper_id } "
+                   f"options {{ {IDENTIFY_FIELDS} }} }} options {{ {IDENTIFY_FIELDS} }} }} }} }} }}")
+    return (d["configuration"]["defaults"] or {}).get("identify") or {}
+
+
+def _identify_save(stash, ident):
+    def opts(o):
+        if not o:
+            return None
+        o = {k: v for k, v in o.items() if v is not None}
+        o["fieldOptions"] = [{k: v for k, v in f.items() if v is not None} for f in o.get("fieldOptions") or []]
+        return o
+    inp = {"sources": [{"source": {k: v for k, v in (s.get("source") or {}).items() if v is not None},
+                        **({"options": opts(s["options"])} if s.get("options") else {})} for s in ident.get("sources") or []],
+           "options": opts(ident.get("options")) or {}}
+    stash.call("mutation($i: ConfigDefaultSettingsInput!) { configureDefaults(input: $i) { deleteFile } }", {"i": {"identify": inp}})
+
+
+def _night_order(stash, plugin_dir):
+    return list((settings(stash, plugin_dir)["ai"].get("night_jobs") or {}).get("order") or [])
+
+
+def _same_job(a, b):
+    return (a.get("stash") and a.get("stash") == b.get("stash")) or (a.get("task") and a.get("task") == b.get("task"))
+
+
+def run_health_fix(stash, plugin_dir, data):
+    """Do one fix from the Healthy tags page. {"done": "what was done", "undo": {...} or None}."""
+    op = data.get("op")
+    tag = str(data.get("tag") or "")
+    if op == "tag_off_items":  # the tag off these items (they then stay off: the add-on's jobs leave them alone)
+        by = defaultdict(list)
+        for k in data.get("items") or []:
+            kind, _, iid = str(k).partition(":")
+            if kind in ("scene", "image"):
+                by[kind].append(iid)
+        for kind, ids in by.items():
+            _bulk_tag(stash, kind, ids, tag, "REMOVE")
+        n = sum(len(v) for v in by.values())
+        return {"done": f"Taken off {n} item(s)", "undo": {"op": "tag_on", "tag": tag, **{k + "s": v for k, v in by.items()}}}
+    if op == "tag_off_gallery_pics":  # the tag off a gallery and its pictures
+        g = str(data["gallery"])
+        ids = [x["id"] for x in stash.call(
+            "query($g: [ID!], $t: [ID!]) { findImages(image_filter: {galleries: {value: $g, modifier: INCLUDES}, "
+            "tags: {value: $t, modifier: INCLUDES}}, filter: {per_page: -1}) { images { id } } }", {"g": [g], "t": [tag]})["findImages"]["images"]]
+        on_gal = tag in {t["id"] for t in (stash.call(f"{{ findGallery(id: {g}) {{ tags {{ id }} }} }}")["findGallery"] or {}).get("tags") or []}
+        _bulk_tag(stash, "image", ids, tag, "REMOVE")
+        if on_gal:
+            _bulk_tag(stash, "gallery", [g], tag, "REMOVE")
+        return {"done": f"Taken off {len(ids)} picture(s)" + (" and the gallery" if on_gal else ""),
+                "undo": {"op": "tag_on", "tag": tag, "images": ids, "gallerys": [g] if on_gal else []}}
+    if op == "rule_clean":  # a ruled tag off every item that breaks its rule (not the ones you said are right)
+        r = rule_items(stash, settings(stash, plugin_dir), plugin_dir, tag, limit=10 ** 9)
+        by = defaultdict(list)
+        for it in r["items"]:
+            by[it["kind"]].append(it["id"])
+        for kind, ids in by.items():
+            _bulk_tag(stash, kind, ids, tag, "REMOVE")
+        n = sum(len(v) for v in by.values())
+        return {"done": f"Taken off {n} item(s) that didn't fit the rule", "undo": {"op": "tag_on", "tag": tag, **{k + "s": v for k, v in by.items()}} if n else None}
+    if op == "tag_off_owner_all":  # the tag off a performer / gallery / studio and every scene and image of theirs
+        kind, oid = data["owner"], str(data["id"])
+        flt = {"performer": "performers", "gallery": "galleries", "studio": "studios"}[kind]
+        has = {"tags": {"value": [tag], "modifier": "INCLUDES", "depth": 0}, flt: {"value": [oid], "modifier": "INCLUDES"}}
+        by = {}
+        for k2, q, f in (("scene", "findScenes", "scenes"), ("image", "findImages", "images")):
+            by[k2] = [x["id"] for x in find_all(stash, q, f, "", has)]
+            _bulk_tag(stash, k2, by[k2], tag, "REMOVE")
+        undo = {"op": "tag_on", "tag": tag, "scenes": by["scene"], "images": by["image"]}
+        if kind == "gallery":
+            _bulk_tag(stash, "gallery", [oid], tag, "REMOVE")
+            undo["gallerys"] = [oid]
+        elif kind == "performer":
+            have = [x["id"] for x in stash.call(f"{{ findPerformer(id: {oid}) {{ tags {{ id }} }} }}")["findPerformer"]["tags"]]
+            if tag in have:
+                stash.call("mutation($i: PerformerUpdateInput!) { performerUpdate(input: $i) { id } }", {"i": {"id": oid, "tag_ids": [x for x in have if x != tag]}})
+                undo["performers"] = [oid]
+        elif _owner_tags_set(stash, "studio", oid, tag, False):
+            undo["studios"] = [oid]
+        n = len(by["scene"]) + len(by["image"])
+        return {"done": f"Taken off the {kind} and {n} of their item(s)", "undo": undo}
+    if op == "tag_off_owner":  # the tag off the gallery or studio that copies it
+        kind, oid = data["owner"], str(data["id"])
+        if kind == "gallery":
+            _bulk_tag(stash, "gallery", [oid], tag, "REMOVE")
+            return {"done": "Taken off the gallery", "undo": {"op": "tag_on", "tag": tag, "gallerys": [oid]}}
+        if kind == "performer":
+            have = [x["id"] for x in stash.call(f"{{ findPerformer(id: {oid}) {{ tags {{ id }} }} }}")["findPerformer"]["tags"]]
+            if tag not in have:
+                return {"done": "They didn't have it", "undo": None}
+            stash.call("mutation($i: PerformerUpdateInput!) { performerUpdate(input: $i) { id } }", {"i": {"id": oid, "tag_ids": [x for x in have if x != tag]}})
+            return {"done": "Taken off the performer", "undo": {"op": "tag_on", "tag": tag, "performers": [oid]}}
+        changed = _owner_tags_set(stash, "studio", oid, tag, False)
+        return {"done": "Taken off the studio" if changed else "The studio didn't have it", "undo": {"op": "tag_on", "tag": tag, "studios": [oid]} if changed else None}
+    if op == "tag_off_markers":  # the tag off a scene's markers (not a marker's main tag, which a marker needs)
+        ms = stash.call(f"{{ findScene(id: {data['scene']}) {{ scene_markers {{ id primary_tag {{ id }} tags {{ id }} }} }} }}")["findScene"]["scene_markers"]
+        done = [m["id"] for m in ms if tag in {t["id"] for t in m.get("tags") or []} and _owner_tags_set(stash, "marker", m["id"], tag, False)]
+        main = sum(1 for m in ms if (m.get("primary_tag") or {}).get("id") == tag)
+        return {"done": f"Taken off {len(done)} marker(s)" + (f"; {main} marker(s) have it as their main tag - change those by hand" if main else ""),
+                "undo": {"op": "tag_on", "tag": tag, "markers": done} if done else None}
+    if op == "ignore_auto_tag":
+        on = data.get("value", True) is not False
+        stash.call("mutation($i: TagUpdateInput!) { tagUpdate(input: $i) { id } }", {"i": {"id": tag, "ignore_auto_tag": on}})
+        return {"done": "Auto Tag now leaves it alone" if on else "Auto Tag uses it again",
+                "undo": {"op": "ignore_auto_tag", "tag": tag, "value": not on}}
+    if op in ("identify_tags_ignore", "identify_no_organized", "identify_restore"):
+        before = _identify_defaults(stash)
+        if op == "identify_restore":
+            new = data["identify"]
+        else:
+            new = json.loads(json.dumps(before))
+            for o in [new.get("options") or {}] + [s.get("options") for s in new.get("sources") or [] if s.get("options")]:
+                if op == "identify_no_organized":
+                    if o.get("setOrganized"):
+                        o["setOrganized"] = False
+                else:
+                    for f in o.get("fieldOptions") or []:
+                        if f.get("field") == "tags":
+                            f["strategy"] = "IGNORE"
+        _identify_save(stash, new)
+        return {"done": {"identify_tags_ignore": "Identify's Tags option is now Ignore", "identify_no_organized": "Identify no longer marks scenes organized",
+                         "identify_restore": "Identify's options are back as they were"}[op],
+                "undo": {"op": "identify_restore", "identify": before} if op != "identify_restore" else None}
+    if op == "skip_gallery":  # tag the gallery with a skip tag (its pictures then don't teach the look-alikes)
+        cfg = settings(stash, plugin_dir)
+        name = (cfg["ai"]["tag_skip_tags"] or [None])[0]
+        skip_id = find_tag(stash, name) if name else None
+        made = False
+        if not skip_id:
+            skip_id, made = ensure_tag(stash, HEALTH_SKIP_TAG)
+            name = HEALTH_SKIP_TAG
+            cur = (stash.call("{ configuration { plugins } }")["configuration"]["plugins"] or {}).get(AI_ID) or {}
+            have = [x.strip() for x in str(cur.get("tagSkipTags") or "").split(",") if x.strip()]
+            if name.lower() not in {x.lower() for x in have}:
+                stash.call("mutation($id: ID!, $i: Map!) { configurePlugin(plugin_id: $id, input: $i) }",
+                           {"id": AI_ID, "i": dict(cur, tagSkipTags=", ".join(have + [name]))})
+        _bulk_tag(stash, "gallery", [data["gallery"]], skip_id, "ADD")
+        return {"done": f"Tagged the gallery {name}" + (f' (new tag, added to "Tags: skip items with these tags")' if made else "")
+                + " - its pictures no longer teach the look-alikes", "undo": {"op": "tag_on", "tag": skip_id, "off": True, "gallerys": [str(data["gallery"])]}}
+    if op in ("night_remove", "night_move_before", "night_restore"):
+        order = _night_order(stash, plugin_dir)
+        if op == "night_restore":
+            new = data["order"]
+        elif op == "night_remove":
+            new = [i for i in order if not _same_job(i, data["job"])]
+        else:
+            item = next((i for i in order if _same_job(i, data["job"])), None)
+            rest = [i for i in order if not _same_job(i, data["job"])]
+            at = next((n for n, i in enumerate(rest) if _same_job(i, data["before"])), len(rest))
+            new = rest[:at] + ([item] if item else []) + rest[at:]
+        run_nightly_save(stash, plugin_dir, {"which": "night", "order": new})
+        return {"done": {"night_remove": "Taken out of the nightly list", "night_move_before": "Moved in the nightly list",
+                         "night_restore": "The nightly list is back as it was"}[op],
+                "undo": {"op": "night_restore", "order": order} if op != "night_restore" else None}
+    if op == "set_aim":  # "Tags: how often look-alike tags should be right" and the bars learned again
+        cur = (stash.call("{ configuration { plugins } }")["configuration"]["plugins"] or {}).get(AI_ID) or {}
+        before = cur.get("aiLookAim")
+        value = max(30, min(95, int(data["value"])))
+        stash.call("mutation($id: ID!, $i: Map!) { configurePlugin(plugin_id: $id, input: $i) }", {"id": AI_ID, "i": dict(cur, aiLookAim=value)})
+        stash.call("mutation($p: ID!, $t: String!) { runPluginTask(plugin_id: $p, task_name: $t) }",
+                   {"p": AI_ID, "t": "Tags: learn each tag's bar (for look-alike tags)"})
+        changed = str(before or 60) != str(value)
+        return {"done": (f"Now aiming at {value}% right - " if changed else "") + "learning the bars again (Settings → Tasks, a minute or two)",
+                "undo": {"op": "set_aim", "value": int(before) if str(before or "").strip() else 60} if changed else None}
+    if op == "face_forget":  # a performer's learned / accepted faces: the bad ones, all of them, or one
+        pid, which = str(data["performer"]), data.get("which", "bad")
+        cfg = settings(stash, plugin_dir)
+        bad = set()
+        if which == "bad":
+            bad = {x["fp"] for x in face_sources(stash, cfg, plugin_dir, pid) if x["status"] in ("drawing", "not_on")}
+        with locked_face_index(plugin_dir) as idx:
+            entry = idx.get(pid)
+            if not entry:
+                raise RuntimeError("no such performer in the face index")
+            before = {k: list(entry.get(k) or []) for k in ("tagged", "tagged_src", "conf", "never")}
+            def drop(fp):
+                return which == "all" or (which == "bad" and fp in bad) or (which in ("one", "never") and fp == data.get("fp"))
+            if which == "never" and data.get("fp") and data["fp"] not in entry.get("never", []):
+                entry["never"] = (entry.get("never") or []) + [data["fp"]]
+            keep_t = [(fp, sc) for fp, sc in zip(before["tagged"], before["tagged_src"] + [None] * len(before["tagged"])) if not drop(fp)]
+            entry["tagged"] = [fp for fp, _ in keep_t]
+            entry["tagged_src"] = [sc for _, sc in keep_t]
+            entry["conf"] = [fp for fp in before["conf"] if not drop(fp)]
+            gone = len(before["tagged"]) + len(before["conf"]) - len(entry["tagged"]) - len(entry["conf"])
+        if which == "never":
+            return {"done": "Forgotten - it won't be learned again", "undo": {"op": "face_restore", "performer": pid, "faces": before}}
+        return {"done": f"Forgot {gone} face(s) - {entry.get('name') or 'they'} now match(es) by the rest" if gone else "Nothing to forget",
+                "undo": {"op": "face_restore", "performer": pid, "faces": before} if gone else None}
+    if op in ("top_tags_clean", "top_tags_restore"):  # take off what Top tags gave that works against the tagging
+        rec_path = None
+        here = os.path.dirname(os.path.abspath(__file__))
+        for d in (here, os.path.join(os.path.dirname(here), "BetterTaggingTools")):
+            if os.path.exists(os.path.join(d, "auto_tags.json")):
+                rec_path = os.path.join(d, "auto_tags.json")
+                break
+        if not rec_path:
+            raise RuntimeError("Top tags has added nothing")
+        if op == "top_tags_restore":
+            with locked_json(rec_path) as rec:
+                for k, t in data["pairs"]:
+                    rec[k] = sorted(set(rec.get(k, [])) | {t}, key=int)
+                    no = "no:" + k
+                    rec[no] = [x for x in rec.get(no, []) if x != t]
+                    if not rec[no]:
+                        rec.pop(no)
+            for k, t in data["pairs"]:
+                if k.startswith("gallery:"):
+                    _bulk_tag(stash, "gallery", [k[8:]], t, "ADD")
+                else:
+                    stash.call("mutation($i: PerformerUpdateInput!) { performerUpdate(input: $i) { id } }",
+                               {"i": {"id": k, "tag_ids": sorted({x["id"] for x in stash.call(f"{{ findPerformer(id: {k}) {{ tags {{ id }} }} }}")["findPerformer"]["tags"]} | {t})}})
+            return {"done": "Undone", "undo": None}
+        cfg = settings(stash, plugin_dir)
+        names = {t["id"]: t["name"].strip().lower() for t in stash.call("{ findTags(filter: {per_page: -1}) { tags { id name } } }")["findTags"]["tags"]}
+        want = (set(cfg["ai"].get("face_skip_tags") or []) | set(cfg["ai"].get("tag_skip_tags") or [])) if data["what"] == "gallery_skip" else set(_rule_names(stash))
+        done = []
+        with locked_json(rec_path) as rec:
+            for k, tids in list(rec.items()):
+                if k.startswith("no:") or (data["what"] == "gallery_skip") != k.startswith("gallery:") or (data["what"] == "who" and ":" in k):
+                    continue
+                if data.get("galleries") is not None and k[8:] not in data["galleries"]:
+                    continue  # (only the ones named: drawn sets keep theirs)
+                hit = [t for t in tids if names.get(t, "") in want]
+                if not hit:
+                    continue
+                rec[k] = [t for t in tids if t not in hit]
+                rec["no:" + k] = sorted(set(rec.get("no:" + k, [])) | set(hit), key=int)  # (and never again)
+                done += [(k, t) for t in hit]
+        for k, t in done:
+            if k.startswith("gallery:"):
+                _bulk_tag(stash, "gallery", [k[8:]], t, "REMOVE")
+            else:
+                have = [x["id"] for x in stash.call(f"{{ findPerformer(id: {k}) {{ tags {{ id }} }} }}")["findPerformer"]["tags"]]
+                stash.call("mutation($i: PerformerUpdateInput!) { performerUpdate(input: $i) { id } }", {"i": {"id": k, "tag_ids": [x for x in have if x != t]}})
+        return {"done": f"Took off {len(done)} tag(s) Top tags had added", "undo": {"op": "top_tags_restore", "pairs": done} if done else None}
+    if op == "health_ok":  # "It's right": don't flag this again
+        with locked_json(os.path.join(plugin_dir, HEALTH_OK)) as ok:
+            ok.setdefault(data["group"], [])
+            for k in data.get("keys") or [data["key"]]:
+                if k not in ok[data["group"]]:
+                    ok[data["group"]].append(k)
+        if data.get("keys"):
+            return {"done": f"{len(data['keys'])} kept - they won't be flagged again",
+                    "undo": {"op": "health_ok_undo", "group": data["group"], "keys": data["keys"]}}
+        return {"done": "Won't be flagged again", "undo": {"op": "health_ok_undo", "group": data["group"], "key": data["key"]}}
+    if op == "health_ok_undo":
+        gone = set(data.get("keys") or [data.get("key")])
+        with locked_json(os.path.join(plugin_dir, HEALTH_OK)) as ok:
+            ok[data["group"]] = [k for k in ok.get(data["group"], []) if k not in gone]
+        return {"done": "Undone", "undo": None}
+    if op == "face_nolearn":  # "Stop learning faces for them" (their profile picture only) - or learn again
+        pid, on = str(data["performer"]), data.get("on", True) is not False
+        with locked_face_index(plugin_dir) as idx:
+            entry = idx.get(pid)
+            if not entry:
+                raise RuntimeError("no such performer in the face index")
+            before = {k: list(entry.get(k) or []) for k in ("tagged", "tagged_src", "conf")}
+            before["no_learn"] = bool(entry.get("no_learn"))
+            if on:
+                entry.update(no_learn=True, tagged=[], tagged_src=[], conf=[])
+            else:
+                entry.pop("no_learn", None)
+        n = len(before["tagged"]) + len(before["conf"])
+        return {"done": (f"Forgot {n} learned face(s); only their profile picture counts now" if on
+                         else "Faces will be learned for them again (the next \"Faces: learn more\")"),
+                "undo": {"op": "face_restore", "performer": pid, "faces": before}}
+    if op == "face_allow":  # the faces you stopped learning for a performer may be learned again
+        with locked_face_index(plugin_dir) as idx:
+            entry = idx.get(str(data["performer"])) or {}
+            before = list(entry.get("never") or [])
+            entry["never"] = []
+        return {"done": f"{len(before)} face(s) may be learned again", "undo": {"op": "face_restore", "performer": str(data["performer"]),
+                                                                              "faces": {"never": before}} if before else None}
+    if op == "face_restore":
+        with locked_face_index(plugin_dir) as idx:
+            entry = idx.get(str(data["performer"]))
+            if entry:
+                faces = dict(data["faces"])
+                if "no_learn" in faces:  # (the switch, as it was)
+                    if faces.pop("no_learn"):
+                        entry["no_learn"] = True
+                    else:
+                        entry.pop("no_learn", None)
+                entry.update(faces)
+        return {"done": "Undone", "undo": None}
+    if op == "merge_tags":  # Stash merges the others into one (their names become its aliases); can't be undone
+        into, srcs = str(data["into"]), [str(x) for x in data.get("from") or [] if str(x) != str(data["into"])]
+        stash.call("mutation($i: TagsMergeInput!) { tagsMerge(input: $i) { id } }", {"i": {"source": srcs, "destination": into}})
+        return {"done": f"Merged {len(srcs)} tag(s) into it", "undo": None}
+    if op == "tag_on":  # (undo of a "take it off")
+        mode = "REMOVE" if data.get("off") else "ADD"
+        for kind in ("scene", "image", "gallery"):
+            _bulk_tag(stash, kind, data.get(kind + "s") or [], tag, mode)
+        for kind in ("studio", "marker"):
+            for oid in data.get(kind + "s") or []:
+                _owner_tags_set(stash, kind, oid, tag, mode == "ADD")
+        for oid in data.get("performers") or []:
+            have = [x["id"] for x in stash.call(f"{{ findPerformer(id: {oid}) {{ tags {{ id }} }} }}")["findPerformer"]["tags"]]
+            new = (have + [tag]) if mode == "ADD" and tag not in have else [x for x in have if x != tag] if mode == "REMOVE" else have
+            if new != have:
+                stash.call("mutation($i: PerformerUpdateInput!) { performerUpdate(input: $i) { id } }", {"i": {"id": oid, "tag_ids": new}})
+        return {"done": "Undone", "undo": None}
+    raise RuntimeError(f"unknown fix: {op}")

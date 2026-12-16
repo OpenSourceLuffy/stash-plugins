@@ -14,6 +14,10 @@
 #                body detector on it (onnxruntime-gpu with CUDA and cuDNN; needs a
 #                current NVIDIA driver). Faces are found on the processor either way
 #   --body       (kept for older instructions; NudeNet is always set up now)
+#   --faces-second-look  also download InsightFace's SCRFD face detector (17 MB, as
+#                Immich uses): when the small detector finds no face, it looks
+#                again - small, sideways, upside-down and half-hidden faces. Its
+#                weights are for NON-COMMERCIAL use only (InsightFace's licence)
 set -e
 HERE="$(cd "$(dirname "$0")" && pwd)"
 DEST="${FACE_HELPER_DIR:-$HOME/Library/Application Support/face-helper}"
@@ -33,6 +37,7 @@ while [ $# -gt 0 ]; do
   case "$1" in
     --from) FROM="$2"; shift 2 ;;
     --body) shift ;;
+    --faces-second-look) SECOND=1; shift ;;
     --listen-all) LISTEN="--host 0.0.0.0"; shift ;;
     --gpu) GPU=1; shift ;;
     *) echo "Unknown option: $1"; exit 1 ;;
@@ -45,6 +50,9 @@ CLIP_URL="https://huggingface.co/Xenova/clip-vit-base-patch32/resolve/main/onnx/
 # CLIP's text half (quantized, about 65 MB) and its tokenizer: search by description
 CLIP_TEXT=clip_vit_b32_text_quantized.onnx
 CLIP_TEXT_URL="https://huggingface.co/Xenova/clip-vit-base-patch32/resolve/main/onnx/text_model_quantized.onnx"
+# the optional second look for faces (--faces-second-look): InsightFace SCRFD det_10g, non-commercial use only
+SCRFD=face_detection_scrfd_10g.onnx
+SCRFD_URL="https://huggingface.co/immich-app/buffalo_l/resolve/main/detection/model.onnx"
 CLIP_TOK=clip_tokenizer.json
 CLIP_TOK_URL="https://huggingface.co/Xenova/clip-vit-base-patch32/resolve/main/tokenizer.json"
 
@@ -119,6 +127,15 @@ for pair in "$CLIP_TEXT $CLIP_TEXT_URL" "$CLIP_TOK $CLIP_TOK_URL"; do
     fetch "$DEST/models/$1" "$2" || echo "Note: couldn't download $1; search by description won't work."
   fi
 done
+# the second look for faces: asked for, or kept from before; from --from if it's there
+if [ -n "$SECOND" ] || [ -s "$DEST/models/$SCRFD" ]; then
+  if [ -n "$FROM" ] && [ -f "$FROM/$SCRFD" ]; then
+    cp "$FROM/$SCRFD" "$DEST/models/$SCRFD"
+  elif [ ! -s "$DEST/models/$SCRFD" ]; then
+    echo "Downloading the second look for faces (InsightFace SCRFD - its weights are for non-commercial use only)"
+    fetch "$DEST/models/$SCRFD" "$SCRFD_URL" || echo "Note: couldn't download $SCRFD; faces are found as before."
+  fi
+fi
 
 if [ "$(uname)" = "Darwin" ]; then
   PLIST="$HOME/Library/LaunchAgents/face-helper.plist"

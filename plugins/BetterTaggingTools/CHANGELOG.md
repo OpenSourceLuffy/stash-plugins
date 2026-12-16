@@ -4,6 +4,30 @@ Newest first. Versions are what Stash shows under Settings → Plugins. Better O
 [Better Organizing AI Add-on](../BetterTaggingAI) share their code (`btt_core.py`), so some versions
 only bring the other plugin's changes.
 
+
+## 2.7.0 (2026-12-16)
+
+- Shares the AI add-on's 1.13 code: the scan records it reads (picture fingerprints, found faces) are in the AI
+  add-on's `better_organizing.db`. Update both together.
+
+## 2.6.9 (2026-12-15)
+
+- **Top tags leaves alone every tag with a rule in the AI add-on** (skip items with these tags, only suggest these when
+  a performer / gallery / studio has it, don't suggest these themselves, only when very sure) - on performers, studios
+  and galleries. Ones it added before stay; Healthy tags lists them with a button to take them off.
+- **A set isn't "drawn" because part of it is:** Top tags no longer gives a gallery a "skip items with these tags"
+  tag (Comics, Animated...); one it gave before counts for the skip lists only when the gallery's pictures look
+  drawn (each picture's look-alike fingerprint compared with "a drawing" / "a photograph"). On the author's library, the Celeb, SFW-ish and Outdoor galleries had Animated /
+  Comics from Top tags, which kept 1,000+ real photos from teaching faces (Celeb items skipped: 1,243 -> 287).
+- **Top tags don't undo you:** a top tag you take off a performer, studio or gallery isn't put back, even while
+  their items still have it; and tags that say who someone is (the AI add-on's "only suggest these when a
+  performer, gallery or studio has it", e.g. Celeb) are never added as top tags - performers got Celeb from their
+  images, which got it because the performer had it.
+- **New documentation** in [docs/better-organizing](../../docs/better-organizing/README.md), shared with the AI
+  add-on; the README is now a short overview. Each settings group and task group has a **? Help** link to the
+  matching part of the docs.
+- Shared code only: the AI Add-on's Healthy tags page (AI Add-on 1.12.0). Nothing changes in Tools itself.
+
 ## 2.6.8 (2026-12-14)
 
 - Shared code only: markers you've told the AI Add-on what they are get no more suggestions the new "Markers: no marker at the very start" setting, and search by picture (AI Add-on 1.11.0).

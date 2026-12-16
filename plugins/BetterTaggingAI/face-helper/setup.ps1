@@ -41,6 +41,12 @@
 
 .PARAMETER NoStartup
   Don't start it at sign-in (no Startup shortcut); it's still started now.
+
+.PARAMETER FacesSecondLook
+  Also download InsightFace's SCRFD face detector (17 MB, as Immich uses): when
+  the small detector finds no face, it looks again - small, sideways,
+  upside-down and half-hidden faces. Its weights are for NON-COMMERCIAL use
+  only (InsightFace's licence). Kept when you run setup again.
 #>
 [CmdletBinding()]
 param(
@@ -51,6 +57,7 @@ param(
   [int]$Port = 11535,
   [switch]$Gpu,
   [switch]$NoStartup,
+  [switch]$FacesSecondLook,
   [switch]$Body  # (kept for older instructions; NudeNet is always set up now)
 )
 $ErrorActionPreference = "Stop"
@@ -214,6 +221,19 @@ foreach ($name in $Extra.Keys) {
   } elseif (-not (Test-Path $to) -or (Get-Item $to).Length -eq 0) {
     Say "Downloading $name"
     if (-not (Get-File $Extra[$name] $to)) { Say "Note: couldn't download $name; search by description won't work." }
+  }
+}
+# the second look for faces: asked for, or kept from before; from -From if it's there
+$Scrfd = "face_detection_scrfd_10g.onnx"
+$ScrfdUrl = "https://huggingface.co/immich-app/buffalo_l/resolve/main/detection/model.onnx"
+$ScrfdPath = Join-Path $Models $Scrfd
+$ScrfdHave = (Test-Path $ScrfdPath) -and ((Get-Item $ScrfdPath).Length -gt 0)
+if ($FacesSecondLook -or $ScrfdHave) {
+  if ($From -and (Test-Path (Join-Path $From $Scrfd))) {
+    Copy-Item -Force (Join-Path $From $Scrfd) $ScrfdPath
+  } elseif (-not $ScrfdHave) {
+    Say "Downloading the second look for faces (InsightFace SCRFD - its weights are for non-commercial use only)"
+    if (-not (Get-File $ScrfdUrl $ScrfdPath)) { Say "Note: couldn't download $Scrfd; faces are found as before." }
   }
 }
 

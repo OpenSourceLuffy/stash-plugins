@@ -17,6 +17,13 @@ from move or go away. Each one is an unchanged copy of the original file (checke
   [Hugging Face: Xenova/clip-vit-base-patch32](https://huggingface.co/Xenova/clip-vit-base-patch32/blob/main/onnx/vision_model.onnx),
   an ONNX export of [OpenAI's CLIP](https://github.com/openai/CLIP), MIT
   ([LICENSE-CLIP.txt](licenses/LICENSE-CLIP.txt)). Its checksum is in `SHA256SUMS` too.
+- **SCRFD face detector, optional** (`face_detection_scrfd_10g.onnx`, 17 MB, InsightFace's `det_10g` from the
+  `buffalo_l` set, as [Immich](https://immich.app) uses): a second look for faces when the small detector finds
+  none - small, sideways, upside-down and half-hidden faces. `sh setup.sh --faces-second-look` (Windows: `setup.ps1 -FacesSecondLook`) downloads it from
+  [Hugging Face: immich-app/buffalo_l](https://huggingface.co/immich-app/buffalo_l/blob/main/detection/model.onnx).
+  **InsightFace's pretrained models are for non-commercial research use only**
+  ([insightface: model licence](https://github.com/deepinsight/insightface#license)), so it isn't kept here and
+  is never downloaded unless you ask.
 - **The AI model for tags, titles and reading watermarks** runs in [Ollama](https://ollama.com),
   not in the face helper. The add-on is set up for **Gemma 3 4B**:
   [ollama.com/library/gemma3](https://ollama.com/library/gemma3), installed with

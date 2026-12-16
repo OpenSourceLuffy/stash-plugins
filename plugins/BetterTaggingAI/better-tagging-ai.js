@@ -8,6 +8,13 @@
   "use strict";
 
   const PLUGIN_ID = "BetterTaggingAI";
+  // "? Help": the matching page of the docs (docs/better-organizing in the plugins' repository), in a new tab
+  const DOCS_BASE = "https://github.com/OpenSourceLuffy/stash-plugins/blob/main/docs/better-organizing/";
+  const docsUrl = (page, anchor) => DOCS_BASE + page + (anchor ? "#" + anchor : "");
+  // (the same anchors GitHub makes from a heading)
+  const docsAnchor = (text) => String(text).toLowerCase().replace(/[^\w\- ]/g, "").trim().replace(/ /g, "-");
+  const REVIEW_HELP = { faces: "faces", faces_check: "faces", faces_similar: "faces", new: "faces", tags: "suggested",
+    tags_night: "last-night", tags_markers: "markers", tags_check: "check", tags_similar: "similar", tags_new: "new" };
   const api = window.PluginApi;
   if (!api || !api.patch) return;
   const React = api.React;
@@ -1261,11 +1268,14 @@
   // Same idea as Better Organizing Tools: a heading above each group of tasks
   // that shows / hides them (closed to start with; remembered per browser).
   const TASK_GROUPS = [
-    ["ai-setup", "Setup & schedules", "The setup check, and your nightly and after-scan jobs, run now",
+    ["ai-setup", "Setup & schedules", "The setup check, your nightly and after-scan jobs run now, and the database your scan records are kept in",
       ["Setup: check everything and write a report",
        "Schedules: run the nightly jobs now",
        "Schedules: run the after-scan jobs now",
-       "Schedules: run tonight's waiting steps for new items now"]],
+       "Schedules: run tonight's waiting steps for new items now",
+       "Data: check the database",
+       "Data: move the scan records into the database now",
+       "Data: write the records back as JSON files (before going back to 1.12)"]],
     ["ai-tags", "Tags", "Tags from the AI model, look-alikes and the body detector, and poses (scan look-alikes first)",
       ["Tags: scan scenes and images for look-alikes (do this first)",
        "Tags: tag scenes and images with no tags (AI model)",
@@ -1278,15 +1288,20 @@
        "Tags: preview on 10 (AI model, no changes)",
        "Tags: preview on 10 (look-alikes, no changes)",
        "Tags: preview body tags on 10 (no changes)",
-       "Tags: preview clothing tags from the look (no changes)"]],
+       "Tags: preview clothing tags from the look (no changes)",
+       "Tags: learn each tag's bar (for look-alike tags)",
+       "Tags: preview each tag's bar (no changes)",
+       "Tags: test the weights on your library (no changes)"]],
     ["ai-faces", "Faces", "Who's in scenes and images, from your performers' faces",
       ["Faces: scan scenes and images",
        "Faces: learn performers' faces",
        "Faces: learn more from what you've tagged",
+       "Faces: learn each performer's bar",
        "Faces: find performers in scenes without any",
        "Faces: find performers in images without any",
        "Faces: find performers who may be the same person",
-       "Faces: preview on 10 (no changes)"]],
+       "Faces: preview on 10 (no changes)",
+       "Faces: preview each performer's bar (no changes)"]],
     ["ai-markers", "Markers & positions", "AI markers where scenes shift, marker tags, and positions in videos",
       ["Markers: download the video model (needed first)",
        "Markers: add AI markers to scenes without markers",
@@ -1362,10 +1377,13 @@
         head.className = "bt-task-group";
         head.dataset.group = key;
         head.innerHTML = '<span class="bt-tg-arrow" aria-hidden="true"></span><span class="bt-tg-title"></span>' +
-          '<span class="bt-tg-count"></span><span class="bt-tg-blurb"></span>';
+          '<span class="bt-tg-count"></span><span class="bt-tg-help bta-help-link" role="link" tabindex="0">? Help</span><span class="bt-tg-blurb"></span>';
         head.querySelector(".bt-tg-title").textContent = title;
         head.querySelector(".bt-tg-blurb").textContent = blurb;
-        head.addEventListener("click", () => {
+        const helpUrl = docsUrl("tasks-reference.md", docsAnchor(`AI add-on: ${title}`));
+        head.querySelector(".bt-tg-help").title = "What these tasks do (opens the docs)";
+        head.addEventListener("click", (e) => {
+          if (e.target.closest(".bt-tg-help")) { e.stopPropagation(); window.open(helpUrl, "_blank", "noopener"); return; }
           const now = openGroups();
           now.has(key) ? now.delete(key) : now.add(key);
           try {
@@ -1528,8 +1546,8 @@
     ["Setup", ["aiOllamaUrl", "aiModel", "faceHelperUrl", "welcomeOff"]],
     ["Top bar", ["hideNavReview", "hideNavSearch"]],
     ["New items", ["aiAuto", "aiNewAll", "aiTitleKinds", "aiNewDetails", "aiNewPhotoStudios", "aiNightly"]],
-    ["Tags", ["aiTagKinds", "aiTagCount", "aiMaxTags", "aiSkipTagged", "aiIncludeOrganized", "aiNoAutoTag", "aiLookSuggest", "tagSkipTags", "tagSynonyms"]],
-    ["Faces", ["faceAutoAssign", "faceOnlyFavourites", "faceMinItems", "faceSkipTags", "faceAutoMin", "faceSuggestMin"]],
+    ["Tags", ["aiTagKinds", "aiTagCount", "aiMaxTags", "aiSkipTagged", "aiIncludeOrganized", "aiNoAutoTag", "aiLookSuggest", "aiLookAim", "tagSkipTags", "tagChildNoTeach", "tagNoContext", "aiPickSupport", "tagWeightLook", "tagWeightPerformer", "tagWeightGallery", "tagWeightTogether", "tagWeightStudio", "tagContextLookMin", "tagParentOnly", "tagStrict", "tagNeedsPerformer", "tagNeedsGallery", "tagNeedsContext", "tagNeedsContextFrom", "reviewTagOrder", "reviewBatchMax", "tagSynonyms"]],
+    ["Faces", ["faceAutoAssign", "faceOnlyFavourites", "faceMinItems", "faceSkipTags", "faceAutoMin", "faceSuggestMin", "faceLookSuggest", "faceLookAgree", "faceLookAgreeAdd", "faceLookAddAnyway"]],
     ["Markers & poses", ["aiMarkerTag", "aiMarkerNoStart", "markerTagsStayOnMarker", "poseTags"]],
     ["Scene covers", ["coverReplaceScraped", "coverReplacePicked", "coverReplaceOrganized"]],
   ];
@@ -1546,16 +1564,26 @@
     if (!box || box.dataset.btaArranged === "1") return;
     box.dataset.btaArranged = "1";
     box.classList.add("bta-settings-arranged");
-    const head = (text, order, extra) => {
+    const head = (text, order, extra, help) => {
       const d = document.createElement("div");
       d.className = "bta-settings-head";
       d.style.order = String(order);
       d.textContent = text;
+      if (help) {
+        const a = document.createElement("a");
+        a.className = "bta-help-link";
+        a.href = help;
+        a.target = "_blank";
+        a.rel = "noopener";
+        a.textContent = "? Help";
+        a.title = "What these settings do (opens the docs)";
+        d.appendChild(a);
+      }
       if (extra) d.appendChild(extra);
       box.appendChild(d);
     };
     SETTING_SECTIONS.forEach(([title, keys], i) => {
-      head(title, i * 100);
+      head(title, i * 100, null, docsUrl("settings-reference.md", docsAnchor(`AI add-on: ${title}`)));
       keys.forEach((k, j) => {
         const row = rowOf(k);
         if (row) row.style.order = String(i * 100 + j + 1);
@@ -1599,6 +1627,13 @@
       n.innerHTML = '<span aria-hidden="true">🌙</span> <b>Nightly &amp; after-scan jobs</b><span> - pick which tasks (Stash\'s and plugins\') run every night and after a scan</span>';
       n.addEventListener("click", (e) => { e.preventDefault(); goTo("/ai-nightly"); });
       first.parentElement.insertBefore(n, first);
+      const t = document.createElement("a");
+      t.href = "/ai-tag-health";
+      t.className = "bta-setup-link";
+      t.dataset.where = "tasks-health";
+      t.innerHTML = '<span aria-hidden="true">🏷</span> <b>Healthy tags</b><span> - what skews tag suggestions in your library, why a tag isn\'t suggested, and tips</span>';
+      t.addEventListener("click", (e) => { e.preventDefault(); goTo("/ai-tag-health"); });
+      first.parentElement.insertBefore(t, first);
     }
     // plugins: under our plugin's name
     if (/[?&]tab=plugins/.test(location.search) && !document.querySelector('.bta-setup-link[data-where="plugins"]')) {
@@ -1616,6 +1651,7 @@
       titleTimer = null;
       checkTitles();
       checkDetails();
+      checkTagPage();
       checkCovers();
       checkProfiles();
       checkPerformerForm();
@@ -1687,6 +1723,7 @@
   // one performer (the "Review one by one" link on their page).
   const REVIEW_PATH = "/faces";   // the Faces tab (kept for "Review one by one" links)
   const REVIEW_PAGE = "/review";  // ?mode=faces | tags
+  const NUDGE_MIN_NO = 20, NUDGE_SHARE = 0.4, NUDGE_SECS = 12;  // (Review: "a lot of No's" - 20+ and 40%+ of the answers)
   const goTo = (path) => {
     window.history.pushState({}, "", path);
     window.dispatchEvent(new PopStateEvent("popstate"));
@@ -1751,7 +1788,7 @@ const plainClick = (e) => {
     tags: {
       label: "Tags",
       param: "tag",
-      load: (only, skip, fresh) => ask({ mode: "tag_review", tag: only || null, limit: 40, skip, fresh: !!fresh }),
+      load: (only, skip, fresh) => ask({ mode: "tag_review", tag: only || null, limit: 40, skip, fresh: !!fresh, ...(tagOrder ? { order: tagOrder } : {}) }),
       keyOf: (it) => `${it.kind}:${it.id}:${it.tag}`,
       yes: (it) => setOnItem(it, "tag_ids", it.tag, "ADD"),
       no: (it) => ask({ mode: "tag_review_answer", key: `${it.kind}:${it.id}`, tag: it.tag, no: true }),
@@ -1773,7 +1810,7 @@ const plainClick = (e) => {
         it.scene_has ? "its scene has this tag" : "", it.why || "", it.aesthetic != null ? `looks ${it.aesthetic}/100` : ""]
         .filter(Boolean).join(" · "),
       tileMeta: (it, pct) => [it.near ? `${pct(it.score)} · ${it.near}/20 look-alikes` : "",
-        it.frames ? `▶ ${it.frames}/${it.looked} frames` : "", it.scene_has ? "scene has it" : "", it.why ? "near-miss" : ""].filter(Boolean).join(" · "),
+        it.frames ? `▶ ${it.frames}/${it.looked} frames` : "", it.scene_has ? "scene has it" : "", it.why ? (/^only \d+ of your pictures (has|have) this tag/.test(it.why) ? "rare tag" : "near-miss") : ""].filter(Boolean).join(" · "),
       extra: (it) => ` · has ${it.tags} tag${it.tags === 1 ? "" : "s"}`,
       noLabel: "✕ No", yesLabel: "✓ Yes, add", noStamp: "NO",
       empty: "No confident tags left. New ones show up after \"Tags: scan scenes and images for look-alikes (do this first)\" and as you tag more.",
@@ -1933,6 +1970,52 @@ const plainClick = (e) => {
       empty: "No performer looks out of place. New ones show up after face scans." },
     new: { ...REVIEW_MODES.new, base: "new", label: "New", card: true },
     tags: { ...REVIEW_MODES.tags, base: "tags", label: "Suggested" },
+    // what the nightly jobs added (Stash's Auto Tag and Identify too): keep or take off
+    tags_night: { ...REVIEW_MODES.check, base: "check", label: "Last night",
+      load: (only, skip) => ask({ mode: "night_review", tag: only || null, limit: 40, skip }),
+      batchLoad: (gid) => ask({ mode: "night_review", tag: gid, limit: 400 }),
+      keyOf: (it) => `${it.kind}:${it.id}:t:${it.target}`,
+      yes: (it) => ask({ mode: "night_answer", key: `${it.kind}:${it.id}`, tag: it.target, keep: true }),
+      no: async (it) => {
+        await setOnItem(it, "tag_ids", it.target, "REMOVE");
+        await ask({ mode: "tag_review_answer", key: `${it.kind}:${it.id}`, tag: it.target, no: true });
+        await ask({ mode: "night_answer", key: `${it.kind}:${it.id}`, tag: it.target, keep: false });
+      },
+      undoYes: (it) => ask({ mode: "night_answer", key: `${it.kind}:${it.id}`, tag: it.target, undo: true }),
+      undoNo: async (it) => {
+        await setOnItem(it, "tag_ids", it.target, "ADD");
+        await ask({ mode: "tag_review_answer", key: `${it.kind}:${it.id}`, tag: it.target, no: false });
+        await ask({ mode: "night_answer", key: `${it.kind}:${it.id}`, tag: it.target, undo: true });
+      },
+      meta: (it) => `Added by "${it.job || "a nightly job"}"` + (it.when ? ` on ${new Date(it.when * 1000).toLocaleDateString()}` : ""),
+      tileMeta: (it) => it.job || "",
+      // Batch: the ticked ones are kept, the rest taken off (as on Check)
+      batchAnswer: async (kind, items, kept, keyOf) => {
+        const remove = kind === "yes" ? items.filter((it) => !kept.has(keyOf(it))) : [];
+        const keep = kind === "yes" ? items.filter((it) => kept.has(keyOf(it))) : kind === "none" ? items : [];
+        const byTag = {};
+        remove.forEach((it) => { (byTag[it.target] = byTag[it.target] || []).push(`${it.kind}:${it.id}`); });
+        for (const [t, keys] of Object.entries(byTag)) {
+          await setOnKeys(keys, "tag_ids", t, "REMOVE");
+          await ask({ mode: "review_no_many", kind: "tags", pairs: keys.map((k) => [k, t]), no: true });
+        }
+        const rp = remove.map((it) => [`${it.kind}:${it.id}`, it.target]);
+        const kp = keep.map((it) => [`${it.kind}:${it.id}`, it.target]);
+        if (rp.length) await ask({ mode: "night_answer_many", pairs: rp, keep: false });
+        if (kp.length) await ask({ mode: "night_answer_many", pairs: kp, keep: true });
+        return { removed: rp, kept: kp, counts: { no: rp.length, yes: kp.length } };
+      },
+      batchUndo: async (b0) => {
+        const byTag = {};
+        b0.removed.forEach(([k, t]) => { (byTag[t] = byTag[t] || []).push(k); });
+        for (const [t, keys] of Object.entries(byTag)) {
+          await setOnKeys(keys, "tag_ids", t, "ADD");
+          await ask({ mode: "review_no_many", kind: "tags", pairs: keys.map((k) => [k, t]), no: false });
+        }
+        await ask({ mode: "night_answer_many", pairs: [...b0.removed, ...b0.kept], keep: false, undo: true });
+      },
+      noLabel: "✕ Take it off", yesLabel: "✓ Keep", noStamp: "OFF", yesStamp: "KEEP", listNo: "✕ Off", listYes: "✓ Keep",
+      empty: "Nothing to check from last night. Tags each nightly job adds (Stash's Auto Tag and Identify too) show up here the morning after." },
     tags_check: { ...REVIEW_MODES.check, base: "check", label: "Check", checkOnly: "t",
       empty: "No tag looks out of place. New ones show up as you tag (and after look-alike scans)." },
     // tags for markers: their own look-alikes and the positions seen in them
@@ -1973,7 +2056,7 @@ const plainClick = (e) => {
   };
   const REVIEW_GROUPS = [
     { key: "faces", label: "Faces", actions: ["faces", "faces_check", "faces_similar", "new"] },
-    { key: "tags", label: "Tags", actions: ["tags", "tags_markers", "tags_check", "tags_similar", "tags_new"] },
+    { key: "tags", label: "Tags", actions: ["tags", "tags_night", "tags_markers", "tags_check", "tags_similar", "tags_new"] },
     { key: "studios", label: "Studios", actions: ["studios_add", "studios_check", "studios_new"] },
     { key: "galleries", label: "Galleries", actions: ["galleries_add", "galleries_check", "galleries_new"] },
   ];
@@ -3057,6 +3140,96 @@ const plainClick = (e) => {
 
   // Review waits for the first word on what's installed (a moment, once per
   // browser), so it doesn't start loading a tab it then switches away from
+  // Review → Tags → Suggested: which first (the setting "Review: order of tag suggestions")
+  // a nightly job's name, short enough for a tile ("Tags: tag … (look-alikes)" -> "look-alikes")
+  const shortJob = (j) => { const m = String(j).match(/\(([^()]+)\)\s*(\([^()]*\))?$/); return (m ? m[1] : String(j)).slice(0, 24); };
+  let tagOrder = null; // (the order picked on the page: sent with each load, so it applies at once)
+  const TAG_ORDERS = [["best", "Surest first"], ["most", "Tags with the most items first"], ["untagged", "Items with no tags first"],
+    ["few", "Tags with few items first"]];
+  // the sort the Tags → Suggested list uses (the setting "Review: order of tag suggestions")
+  // "Review: most pictures Batch view shows at once" (default 50): a group with more shows them 50 at a time
+  let batchMaxCache = null;
+  function useBatchMax() {
+    const [v, setV] = React.useState(batchMaxCache || 50);
+    React.useEffect(() => {
+      if (batchMaxCache) return;
+      gql("{ configuration { plugins } }").then((d) => {
+        const n = parseInt(((d.configuration.plugins || {})[PLUGIN_ID] || {}).reviewBatchMax, 10);
+        batchMaxCache = n >= 5 ? Math.min(n, 400) : 50;
+        setV(batchMaxCache);
+      }).catch(() => {});
+    }, []);
+    return v;
+  }
+
+  // Batch view: which tag / performer comes next (kept per browser)
+  const BATCH_SORTS = [["most", "Most suggestions first"], ["few", "Fewest suggestions first"], ["az", "A to Z"]];
+  const sortGroups = (gs, how) => (gs ? [...gs].sort(how === "az" ? (a, b) => String(a.name).localeCompare(String(b.name))
+    : how === "few" ? (a, b) => (a.count || 0) - (b.count || 0) : (a, b) => (b.count || 0) - (a.count || 0)) : gs);
+
+  function useTagOrder() {
+    const [v, setV] = React.useState(tagOrder);
+    React.useEffect(() => {
+      if (v) return;
+      gql("{ configuration { plugins } }").then((d) => {
+        const raw = String(((d.configuration.plugins || {})[PLUGIN_ID] || {}).reviewTagOrder || "best").toLowerCase();
+        setV((TAG_ORDERS.find(([k]) => raw.startsWith(k)) || TAG_ORDERS[0])[0]);
+      }).catch(() => setV("best"));
+    }, []);
+    const pick = async (nv, after) => {
+      setV(nv);
+      tagOrder = nv;
+      try { await changeSetting(PLUGIN_ID, "reviewTagOrder", () => nv); } catch (err) { /* (applies from the next load) */ }
+      after && after();
+    };
+    return [v || "best", pick];
+  }
+
+  // A button that opens a menu: under the button on a computer, a sheet from the bottom on a phone.
+  // children(close) renders the menu's rows.
+  const viewIcon = (v) => {
+    const sv = (...kids) => h("svg", { viewBox: "0 0 20 20", width: 20, height: 20, fill: "none", stroke: "currentColor", strokeWidth: 1.8,
+      strokeLinecap: "round", strokeLinejoin: "round", focusable: "false" }, ...kids);
+    if (v === "list") return sv(h("rect", { x: 2.5, y: 3, width: 4, height: 4, rx: 1 }), h("path", { d: "M9.5 5h8" }),
+      h("rect", { x: 2.5, y: 8, width: 4, height: 4, rx: 1 }), h("path", { d: "M9.5 10h8" }),
+      h("rect", { x: 2.5, y: 13, width: 4, height: 4, rx: 1 }), h("path", { d: "M9.5 15h8" }));  // (list: everything, row by row)
+    if (v === "batch") return sv(h("rect", { x: 3, y: 3, width: 5.5, height: 5.5, rx: 1.2 }), h("rect", { x: 11.5, y: 3, width: 5.5, height: 5.5, rx: 1.2 }),
+      h("rect", { x: 3, y: 11.5, width: 5.5, height: 5.5, rx: 1.2 }), h("path", { d: "M11.5 14.5l2 2 3.5-4" }));
+    return sv(h("rect", { x: 6.5, y: 3.5, width: 7, height: 13, rx: 1.6 }), h("path", { d: "M4 7.5l-2.2 2.5L4 12.5" }),
+      h("path", { d: "M16 7.5l2.2 2.5L16 12.5" }));  // (swipe: one card at a time, left or right)
+  };
+
+  function ReviewMenu({ label, title, className, children }) {
+    const [open, setOpen] = React.useState(false);
+    const box = React.useRef(null);
+    React.useEffect(() => {
+      if (!open) return undefined;
+      const away = (e) => { if (box.current && !box.current.contains(e.target)) setOpen(false); };
+      const key = (e) => { if (e.key === "Escape") setOpen(false); };
+      document.addEventListener("pointerdown", away);
+      document.addEventListener("keydown", key);
+      return () => { document.removeEventListener("pointerdown", away); document.removeEventListener("keydown", key); };
+    }, [open]);
+    const close = () => setOpen(false);
+    return h("div", { className: "bta-rm" + (className ? " " + className : ""), ref: box },
+      h("button", { type: "button", className: "bta-rm-btn", "aria-haspopup": "menu", "aria-expanded": open, onClick: () => setOpen(!open) },
+        label, h("span", { className: "bta-rm-caret", "aria-hidden": "true" }, "▾")),
+      open && h("div", { className: "bta-rm-backdrop", onClick: close }),
+      open && h("div", { className: "dropdown-menu show bta-rm-panel", role: "menu" },
+        title && h("div", { className: "bta-rm-title" }, title, h("button", { type: "button", className: "bta-rm-close", onClick: close }, "Done")),
+        children(close)));
+  }
+  const menuRow = (key, label, on, onClick, extra) => h("button", { key, type: "button", role: "menuitemradio", "aria-checked": !!on,
+    className: "dropdown-item bta-rm-row" + (on ? " on" : ""), onClick },
+    h("span", { className: "bta-rm-check", "aria-hidden": "true" }, on ? "✓" : ""), h("span", { className: "bta-rm-label" }, label), extra || null);
+
+  function HelpLink({ page, anchor, label }) {
+    return React.createElement("a", { className: "bta-help-link", href: docsUrl(page, anchor), target: "_blank", rel: "noopener",
+      title: "Open the help for this page (in a new tab)" }, label || "? Help");
+  }
+  const helpH2 = (title, page, anchor) => React.createElement("h2", { className: "bta-h2-help" }, title,
+    React.createElement(HelpLink, { page, anchor }));
+
   function FaceReview() {
     const cz = useCaps();
     if (!caps.data) return h("div", { className: "bta-fr" }, h("div", { className: "bta-fr-empty" }, "Loading…"));
@@ -3077,13 +3250,28 @@ const plainClick = (e) => {
     REVIEW_MODES._galleryKinds = M.galleryKinds || null;
     REVIEW_MODES._tidyMode = M.tidyMode || null;
     const grp = rGroups.find((g) => g.actions.includes(tabKey)) || groupOf(tabKey);
-    React.useEffect(() => { try { localStorage.setItem("bta-review-" + grp.key, tabKey); } catch (e) { /* fine */ } }, [tabKey]);
+    // (Review moved on here by itself from these lists, which ran out: "faces,faces_check")
+    const movedFrom = (params.get("from") || "").split(",").filter((k) => ACTIONS[k]).join(",") || null;
+    const [movedGone, setMovedGone] = React.useState(false);
+    React.useEffect(() => {  // (it fades by itself after a few seconds)
+      if (!movedFrom) return undefined;
+      const t = setTimeout(() => setMovedGone(true), 4500);
+      return () => clearTimeout(t);
+    }, [movedFrom]);
+    React.useEffect(() => {
+      if (movedFrom) return;  // (moved on by itself: tapping the kind again starts from the list you last chose)
+      try { localStorage.setItem("bta-review-" + grp.key, tabKey); } catch (e) { /* fine */ }
+    }, [tabKey]);
     const only = params.get(M.param) || "";
     const favOnly = tab === "faces" && params.get("fav") === "1"; // Faces: favourite performers only
     const [queue, setQueue] = React.useState([]);
     const [state, setState] = React.useState({ loading: true });
     const [total, setTotal] = React.useState(0);
     const [counts, setCounts] = React.useState({ yes: 0, no: 0, skip: 0 });
+    // Lots of No answers to tags: a short note pointing to Healthy tags (it fades by itself, at most once a day,
+    // and "Don't show again" ends it)
+    const noTally = React.useRef({});  // tag name -> No answers here
+    const [nudge, setNudge] = React.useState(null);
     const [undo, setUndo] = React.useState([]);
     const [drag, setDrag] = React.useState(null); // { dx } while swiping
     const [busy, setBusy] = React.useState(false);
@@ -3109,22 +3297,92 @@ const plainClick = (e) => {
     const [batch, setBatch] = React.useState(null);    // {state, items}
     const [batchOff, setBatchOff] = React.useState(() => new Set()); // keys unticked
     const [batchKey, setBatchKey] = React.useState(0); // reload
+    const batchMax = useBatchMax();
+    const [batchSort, setBatchSort] = React.useState(() => { try { return localStorage.getItem("bta-batch-sort") || "most"; } catch (e) { return "most"; } });
+    const pickBatchSort = (v) => {
+      setBatchSort(v);
+      try { localStorage.setItem("bta-batch-sort", v); } catch (e) { /* (just this visit) */ }
+      // (re-sorted where it is - no reload - and on to the first one in the new order)
+      const gs1 = sortGroups(groups, v);
+      setGroups(gs1);
+      if (gs1 && gs1.length) { setBatch({ state: "loading" }); setGroup(gs1[0].id); }
+    };
     const inBatch = view === "batch" && !M.card;
+    const pendingLoad = React.useRef(false);  // (the one-at-a-time list, not loaded while in Batch view)
+    const batchFirst = React.useRef(null);    // (Batch: the groups' answer, whose pictures can be used as they are)
     // Batch on a phone: the pictures scroll in a box that ends above the
     // buttons (and Modern UI's tab bar), so the buttons never cover them
     const batchBox = React.useRef(null);
+    const batchFit = React.useRef(null);
+    // after an answer in Batch view: back to the top of the pictures (the next 50, or the next tag / performer)
+    const batchToTop = () => {
+      const go = () => {
+        const box = batchBox.current;
+        const grid = box && box.querySelector(".bta-batch-grid");
+        if (grid) grid.scrollTop = 0;
+        if (box) {
+          const top = box.getBoundingClientRect().top + window.scrollY - 70;
+          if (window.scrollY > top) window.scrollTo({ top: Math.max(0, top), behavior: "smooth" });
+        }
+      };
+      requestAnimationFrame(go);
+      setTimeout(go, 400);  // (the next tag's pictures load a moment later)
+    };
+    // Batch on a phone: swiping up through the pictures hides the menus and the hints so the pictures get
+    // the room (like a browser's bars); back at the top, a swipe down brings them back. A swipe up / down on
+    // the "Tag them …?" line does the same.
+    const [batchBig, setBatchBig] = React.useState(false);
+    const pickBatchBig = setBatchBig;
+    const gridTouch = React.useRef(null);
+    const gridEvents = {
+      onScroll: (e) => { if (!batchBig && e.currentTarget.scrollTop > 40) setBatchBig(true); },
+      onTouchStart: (e) => { gridTouch.current = { y: e.touches[0].clientY, x: e.touches[0].clientX, top: e.currentTarget.scrollTop <= 0 }; },
+      onTouchEnd: (e) => {
+        const g0 = gridTouch.current; gridTouch.current = null;
+        if (!g0) return;
+        const dy = e.changedTouches[0].clientY - g0.y, dx = e.changedTouches[0].clientX - g0.x;
+        if (batchBig && g0.top && dy > 40 && dy > 2 * Math.abs(dx)) setBatchBig(false);
+      },
+    };
+    const bigSwipe = React.useRef(null);
+    const bigTouch = {
+      onTouchStart: (e) => { bigSwipe.current = { x: e.touches[0].clientX, y: e.touches[0].clientY }; },
+      onTouchEnd: (e) => {
+        const s0 = bigSwipe.current; bigSwipe.current = null;
+        if (!s0 || (e.target.closest && e.target.closest("select, input"))) return;
+        const dx = e.changedTouches[0].clientX - s0.x, dy = e.changedTouches[0].clientY - s0.y;
+        if (Math.abs(dy) > 30 && Math.abs(dy) > 2 * Math.abs(dx)) pickBatchBig(dy < 0);
+      },
+    };
+    const batchRoot = React.useRef(null);
     React.useLayoutEffect(() => {
       const el = batchBox.current;
-      if (!el) return undefined;
-      const fit = () => {
-        if (window.innerWidth > 576) { el.style.height = ""; return; }
+      if (!el) {
+        // (left Batch view: the page goes back to its own height)
+        if (batchRoot.current) { batchRoot.current.style.height = ""; batchRoot.current = null; }
+        return undefined;
+      }
+      // (the whole Review page gets the screen's height and the pictures' box fills what the header leaves -
+      // in CSS, so it follows the header exactly while it slides away or back)
+      const root = el.parentElement;
+      batchRoot.current = root;
+      let lastW = null;
+      const fit = (e) => {
+        // (Safari's address bar shrinking and growing while you scroll changes the height, not the width: only a
+        // turned phone or a resized window re-fits, so the pictures don't jump mid-scroll)
+        if (e && e.type === "resize" && lastW === window.innerWidth && root.style.height) return;
+        lastW = window.innerWidth;
+        if (window.innerWidth > 576) { root.style.height = ""; return; }
         const nav = document.querySelector(".mui-bottom-nav");
         const navH = nav && getComputedStyle(nav).display !== "none" ? nav.getBoundingClientRect().height : 0;
-        const top = el.getBoundingClientRect().top + window.scrollY;
-        el.style.height = Math.max(320, window.innerHeight - top - navH - 18) + "px";
+        const top = root.getBoundingClientRect().top + window.scrollY;
+        root.style.height = Math.max(480, window.innerHeight - top - navH - 8) + "px";
       };
+      batchFit.current = fit;
       fit();
       window.addEventListener("resize", fit);
+      // (not cleared here: this runs after every change, and clearing the height even for a moment
+      // made the pictures' box unscrollable, which sent it back to the top - e.g. when you tapped one)
       return () => window.removeEventListener("resize", fit);
     });
     const [studioPick, setStudioPick] = React.useState({}); // Studios tab: sig -> {keep, off: Set of studio ids}
@@ -3134,6 +3392,7 @@ const plainClick = (e) => {
     // 2026-12-10: the tag you give it is what the next suggestions learn from)
     const [instead, setInstead] = React.useState(null);
     const [pickInstead, setPickInstead] = React.useState(false);
+    const [tagOrd, pickTagOrd] = useTagOrder();
     const batchFresh = React.useRef(false);
     const groupsFor = React.useRef(""); // which tab (and filter) the groups belong to
     const [confirmNew, setConfirmNew] = React.useState(null); // { it, name }: "Create a new performer?"
@@ -3222,14 +3481,24 @@ const plainClick = (e) => {
       setQueue([]);
       setCounts({ yes: 0, no: 0, skip: 0 });
       setUndo([]);
+      // (Batch view has its own lists: the one-at-a-time list waits until you switch to Swipe or List - loading
+      //  both at once made Batch slower)
+      if (inBatch) { pendingLoad.current = true; setState({ loading: false }); return; }
+      pendingLoad.current = false;
       setState({ loading: true }); // (not the last tab's progress line)
       load(true);
     }, [only, tabKey, favOnly]);
+    React.useEffect(() => {
+      if (inBatch || !pendingLoad.current) return;
+      pendingLoad.current = false;
+      setState({ loading: true });
+      load(true);
+    }, [inBatch]);
 
     // remember where you are (for coming back from a performer's / tag's page)
     React.useEffect(() => {
       // (only once this tab's own cards are in: not the last tab's, or an empty list mid-load)
-      if (state.loading || queueOf.current !== memoryKey(tabKey, only, favOnly)) return;
+      if (state.loading || pendingLoad.current || queueOf.current !== memoryKey(tabKey, only, favOnly)) return;
       reviewMemory.set(memoryKey(tabKey, only, favOnly), { queue, counts, undo, total, seen: [...seen.current], at: Date.now() });
     }, [queue, counts, undo, total, state.loading]);
 
@@ -3385,6 +3654,7 @@ const plainClick = (e) => {
         else if (instead && one.kind === "marker" && one.id === instead.id) setInstead(null);
         setUndo((u) => [...u.slice(-19), { kind, it: one }]);
         setCounts((c) => ({ ...c, [kind]: c[kind] + 1 }));
+        if (kind === "no" && String(tabKey).startsWith("tags") && one.name) noTally.current[one.name] = (noTally.current[one.name] || 0) + 1;
         setQueue((q) => q.filter((x) => keyOf(x) !== k));
       } catch (e) {
         setState((st) => ({ ...st, note: "Couldn't save that: " + e.message }));
@@ -3434,11 +3704,37 @@ const plainClick = (e) => {
       }
     }
 
+    const undoSize = (last) => {
+      const b0 = last && last.batch;
+      if (!b0) return 1;
+      if (b0.own) return (b0.own.counts.yes || 0) + (b0.own.counts.no || 0);
+      if (b0.check) return b0.removed.length + b0.pairs.length;
+      return b0.added.length + b0.rejected.length;
+    };
+    const undoLabel = () => {
+      const last = undo[undo.length - 1];
+      return last && last.kind === "batch" && last.batch.name ? `↶ Undo ${last.batch.name} (${undoSize(last)})` : "↶ Undo";
+    };
     async function takeBack() {
       const last = undo[undo.length - 1];
       if (!last || busy) return;
+      // (a Batch round can be dozens of answers: one stray tap on Undo mustn't take them all back)
+      if (last.kind === "batch") {
+        const b0 = last.batch, n = undoSize(last);
+        if (n > 1 && !window.confirm(`Undo your last Batch answer${b0.name ? ` for ${b0.name}` : ""}?\n\n` +
+            (b0.own || b0.check ? `${n} answers will be taken back.` :
+              [b0.added.length ? `Takes ${b0.name || "it"} back off ${b0.added.length} picture${b0.added.length === 1 ? "" : "s"}` : "",
+               b0.rejected.length ? `forgets ${b0.rejected.length} No${b0.rejected.length === 1 ? "" : "'s"} (they'll be asked again)` : ""].filter(Boolean).join(", and ") + "."))) return;
+      }
       setBusy(true);
       try {
+        if (last.kind === "batch" && last.batch.own) {
+          await M.batchUndo(last.batch.own);
+          setUndo((u) => u.slice(0, -1));
+          setCounts((c) => ({ ...c, no: c.no - last.batch.own.counts.no, yes: c.yes - last.batch.own.counts.yes }));
+          setBatchKey((k) => k + 1);
+          return;
+        }
         if (last.kind === "batch" && last.batch.check) {
           const b0 = last.batch;
           if (b0.removed.length) await setOnKeys(b0.removed, b0.field, b0.id, "ADD");
@@ -3495,17 +3791,35 @@ const plainClick = (e) => {
         try {
           // the groups are per tab: Tags' groups are tags, Faces' performers
           let gs = groupsFor.current === tabKey + "|" + only ? groups : null;
+          let first = null;  // (the groups' answer: it has the pictures too, when they all came back in it)
           if (!gs || batchKey) {
-            const r = await batchLoad(only || null, batchFresh.current);
+            first = await batchLoad(only || null, batchFresh.current);
             batchFresh.current = false;
-            gs = (r.groups || []).filter((g) => !only || String(g.id) === String(only));
+            // (all of them came back - fewer than the 400 asked for - so each group's pictures are all in it)
+            batchFirst.current = { sig: tabKey + "|" + only, items: first.items || [], all: (first.items || []).length < 400 };
+            gs = sortGroups((first.groups || []).filter((g) => !only || String(g.id) === String(only)), batchSort);
             if (live) { groupsFor.current = tabKey + "|" + only; setGroups(gs); }
           }
           const gid = gs.some((g) => String(g.id) === String(group)) ? group : (gs[0] || {}).id;
           if (!gid) { live && setBatch({ state: "done", items: [] }); return; }
-          if (live && gid !== group) setGroup(gid);
-          const r = await batchLoad(gid);
+          if (live && gid !== group) { setGroup(gid); return; }  // (picking it runs this again, for that group)
+          const gOf = (it) => String(tab === "faces" ? it.performer : tab === "check" ? null : it.tag);
+          const pool = batchFirst.current && batchFirst.current.sig === tabKey + "|" + only && tab !== "check" && !M.batchLoad
+            ? batchFirst.current : null;
+          const mine = pool ? pool.items.filter((it) => gOf(it) === String(gid)) : [];
+          const g0 = gs.find((g) => String(g.id) === String(gid));
+          const reuse = mine.length && g0 && (pool.all || mine.length >= g0.count);
+          if (reuse) pool.items = pool.items.filter((it) => gOf(it) !== String(gid));  // (once: after an answer it's asked again)
+          const r = reuse ? { items: mine } : await batchLoad(gid);
           const items = (r.items || []).map((it) => ({ ...it, picture: here(it.picture, it.kind, it.id) }));
+          if (!items.length && live) {
+            // (a group that turns out empty - answered or changed since it was counted: on to the next one, not stuck)
+            const rest = gs.filter((g0) => String(g0.id) !== String(gid));
+            setGroups(rest);
+            if (rest.length) setGroup(rest[0].id);
+            else setBatch({ state: "done", items: [] });
+            return;
+          }
           // (Check: everything starts as kept - you pick what to remove)
           if (live) { setBatch({ state: "done", items }); setBatchOff(tab === "check" ? new Set(items.map(keyOf)) : new Set()); }
         } catch (e) {
@@ -3524,7 +3838,7 @@ const plainClick = (e) => {
     }, [tabKey, only, favOnly]);
 
     async function checkBatchAnswer(kind) {
-      const items = batch.items;
+      const items = batch.items.slice(0, batchMax);
       const field = CHECK_FIELD[String(group)[0]];
       const id = String(group).slice(2);
       // (on Check, an item in batchOff is one you marked "it fits")
@@ -3543,12 +3857,19 @@ const plainClick = (e) => {
     async function batchAnswer(kind) {
       if (!batch || !batch.items || busy) return;
       setBusy(true);
-      const items = batch.items;
+      const items = batch.items.slice(0, batchMax);
+      const later = batch.items.slice(batchMax); // (the rest of this group, shown next)
       const field = tab === "faces" ? "performer_ids" : "tag_ids";
       const yes = tab === "check" ? [] : kind === "yes" ? items.filter((it) => !batchOff.has(keyOf(it))) : [];
       const no = tab === "check" ? [] : kind === "yes" ? items.filter((it) => batchOff.has(keyOf(it))) : kind === "none" ? items : [];
       try {
-        if (tab === "check") await checkBatchAnswer(kind);
+        if (M.batchAnswer) {  // (a tab with its own batch answer: Last night)
+          const r = await M.batchAnswer(kind, items, batchOff, keyOf);
+          if (r && (r.removed.length || r.kept.length)) {
+            setUndo((u) => [...u.slice(-19), { kind: "batch", batch: { own: r } }]);
+            setCounts((c) => ({ ...c, no: c.no + r.counts.no, yes: c.yes + r.counts.yes }));
+          }
+        } else if (tab === "check") await checkBatchAnswer(kind);
         if (yes.length) {
           await setOnKeys(yes.map((it) => `${it.kind}:${it.id}`), field, group, "ADD");
           if (tab === "faces") yes.slice(0, 8).forEach((it) => ask({ mode: "face_confirm", performer: it.performer, emb: it.emb }).catch(() => {}));
@@ -3557,9 +3878,18 @@ const plainClick = (e) => {
           const pairs = no.map((it) => [`${it.kind}:${it.id}`, tab === "faces" ? it.performer : it.tag]);
           await ask({ mode: "review_no_many", kind: tab, pairs, no: true });
         }
+        const gname = ((groups || []).find((g0) => String(g0.id) === String(group)) || {}).name;
         if (yes.length || no.length) {
-          setUndo((u) => [...u.slice(-19), { kind: "batch", batch: { field, id: group, added: yes.map((it) => `${it.kind}:${it.id}`), rejected: no } }]);
+          setUndo((u) => [...u.slice(-19), { kind: "batch", batch: { field, id: group, name: gname, added: yes.map((it) => `${it.kind}:${it.id}`), rejected: no } }]);
           setCounts((c) => ({ ...c, yes: c.yes + yes.length, no: c.no + no.length }));
+          if (tab === "tags" && no.length && gname) noTally.current[gname] = (noTally.current[gname] || 0) + no.length;
+        }
+        // more in this group: the next ones, same group
+        if (later.length && kind !== "skip") {
+          setGroups((gs0) => (gs0 || []).map((g) => (String(g.id) === String(group) ? { ...g, count: Math.max(later.length, (g.count || 0) - items.length) } : g)));
+          setBatch({ state: "done", items: later });
+          batchToTop();
+          return;
         }
         // on to the next group (answered ones leave the list; a skipped one stays)
         const gs = groups || [];
@@ -3570,6 +3900,7 @@ const plainClick = (e) => {
         setBatch({ state: "loading" });
         setGroup(next ? next.id : null);
         if (!next) setBatch({ state: "done", items: [] });
+        batchToTop();
       } catch (e) {
         setState((st) => ({ ...st, note: "Couldn't save that: " + e.message }));
       } finally {
@@ -3616,6 +3947,24 @@ const plainClick = (e) => {
       return () => window.removeEventListener("keydown", onKey);
     });
 
+    React.useEffect(() => {
+      if (!String(tabKey).startsWith("tags") || nudge) return;
+      const answered = counts.yes + counts.no;
+      if (counts.no < NUDGE_MIN_NO || counts.no < answered * NUDGE_SHARE) return;
+      const today = new Date().toDateString();
+      try {
+        if (localStorage.getItem("bta-health-nudge-off") === "1" || localStorage.getItem("bta-health-nudge-day") === today) return;
+        localStorage.setItem("bta-health-nudge-day", today);
+      } catch (e) { /* (no storage: at most once this visit) */ }
+      const top = Object.entries(noTally.current).sort((a, b) => b[1] - a[1]).filter(([, n]) => n >= 5).slice(0, 2);
+      setNudge({ no: counts.no, top });
+    }, [counts.no]);
+    React.useEffect(() => {
+      if (!nudge || nudge.gone) return undefined;
+      const t = setTimeout(() => setNudge((n0) => (n0 ? { ...n0, gone: true } : n0)), NUDGE_SECS * 1000);
+      return () => clearTimeout(t);
+    }, [nudge]);
+
     // swipe the card sideways (up and down still scrolls the page)
     const onDown = (e) => {
       if (busy || e.button > 0) return;
@@ -3656,16 +4005,32 @@ const plainClick = (e) => {
     const left = queue.length + total; // on screen + not fetched yet
     const tint = drag ? Math.max(-1, Math.min(1, drag.dx / 140)) : 0;
 
+    // When a list runs out (or has nothing), Review moves on to the next list of the same row - Faces: Suggested,
+    // Check, Similar, New - skipping empty ones, until the row's last. Not when you picked this list from the menu
+    // yourself, or are looking at one performer / tag (or favourites only).
+    const emptyNow = inBatch
+      ? !!(groups && groupsFor.current === tabKey + "|" + only && groups.length === 0 && batch && batch.state === "done")
+      : !state.loading && !state.error && !cur && left <= 0 && queueOf.current === memoryKey(tabKey, only, favOnly);
+    const nextList = grp.actions[grp.actions.indexOf(tabKey) + 1];
+    const autoTo = emptyNow && nextList && !only && !favOnly && params.get("picked") !== "1" ? nextList : null;
+    React.useEffect(() => {
+      if (!autoTo) return undefined;
+      const t = setTimeout(() => goTo(`${REVIEW_PAGE}?mode=${autoTo}&from=${movedFrom ? movedFrom + "," + tabKey : tabKey}`), 1100);
+      return () => clearTimeout(t);
+    }, [autoTo]);
+    const movingOn = autoTo && h("div", { className: "bta-fr-movingon", role: "status" },
+      `Nothing left here - moving on to ${ACTIONS[autoTo].label}…`);
+
     let bodyEl;
     if (state.loading && !cur) {
       bodyEl = h("div", { className: "bta-fr-empty" }, state.progress || M.loading || (tab === "faces" ? "Looking for strong matches…" : "Looking for confident tags…"));
     } else if (state.error && !cur) {
       bodyEl = h("div", { className: "bta-fr-empty" }, "Couldn't load matches: " + state.error,
         h("button", { type: "button", className: "btn btn-secondary btn-sm", onClick: () => load(true) }, "Try again"));
-    } else if (!cur) {
+    } else if (!cur && !inBatch) {  // (Batch view has its own lists, below)
       bodyEl = h("div", { className: "bta-fr-empty" },
         h("div", { className: "bta-fr-done" }, done ? "All done 🎉" : "Nothing to review"),
-        h("div", null, done
+        movingOn || h("div", null, done
           ? `${counts.yes} added · ${counts.no} not them · ${counts.skip} skipped`
           : M.empty),
         undo.length > 0 && h("button", { type: "button", className: "btn btn-secondary btn-sm", onClick: takeBack }, "↶ Undo last"),
@@ -3775,46 +4140,60 @@ const plainClick = (e) => {
     } else if (inBatch) {
       const mine = groupsFor.current === tabKey + "|" + only ? groups || [] : [];
       const g = mine.find((x) => String(x.id) === String(group));
-      const items = (batch && batch.items) || [];
+      const allItems = (batch && batch.items) || [];
+      const items = allItems.slice(0, batchMax);
+      const total = Math.max(allItems.length, (g && g.count) || 0); // (the group's count: it loads up to 400 at a time)
+      const moreAfter = total - items.length;
       const using = items.length - [...batchOff].filter((k) => items.some((it) => keyOf(it) === k)).length;
       const chk = tab === "check";
       const gTag = chk ? String(group).startsWith("t:") : tab === "tags";
       const gId = chk ? String(group).slice(2) : group;
       const avatar = g && (chk ? checkAvatar(String(group)[0], gId) : gTag ? `/tag/${gId}/image` : `/performer/${gId}/image`);
+      const gWhat = chk ? String(group)[0] : gTag ? "t" : "p";
+      const gPage = g && /^\d+$/.test(String(gId)) && (gWhat === "t" ? `/tags/${gId}` : gWhat === "g" ? `/galleries/${gId}` : gWhat === "p" ? `/performers/${gId}` : null);
       bodyEl = !g
         ? h("div", { className: "bta-fr-empty" }, batch && batch.state === "loading" ? "Loading…"
             : h(React.Fragment, null,
                 h("div", { className: "bta-fr-done" }, counts.yes + counts.no ? "All done 🎉" : "Nothing to review"),
-                h("div", null, counts.yes + counts.no ? `${counts.yes} added · ${counts.no} no` : M.empty),
+                movingOn || h("div", null, counts.yes + counts.no ? `${counts.yes} added · ${counts.no} no` : M.empty),
                 endButtons()))
-        : h("div", { className: "bta-batch", ref: batchBox },
-            h("div", { className: "bta-batch-head" },
-              h("img", { className: gTag ? "bta-fr-avatar bta-fr-avatar-tag" : "bta-fr-avatar", src: avatar, alt: "" }),
+        : h("div", { className: "bta-batch" + (batchBig ? " big" : ""), ref: batchBox },
+            h("div", { className: "bta-batch-head", ...bigTouch },
+              gPage
+                ? h("a", { href: gPage, className: "bta-fr-avatar-btn", title: `See ${g.name}'s page`, draggable: false,
+                    onClick: (e) => { if (plainClick(e)) { reviewReturn = gPage; goTo(gPage); } } },
+                    h("img", { className: gTag ? "bta-fr-avatar bta-fr-avatar-tag" : "bta-fr-avatar", src: avatar, alt: "", draggable: false }),
+                    h("span", { className: "bta-fr-avatar-hint" }, "View"))
+                : h("img", { className: gTag ? "bta-fr-avatar bta-fr-avatar-tag" : "bta-fr-avatar", src: avatar, alt: "" }),
               h("div", { className: "bta-batch-title" },
-                h("div", { className: "bta-fr-q" }, chk ? ["Remove ", h("b", { key: "n" }, g.name), " from these?"]
-                  : tab === "faces" ? ["Is this ", h("b", { key: "n" }, g.name), "?"] : ["Tag them ", h("b", { key: "n" }, g.name), "?"]),
+                h("div", { className: "bta-fr-q" }, ...linkName(chk ? ["Remove ", h("b", { key: "n" }, g.name), " from these?"]
+                  : tab === "faces" ? ["Is this ", h("b", { key: "n" }, g.name), "?"] : ["Tag them ", h("b", { key: "n" }, g.name), "?"], gPage)),
                 h("select", { className: "bta-batch-pick", value: String(group), onChange: (e) => setGroup(e.target.value), "aria-label": "Which group" },
                   (groups || []).map((x) => h("option", { key: x.id, value: String(x.id) }, `${x.name} (${x.count})`))))),
-            items.length > 1 && h("div", { className: "bta-batch-all" },
+            items.length > 1 && h("div", { className: "bta-batch-all", ...bigTouch },
               h("button", { type: "button", className: "bta-fr-chip", onClick: () => setBatchOff(chk ? new Set() : new Set()) },
                 chk ? "Mark all to remove" : "Select all"),
               h("button", { type: "button", className: "bta-fr-chip", onClick: () => setBatchOff(new Set(items.map(keyOf))) },
                 chk ? "Keep all" : "Deselect all")),
+            moreAfter > 0 && h("div", { className: "bta-all-hint bta-batch-more" }, `Showing ${items.length} of ${total.toLocaleString()} - the next ${Math.min(batchMax, moreAfter)} come after you answer these (setting: "Review: most pictures Batch view shows at once").`),
             h("div", { className: "bta-all-hint bta-batch-hint" }, batch && batch.state === "loading" ? "Loading them…"
-              : chk ? `These look out of place, but they're all kept until you tap the ones that ${gTag ? "really don't fit" : "aren't them"} (they turn red). ⤢ to see one big.`
-              : `Tap the ones that ${tab === "faces" ? "aren't them" : "don't fit"} - they'll be marked no. ⤢ to see one big.`),
-            h("div", { className: "bta-all-grid bta-batch-grid" + (chk ? " chk" : "") },
+              : chk && tabKey === "tags_night" ? "Added last night. They're all kept until you tap the ones that don't fit (they turn grey with ✕: taken off). ⤢ to see one big."
+              : chk ? `These look out of place, but they're all kept until you tap the ones that ${gTag ? "really don't fit" : "aren't them"} (they turn grey with ✕: taken off). ⤢ to see one big.`
+              : `Tap the ones that ${tab === "faces" ? "aren't them" : "don't fit"} - they turn grey with ✕ and are marked no. ⤢ to see one big.`),
+            h("div", { className: "bta-all-grid bta-batch-grid" + (chk ? " chk" : ""), ...gridEvents },
               items.map((it) => {
                 const k = keyOf(it);
-                const off = batchOff.has(k);
-                return h("div", { key: k, className: "bta-all-tile" + (off ? " off" : "") },
-                  h("button", { type: "button", className: "bta-all-pick", "aria-pressed": !off,
-                    title: chk ? (off ? "Kept - tap to remove it" : "Removed - tap to keep it") : off ? "Put it back" : "Leave it out",
+                // (one look everywhere: grey with ✕ is a No - left out, or taken off - and a normal picture with ✓ is
+                //  a yes - added, or kept. On Check / Last night batchOff holds the kept ones.)
+                const no = chk ? !batchOff.has(k) : batchOff.has(k);
+                return h("div", { key: k, className: "bta-all-tile" + (no ? " off" : "") },
+                  h("button", { type: "button", className: "bta-all-pick", "aria-pressed": !no,
+                    title: chk ? (no ? "Taken off - tap to keep it" : "Kept - tap to take it off") : no ? "Left out - tap to put it back" : "Tap to leave it out",
                     onClick: () => setBatchOff((s0) => { const n0 = new Set(s0); if (n0.has(k)) n0.delete(k); else n0.add(k); return n0; }) },
                     h("img", { src: it.picture, alt: "", loading: "lazy", draggable: false }),
-                    h("span", { className: "bta-all-mark" }, chk ? (off ? "✓" : "✕") : off ? "✕" : "✓"),
+                    h("span", { className: "bta-all-mark" }, no ? "✕" : "✓"),
                     (it.kind === "scene" || it.kind === "marker") && h("span", { className: "bta-fr-tile-kind" }, it.kind === "marker" ? "▶ Marker " + clock(it.start) : "▶ Scene"),
-                    h("span", { className: "bta-batch-score" }, chk ? (it.what === "p" ? "no face" : `${it.score}%`) : tab === "faces" ? `${Math.min(99, it.score)}%` : `${it.score}%`)),
+                    h("span", { className: "bta-batch-score" }, it.job ? shortJob(it.job) : chk ? (it.what === "p" ? "no face" : `${it.score}%`) : tab === "faces" ? (it.score == null && it.look != null ? `look ${it.look}%` : `${Math.min(99, it.score)}%`) : `${it.score}%`)),
                   h("button", { type: "button", className: "bta-all-view", title: "See it big", "aria-label": "See it big",
                     onClick: () => setZoom({ ...it, _list: items, _ctx: "batch" }) }, "⤢"));
               })),
@@ -3848,7 +4227,7 @@ const plainClick = (e) => {
               h("div", { className: "bta-fr-tile-meta" },
                 M.tileMeta ? M.tileMeta(it, pct)
                 : tab === "faces"
-                  ? `${pct(it.score)} alike` + (it.times && it.times.length ? ` · ${it.times.map(clock).join(", ")}` : "")
+                  ? (it.score == null && it.look != null ? `no face · ${it.look}% of look-alikes are them` : `${pct(it.score)} alike`) + (it.times && it.times.length ? ` · ${it.times.map(clock).join(", ")}` : "")
                   : tab === "check" ? (it.what === "p" ? "Face not found" : `${it.score}% of look-alikes`)
                   : `${pct(it.score)} · ${it.near}/20 look-alikes`),
               h("div", { className: "bta-fr-tile-actions" },
@@ -3897,44 +4276,83 @@ const plainClick = (e) => {
     }
 
     return h("div", { className: "bta-fr" },
-      h("div", { className: "bta-fr-head" },
-        h("h2", null, "Review"),
-        // Faces / Tags / New, and under it Swipe / List
-        h("div", { className: "bta-fr-switches" },
-          h("div", { className: "bta-fr-tabs", role: "tablist", "aria-label": "What to review" },
+      movedFrom && !autoTo && !movedGone && h("div", { className: "bta-fr-moved", role: "status" },
+        h("span", null, (() => {
+          const names = movedFrom.split(",").map((k) => ACTIONS[k].label);
+          const list = names.length > 1 ? names.slice(0, -1).join(", ") + " and " + names[names.length - 1] : names[0];
+          return `${list} had nothing left, so here's ${M.label}.`;
+        })()),
+        h("button", { type: "button", className: "bta-fr-moved-x", "aria-label": "Hide", onClick: () => setMovedGone(true) }, "✕")),
+      nudge && !nudge.gone && h("div", { className: "bta-nudge", role: "status" },
+        h("div", { className: "bta-nudge-text" },
+          h("b", null, `That's a lot of No's (${nudge.no}).`), " ",
+          nudge.top.length
+            ? `${nudge.top.map(([n, c]) => `${n} (${c})`).join(" and ")} keep${nudge.top.length > 1 ? "" : "s"} coming up wrong. `
+            : "",
+          "Healthy tags shows which tags cast too wide a net and how to narrow them - or how to make suggestions stricter."),
+        h("div", { className: "bta-nudge-acts" },
+          h("button", { type: "button", className: "btn btn-primary btn-sm", onClick: () => goTo(HEALTH_PAGE) }, "🏷 Open Healthy tags"),
+          h("button", { type: "button", className: "bta-nudge-link", onClick: () => setNudge({ ...nudge, gone: true }) }, "Not now"),
+          h("button", { type: "button", className: "bta-nudge-link", onClick: () => {
+            try { localStorage.setItem("bta-health-nudge-off", "1"); } catch (e) { /* (this visit only) */ }
+            setNudge({ ...nudge, gone: true });
+          } }, "Don't show again"))),
+      h("div", { className: "bta-fr-head bta-fr-head2" },
+        // row 1: the page, where you are in it, and Undo
+        h("div", { className: "bta-fr-top" },
+          helpH2("Review", "review.md", REVIEW_HELP[tabKey] || (String(tabKey).startsWith("studios") || String(tabKey).startsWith("galleries") ? "studios-and-galleries" : "")),
+          h("span", { className: "bta-fr-sub2" },
+            only && cur ? `${cur.name}: ` : only ? M.filterLabel : "",
+            inBatch ? (groups && groupsFor.current === tabKey + "|" + only ? `${groups.length} group${groups.length === 1 ? "" : "s"}` : "") : cur || done ? `${Number(left).toLocaleString()} left` : "",
+            done ? ` · ${counts.yes} added, ${counts.no} no` : ""),
+          undo.length > 0 && h("button", { type: "button", className: "bta-fr-chip bta-fr-undo", disabled: busy, onClick: takeBack, title: "Take back your last answer" }, undoLabel())),
+        // row 2: what to review (tabs), what to do (menu), and the view / sort / filter options (menu)
+        h("div", { className: "bta-fr-bar" },
+          h("div", { className: "bta-fr-tabs bta-fr-kinds", role: "tablist", "aria-label": "What to review" },
             rGroups.map((g) =>
               h("button", { key: g.key, type: "button", role: "tab", "aria-selected": grp.key === g.key,
                 className: "bta-fr-tab" + (grp.key === g.key ? " active" : ""),
                 onClick: () => grp.key !== g.key && goTo(`${REVIEW_PAGE}?mode=${lastAction(g)}`) }, g.label))),
-          h("div", { className: "bta-fr-actrow" },
-          h("div", { className: "bta-fr-tabs bta-fr-acts", role: "tablist", "aria-label": "What to do" },
-            grp.actions.map((k) =>
-              h("button", { key: k, type: "button", role: "tab", "aria-selected": tabKey === k,
-                className: "bta-fr-tab" + (tabKey === k ? " active" : ""),
-                onClick: () => tabKey !== k && goTo(`${REVIEW_PAGE}?mode=${k}`) }, ACTIONS[k].label))),
-          !M.card && h("div", { className: "bta-fr-tabs bta-fr-views", role: "tablist", "aria-label": "View" },
-            [["swipe", "Swipe"], ["list", "List"], ["batch", "Batch"]].map(([v, label]) => {
-              const on = view === v;
-              return h("button", { key: v, type: "button", role: "tab", "aria-selected": on,
-                className: "bta-fr-tab" + (on ? " active" : ""), onClick: () => setView(v) }, label);
-            })))),
-        h("div", { className: "bta-fr-sub" },
-          only && cur ? `${cur.name}: ` : only ? M.filterLabel : "",
-          inBatch ? (groups && groupsFor.current === tabKey + "|" + only ? `${groups.length} group${groups.length === 1 ? "" : "s"}` : "") : cur || done ? `${left} left` : "",
-          done ? ` · ${counts.yes} added, ${counts.no} no` : ""),
-        h("div", { className: "bta-fr-tools" },
-          undo.length > 0 && h("button", { type: "button", className: "bta-fr-chip", disabled: busy, onClick: takeBack }, "↶ Undo"),
-          tab === "faces" && h("button", {
-            type: "button", className: "bta-fr-chip" + (favOnly ? " on" : ""), "aria-pressed": favOnly,
-            title: favOnly ? "Showing suggestions for your favourite performers only" : "Show suggestions for your favourite performers only",
-            onClick: () => {
-              const q = new URLSearchParams(location.search);
-              if (favOnly) q.delete("fav"); else q.set("fav", "1");
-              goTo(`${location.pathname}?${q.toString()}`);
-            },
-          }, favOnly ? "★ Favourites only" : "☆ Favourites only"),
-          only && h("button", { type: "button", className: "bta-fr-chip", onClick: () => goTo(`${REVIEW_PAGE}?mode=${tabKey}` + (favOnly ? "&fav=1" : "")) },
-            tab === "faces" ? "All performers" : "All tags"))),
+          h(ReviewMenu, { className: "bta-rm-act", title: `${grp.label}: what to review`,
+            label: h(React.Fragment, null, h("span", { className: "bta-rm-main" }, ACTIONS[tabKey].label),
+              (() => {
+                // a short count, like the mockup: 13k (the full number is in the line above and on hover)
+                const n = inBatch ? (groups && groupsFor.current === tabKey + "|" + only ? groups.length : null) : cur || done ? Number(left) : null;
+                if (n == null) return null;
+                const short = n >= 10000 ? Math.round(n / 1000) + "k" : n >= 1000 ? (Math.round(n / 100) / 10) + "k" : String(n);
+                return h("span", { className: "bta-rm-count", title: n.toLocaleString() + (inBatch ? " groups" : " left") }, short);
+              })()) },
+            (close) => grp.actions.map((k) => menuRow(k, ACTIONS[k].label, tabKey === k, () => { close(); if (tabKey !== k) goTo(`${REVIEW_PAGE}?mode=${k}&picked=1`); }))),
+          h(ReviewMenu, { className: "bta-rm-opts bta-rm-iconbtn", title: "Options",
+            label: h(React.Fragment, null, h("span", { className: "bta-rm-ico", "aria-hidden": "true" }, M.card ? "☰" : viewIcon(view)),
+              h("span", { className: "bta-rm-main bta-rm-sr" },
+                !M.card ? ({ swipe: "Swipe", list: "List", batch: "Batch" })[view] : "Options",
+                // (the rest of the summary shows on a computer; a phone keeps the button small)
+                h("span", { className: "bta-rm-more" }, [
+                  inBatch ? (BATCH_SORTS.find(([k]) => k === batchSort) || BATCH_SORTS[0])[1] : "",
+                  tabKey === "tags" && !inBatch ? (TAG_ORDERS.find(([k]) => k === tagOrd) || TAG_ORDERS[0])[1] : "",
+                  favOnly ? "Favourites" : "",
+                  only ? "Filtered" : ""].filter(Boolean).map((t) => " · " + t).join("")))) },
+            (close) => [
+              !M.card && h("div", { key: "vh", className: "dropdown-header bta-rm-head" }, "View"),
+              ...(!M.card ? [["swipe", "Swipe", "one at a time"], ["list", "List", "all of them in a grid"], ["batch", "Batch", "one tag / performer at a time"]]
+                .map(([v, label, hint]) => menuRow("v" + v, h(React.Fragment, null, h("span", { className: "bta-rm-vico", "aria-hidden": "true" }, viewIcon(v)), label),
+                  view === v, () => { close(); setView(v); }, h("small", { className: "bta-rm-hint" }, hint))) : []),
+              inBatch && h("div", { key: "bsh", className: "dropdown-header bta-rm-head" }, "Sort"),
+              ...(inBatch ? BATCH_SORTS.map(([k, label]) => menuRow("b" + k, label, batchSort === k, () => { close(); if (batchSort !== k) pickBatchSort(k); })) : []),
+              tabKey === "tags" && !inBatch && h("div", { key: "sh", className: "dropdown-header bta-rm-head" }, "Sort"),
+              ...(tabKey === "tags" && !inBatch ? TAG_ORDERS.map(([k, label]) => menuRow("s" + k, label, tagOrd === k,
+                () => { close(); if (tagOrd !== k) pickTagOrd(k, () => startOver(false)); })) : []),
+              (tab === "faces" || only) && h("div", { key: "fh", className: "dropdown-header bta-rm-head" }, "Filter"),
+              tab === "faces" && menuRow("fav", "Favourite performers only", favOnly, () => {
+                close();
+                const q = new URLSearchParams(location.search);
+                if (favOnly) q.delete("fav"); else q.set("fav", "1");
+                goTo(`${location.pathname}?${q.toString()}`);
+              }),
+              only && menuRow("all", tab === "faces" ? "Show all performers" : "Show all tags", false,
+                () => { close(); goTo(`${REVIEW_PAGE}?mode=${tabKey}` + (favOnly ? "&fav=1" : "")); }),
+            ].filter(Boolean)))),
       state.note && h("div", { className: "bta-fr-note" }, state.note),
       instead && tabKey === "tags_markers" && h("div", { className: "bta-instead" },
         h("img", { src: instead.picture, alt: "", className: "bta-instead-pic" }),
@@ -4153,7 +4571,7 @@ const plainClick = (e) => {
   const ISSUES_URL = "https://github.com/OpenSourceLuffy/stash-plugins/issues/new";
 
   // run one of the add-on's tasks; the page shows Stash's job list
-  const runTask = (name) => gql(`mutation ($p: ID!, $t: String!) { runPluginTask(plugin_id: $p, task_name: $t) }`, { p: PLUGIN_ID, t: name });
+  const runTask = (name, plugin) => gql(`mutation ($p: ID!, $t: String!) { runPluginTask(plugin_id: $p, task_name: $t) }`, { p: plugin || PLUGIN_ID, t: name });
 
   function Jobs({ tick }) {
     const [jobs, setJobs] = React.useState([]);
@@ -4247,11 +4665,12 @@ const plainClick = (e) => {
     }
     const other = (id) => (plugins || []).find((p) => p.id === id);
     return h("div", { className: "bta-setup" },
-      h("h2", null, "AI setup & troubleshooting"),
+      helpH2("AI setup & troubleshooting", "troubleshooting.md"),
       h("p", { className: "bta-setup-sub" }, "Checks everything the Better Organizing AI Add-on needs. Nothing is changed. ",
         h("button", { type: "button", className: "btn btn-secondary btn-sm", onClick: () => { refreshCaps(true); tourBus.open && tourBus.open(); } }, "Show the welcome tour"), " ",
         h("button", { type: "button", className: "btn btn-secondary btn-sm", onClick: () => { refreshCaps(true); tourBus.setup && tourBus.setup(); } }, "Setup guide"), " ",
-        h("button", { type: "button", className: "btn btn-secondary btn-sm", onClick: () => goTo(NIGHTLY_PAGE) }, "🌙 Nightly & after-scan jobs")),
+        h("button", { type: "button", className: "btn btn-secondary btn-sm", onClick: () => goTo(NIGHTLY_PAGE) }, "🌙 Nightly & after-scan jobs"), " ",
+        h("button", { type: "button", className: "btn btn-secondary btn-sm", onClick: () => goTo("/ai-tag-health") }, "🏷 Healthy tags")),
       res.state === "loading" && h("div", { className: "bta-setup-banner" }, "Checking…"),
       res.state === "error" && h("div", { className: "bta-setup-banner fail" }, "The checks couldn't run: " + res.message),
       res.state === "done" && h("div", { className: "bta-setup-banner " + (bad ? "fail" : warn ? "warn" : "ok") },
@@ -4944,10 +5363,10 @@ const plainClick = (e) => {
           cz.text !== undefined && h("a", { href: "#", onClick: (e) => { e.preventDefault(); refreshCaps(true); } }, "Check again")));
     }
     if (by === "picture") {
-      return h("div", { className: "bta-search" }, h("h2", null, "Search by picture"), byTabs, h(PictureSearch, { Link }));
+      return h("div", { className: "bta-search" }, helpH2("Search by picture", "search.md", "by-picture"), byTabs, h(PictureSearch, { Link }));
     }
     return h("div", { className: "bta-search" },
-      h("h2", null, "Search by description"),
+      helpH2("Search by description", "search.md", "by-description"),
       byTabs,
       h("form", { className: "bta-search-form", onSubmit: (e) => { e.preventDefault(); run(text, kinds, looks); } },
         h("input", { type: "search", className: "form-control", value: text, autoFocus: true, enterKeyHint: "search",
@@ -4968,6 +5387,693 @@ const plainClick = (e) => {
       st.weak && st.items.length > 0 && h("p", { className: "bta-search-help" },
         "Nothing looks much like that - these are the closest. Describe what's in the picture in plain English (people, clothes, place, colours)."),
       st.items.length > 0 && h("div", { className: "bta-search-grid" }, st.items.map(card)));
+  }
+
+  // ---- Healthy tags page (/ai-tag-health) ----------------------------------
+  // How tagging works, what skews it, and - from your own library - what's
+  // worth a look, each with the setting or task that helps; plus "why isn't
+  // this tag suggested?" for one tag. (Asked 2026-12-15, troubleshooting.)
+  const HEALTH_PAGE = "/ai-tag-health";
+  const HEALTH_JOBS = [
+    ["Tags: scan scenes and images for look-alikes (do this first)", "Fingerprints new items, so look-alikes can learn from them and suggest for them."],
+    ["Tags: tag scenes and images with no tags (look-alikes)", "Adds the tags look-alikes are sure of to items with none."],
+    ["Tags: add body tags to scenes and images not done yet", "Body and clothing tags from the body detector."],
+    ["Tags: preview on 10 (look-alikes, no changes)", "Writes what look-alikes would add to 10 random items to the log - a quick check after changing something."],
+  ];
+  // the same for performers: finding faces, learning them, matching them, and performers' top tags (Tools)
+  const HEALTH_PERF_JOBS = [
+    ["Faces: scan scenes and images", "Finds the faces in new items once - and, with the face helper's second look, looks again where none was found."],
+    ["Faces: learn performers' faces", "Learns new or changed performers from their profile picture (and photos where they're alone). Changed a profile picture? Run this."],
+    ["Faces: learn more from what you've tagged", "Learns more of each performer's faces from items where you tagged them alone - and forgets faces from items you took them off, or that are skipped (drawings)."],
+    ["Faces: learn each performer's bar", "How alike a face must be for each performer, from what you've tagged and your No answers: adding them by itself uses their own bar, and performers often suggested wrongly need more to be suggested."],
+    ["Faces: find performers in images without any", "Adds a performer to images without one when the face is a close match (50%+); weaker matches go to Review → Faces."],
+    ["Faces: find performers in scenes without any", "The same for scenes (a few frames each)."],
+    ["Faces: find performers who may be the same person", "Two performers who may be one (faces, names, aliases): Review → Faces → Similar."],
+    ["Top tags: tag performers with their top tags", "Gives each performer the tags most used on their items - never \"who\" tags like Celeb, never one you took off.", "BetterTaggingTools"],
+    ["Faces: preview on 10 (no changes)", "Writes who the faces in 10 random items would be matched to, to the log - a quick check after changing something."],
+  ];
+  const HEALTH_LEARN = [
+    ["How tagging works", [
+      "Look-alike tags: every scene and image gets a picture fingerprint. For an item, the 20 most alike items you've tagged vote - a tag on most of them is added (50%+) or suggested in Review (your \"suggest\" setting and up). So they learn your habits: what you tag, they suggest.",
+      "The AI model looks at the pictures and picks from your most used tags only (setting \"AI: how many of your tags it chooses from\"), and its picks are kept only when the look-alikes back them a little.",
+      "Body tags come from a body-part detector, not from look-alikes; poses from the body shapes of photos you've tagged.",
+      "What teaches them: your own tags. The add-on's own tags don't count - unless the item is marked organized, which says its tags are right.",
+      "Review answers count: No is remembered for that item, and a tag the add-on added that you keep taking off (kept on fewer than half of 4+) stops being added.",
+    ]],
+    ["Common pitfalls", [
+      "One big set teaches a tag: if most of a tag's pictures are one gallery, the look-alikes learn that set's room, person or style, and suggest the tag for anything like it. Tag examples from elsewhere.",
+      "Copied tags: gallery tags copied onto every page, or a folder's name on everything in it, put a tag on pictures that don't show it - and those then teach it. Comics and drawings are the usual case: tag them and add the tag to \"Tags: skip items with these tags\".",
+      "Two tags for one thing (Demon Girl / Demon Girls) split the examples, so neither is learned well. Merge them in Stash.",
+      "Marking items organized without checking their tags turns the add-on's guesses into examples.",
+      "A tag on very few items (under 5) is almost never suggested; one on most of the library is suggested for almost everything.",
+      "Tags you tag only sometimes (Tits on a few photos out of many) are learned as \"sometimes\": the look-alikes follow your habits, not what's in the picture.",
+      "Jobs that put tags back: Stash's Identify (scraped tags) and Auto Tag (a tag whose name is in the file name) don't know what you took off. The add-on's own jobs do. \"Nightly jobs that add tags\" above lists yours.",
+      "Identify's \"Set organized\" marks scenes organized, so the add-on's guesses on them are learned from as if you'd checked them.",
+      "Studio top tags plus copying the studio's tags to its items spread a tag from some of a studio's items to all of them.",
+    ]],
+    ["Why a tag keeps being suggested after No", [
+      "No is remembered for that one item: it's never asked there again, and the tag is never added there. Other items can still get it.",
+      "A tag keeps being suggested when some of your tagged pictures that look like the ones you said No to carry it. \"What teaches it?\" shows which: take the tag off the ones that don't show it, or skip that kind of picture.",
+      "If it's on the very item you said No to, something else added it - \"said No to … on the item anyway\" above shows what.",
+    ]],
+    ["Why a tag might not show up", [
+      "It's in \"Tags to ignore\" (Better Organizing Tools), or it's a gallery-name tag.",
+      "Too few of your own examples, or most of its items are skipped (\"Tags: skip items with these tags\") or got it from the add-on.",
+      "You removed it from most items it was added to, so it's not added any more.",
+      "It's below the AI model's cut-off of most used tags.",
+      "It's a body or pose tag - those come from their own tasks and Review tabs.",
+      "Use \"Why isn't a tag suggested?\" below to check one.",
+    ]],
+  ];
+
+  async function changeSetting(plugin, key, fn) {
+    const d = await gql("{ configuration { plugins } }");
+    const cur = (d.configuration.plugins || {})[plugin] || {};
+    await gql("mutation ($id: ID!, $i: Map!) { configurePlugin(plugin_id: $id, input: $i) }", { id: plugin, i: { ...cur, [key]: fn(cur[key]) } });
+  }
+  const listAdd = (name) => (v) => { const l = String(v || "").split(",").map((x) => x.trim()).filter(Boolean);
+    return l.some((x) => x.toLowerCase() === name.toLowerCase()) ? l.join(", ") : [...l, name].join(", "); };
+  const listRemove = (name) => (v) => String(v || "").split(",").map((x) => x.trim()).filter((x) => x && x.toLowerCase() !== name.toLowerCase()).join(", ");
+  const SETTING_NAMES = { aiTagCount: "AI: how many of your tags it chooses from", excludeTags: "Tags to ignore", tagSkipTags: "Tags: skip items with these tags",
+    tagNeedsContext: "Tags: only suggest these when a performer, gallery or studio has it",
+    markerTagsStayOnMarker: "Markers: don't add a marker's tags to its scene",
+    faceSkipTags: "Faces: skip items with these tags",
+    tagParentOnly: "Tags: don't suggest these themselves - their child tags say it",
+    tagStrict: "Tags: only suggest these when very sure (85%+)",
+    tagNeedsPerformer: "Tags: only suggest these when the item's performer has it",
+    tagNeedsGallery: "Tags: only suggest these when the item's gallery has it" };
+
+  // ---- Healthy tags: fixes. Each row shows its suggested fix and "More ▾" for the others; doing one shows a
+  // single Undo bar at the bottom (nothing asks first, except a merge - Stash can't undo one). Findings with 3+
+  // rows that share a fix also get tick boxes and "Apply to N" (like Review's Batch view).
+  const HealthToast = React.createContext(() => {});
+  const FIX_HINTS = {
+    skip_gallery: "Its pictures keep their tags but stop teaching the look-alikes",
+    tag_off_gallery_pics: "Off the gallery and all its pictures",
+    tag_off_owner: "Then it isn't copied back onto the item",
+    tag_off_markers: "A marker's main tag stays",
+    ignore_auto_tag: "Auto Tag never adds it again, to any item",
+    identify_tags_ignore: "Identify then adds no tags to any scene (titles, performers etc. as before)",
+    identify_no_organized: "Mark scenes organized yourself after checking them",
+    night_remove: "You can put it back on the Nightly jobs page",
+    tag_off_items: "It stays off: the add-on's jobs leave it alone",
+    merge_tags: "Their names become its aliases. Stash can't undo a merge",
+    "pick-setting:excludeTags": "Never suggested, added or learned from",
+    "pick-setting:tagNeedsContext": "Then only suggested where a performer or studio has it",
+    set_aim: "Changes how sure each tag must be, and learns every tag's bar again",
+    "face_forget:bad": "Only the faces learned from drawings or from pictures they're no longer on",
+    "face_forget:all": "They're matched by their profile picture only, until faces are learned again from what you tag",
+    "face_forget:never": "Forgotten, and never learned for them again (accepting it in Review allows it again)",
+    "face_forget:one": "Forgotten until it's learned again from a picture you tagged them in",
+    face_nolearn: "Forget their learned faces and never learn more - only their profile picture counts",
+    rule_clean: "Every item that breaks the rule, not just the ones shown - except the ones you said are right",
+    "pick-setting:faceSkipTags": "Its items aren't matched to performers or learned from",
+    "pick-setting:tagParentOnly": "It's no longer suggested or added itself - its child tags still are",
+    "pick-setting:tagStrict": "Only suggested or added when the look-alikes are 85%+ sure",
+    "pick-setting:tagNeedsPerformer": "Only for items whose performer has the tag themselves",
+    "pick-setting:tagNeedsGallery": "Only for pictures whose gallery has the tag",
+    "pick-setting:tagSkipTags": "Its items don't teach or get look-alike tags",
+  };
+  const HEALTH_ROWS = 5;  // a finding's list shows this many until "Show all"
+  const fixSig = (a) => (a.kind === "fix" ? a.op + (a.which ? ":" + a.which : "") : a.kind + ":" + (a.key || ""));
+  const BATCH_LABELS = {
+    skip_gallery: "Don't learn from their galleries", tag_off_gallery_pics: "Take each off its gallery", tag_off_items: "Take them off",
+    ignore_auto_tag: "Auto Tag: ignore them", tag_off_owner: "Take them off the gallery / studio",
+    "pick-setting:excludeTags": "Ignore them", "pick-setting:tagNeedsContext": "Only with their performer or studio",
+    "pick-setting:faceSkipTags": "Skip them for faces", "pick-setting:tagSkipTags": "Skip them for look-alike tags",
+    "pick-setting:tagParentOnly": "Suggest their child tags instead", "pick-setting:tagStrict": "Only when very sure",
+    "face_forget:bad": "Forget their faces from drawings / wrong items",
+    "pick-setting:tagNeedsPerformer": "Only with their performer", "pick-setting:tagNeedsGallery": "Only with their gallery",
+  };
+
+  // does one fix: {done, undo} (undo: a function, or null when it can't be undone); null when nothing was done
+  async function doFix(a, tag) {
+    if (a.kind === "fix") {
+      if (a.op === "merge_tags" && !window.confirm(a.confirm || a.label + "?")) return null;
+      const r = await ask({ mode: "health_fix", fix: a });
+      return { done: r.done, undo: r.undo ? () => ask({ mode: "health_fix", fix: r.undo }) : null };
+    }
+    if (a.kind === "setting" || a.kind === "pick-setting" || a.kind === "remove-setting") {
+      const d = await gql("{ configuration { plugins } }");
+      const prev = (((d.configuration.plugins || {})[a.plugin]) || {})[a.key];
+      const sname = SETTING_NAMES[a.key] || a.key;
+      const fn = a.kind === "setting" ? () => (typeof a.value === "boolean" ? a.value : String(a.value))
+        : a.kind === "pick-setting" ? listAdd(tag.name) : listRemove(a.value);
+      await changeSetting(a.plugin, a.key, fn);
+      return { done: a.kind === "pick-setting" ? `${tag.name} added to "${sname}"` : a.kind === "remove-setting" ? `${a.value} taken out of "${sname}"`
+        : `"${sname}" ${typeof a.value === "boolean" ? "turned " + (a.value ? "on" : "off") : "set to " + a.value}`,
+        undo: () => changeSetting(a.plugin, a.key, () => prev) };
+    }
+    if (a.kind === "task") { await runTask(a.task, a.plugin); return { done: "Started - see Settings → Tasks", undo: null }; }
+    if (a.kind === "link") { goTo(a.href); return null; }
+    return null;
+  }
+
+  // the bar at the bottom: what was just done, and Undo
+  function UndoBar({ bar, setBar }) {
+    React.useEffect(() => {
+      if (!bar || bar.busy) return undefined;
+      const t = setTimeout(() => setBar(null), 8000);
+      return () => clearTimeout(t);
+    }, [bar]);
+    if (!bar) return null;
+    return h("div", { className: "bta-hbar", role: "status" },
+      h("span", { className: "bta-hbar-text" }, bar.error ? bar.text : "✓ " + bar.text),
+      bar.undo && h("button", { type: "button", disabled: bar.busy, onClick: async () => {
+        setBar({ ...bar, busy: true });
+        try { await bar.undo(); setBar({ text: "Undone" }); } catch (e) { setBar({ text: "Couldn't undo: " + e.message, error: true }); }
+      } }, bar.busy ? "…" : "Undo"),
+      h("button", { type: "button", className: "bta-hbar-x", "aria-label": "Close", onClick: () => setBar(null) }, "✕"));
+  }
+
+  // the suggested fix as a button, the others under "More ▾"
+  function FixActs({ fixes, run, busy }) {
+    if (!fixes.length) return null;
+    const [first, ...rest] = fixes;
+    return h("div", { className: "bta-hrow-acts" },
+      h("button", { type: "button", className: "bta-hfix", disabled: busy, title: first.hint || FIX_HINTS[fixSig(first)] || "", onClick: () => run(first) },
+        busy ? "…" : first.label),
+      rest.length > 0 && h(ReviewMenu, { className: "bta-hmore", title: "More fixes", label: h("span", { className: "bta-rm-main" }, "More") },
+        (close) => rest.map((a, k) => h("button", { key: k, type: "button", role: "menuitem", className: "dropdown-item bta-rm-row bta-hmenu-row",
+          onClick: () => { close(); run(a); } },
+          h("span", { className: "bta-rm-label" }, h("b", null, a.label),
+            (a.hint || FIX_HINTS[fixSig(a)]) && h("small", { className: "bta-rm-hint" }, a.hint || FIX_HINTS[fixSig(a)]))))));
+  }
+
+  // one thing with fixes and no list (a nightly job, a reason, a picture)
+  function FixOne({ fixes, tag, onTeach }) {
+    const toast = React.useContext(HealthToast);
+    const [st, setSt] = React.useState({ busy: false, done: null });
+    async function run(a) {
+      if (a.kind === "teachers") { onTeach && onTeach(); return; }
+      setSt({ busy: true, done: null });
+      try {
+        const r = await doFix(a, tag);
+        if (!r) { setSt({ busy: false, done: null }); return; }
+        setSt({ busy: false, done: a.kind === "task" || a.kind === "link" ? null : r.done });
+        toast(r.done, r.undo ? async () => { await r.undo(); setSt({ busy: false, done: null }); } : null);
+      } catch (e) { setSt({ busy: false, done: null }); toast("Couldn't: " + e.message, null, true); }
+    }
+    if (st.done) return h("span", { className: "bta-hok" }, "✓ " + st.done);
+    return h(FixActs, { fixes, run, busy: st.busy });
+  }
+  function HealthAction({ a, tag }) { return h(FixOne, { fixes: [a], tag }); }
+
+  // a finding's rows: each with its suggested fix + More; tick-and-apply when 3+ rows share a fix
+  function FixList({ rows }) {
+    const toast = React.useContext(HealthToast);
+    const [done, setDone] = React.useState({});
+    const [busy, setBusy] = React.useState({});
+    const [sel, setSel] = React.useState(() => new Set());
+    const [pick, setPick] = React.useState(0);
+    const [allShown, setAllShown] = React.useState(false);  // (a long list shows its first few until opened)
+    const mark = (key, v) => setDone((d) => { const n = { ...d }; if (v) n[key] = v; else delete n[key]; return n; });
+    const open = rows.filter((r) => !done[r.key]);
+    // fixes every row has (not merges: those ask one by one)
+    const common = rows.length >= 3 ? (rows[0].fixes || []).map(fixSig).filter((sg, i, l) => l.indexOf(sg) === i && sg !== "merge_tags"
+      && /^(fix|pick-setting)/.test((rows[0].fixes.find((a) => fixSig(a) === sg) || {}).kind)
+      && rows.every((r) => (r.fixes || []).some((a) => fixSig(a) === sg))) : [];
+    const choice = common[Math.min(pick, common.length - 1)];
+    async function runOne(r, a) {
+      if (a.kind === "teachers") { r.onTeach && r.onTeach(); return; }
+      if (a.kind === "face_teachers") { r.onFaceTeach && r.onFaceTeach(); return; }
+      if (a.kind === "rule_items") { goTo(reviewLink("rule", r.tag.id)); return; }
+      if (a.kind === "link") { goTo(a.href); return; }
+      setBusy((b) => ({ ...b, [r.key]: true }));
+      try {
+        const x = await doFix(a, r.tag);
+        if (x) {
+          if (a.kind !== "task") mark(r.key, x.done);
+          toast(x.done, x.undo ? async () => { await x.undo(); mark(r.key, null); } : null);
+        }
+      } catch (e) { toast("Couldn't: " + e.message, null, true); }
+      setBusy((b) => { const n = { ...b }; delete n[r.key]; return n; });
+    }
+    async function applyAll() {
+      const todo = rows.filter((r) => sel.has(r.key) && !done[r.key]);
+      const undos = []; let n = 0;
+      setBusy(Object.fromEntries(todo.map((r) => [r.key, true])));
+      for (const r of todo) {
+        try {
+          const x = await doFix(r.fixes.find((a) => fixSig(a) === choice), r.tag);
+          if (x) { n++; mark(r.key, x.done); if (x.undo) undos.push([r.key, x.undo]); }
+        } catch (e) { toast(`Couldn't (${r.tag ? r.tag.name : r.key}): ` + e.message, null, true); }
+      }
+      setBusy({}); setSel(new Set());
+      toast(`${BATCH_LABELS[choice] || "Done"}: ${n} done`, undos.length ? async () => {
+        for (const [k, u] of undos.reverse()) { await u(); mark(k, null); }
+      } : null);
+    }
+    const allOn = open.length > 0 && open.every((r) => sel.has(r.key));
+    const shown = allShown || rows.length <= HEALTH_ROWS + 1 ? rows : rows.slice(0, HEALTH_ROWS);
+    return h("div", { className: "bta-hrows" },
+      shown.map((r) => h("div", { key: r.key, className: "bta-hrow" + (done[r.key] ? " done" : "") },
+        common.length > 0 && h("input", { type: "checkbox", className: "bta-hcheck", "aria-label": "Tick " + (r.tag ? r.tag.name : ""),
+          checked: sel.has(r.key), disabled: !!done[r.key] || !!busy[r.key],
+          onChange: (e) => setSel((x) => { const n = new Set(x); if (e.target.checked) n.add(r.key); else n.delete(r.key); return n; }) }),
+        h("div", { className: "bta-hrow-main" }, r.main),
+        done[r.key] ? h("span", { className: "bta-hok" }, "✓ " + done[r.key])
+          : h(FixActs, { fixes: r.fixes || [], busy: !!busy[r.key], run: (a) => runOne(r, a) }))),
+      rows.length > shown.length && h("button", { type: "button", className: "bta-hshowall", onClick: () => setAllShown(true) },
+        `Show all ${rows.length} ▾`),
+      allShown && rows.length > HEALTH_ROWS + 1 && h("button", { type: "button", className: "bta-hshowall", onClick: () => setAllShown(false) },
+        "Show fewer ▴"),
+      common.length > 0 && open.length > 0 && h("div", { className: "bta-happly" + (sel.size ? "" : " off") },
+        h("button", { type: "button", className: "bta-hlink", onClick: () => setSel(allOn ? new Set() : new Set(open.map((r) => r.key))) },
+          allOn ? "Untick all" : `Tick all ${open.length}`),
+        common.length > 1 && h("div", { className: "bta-hseg", role: "radiogroup", "aria-label": "Fix to apply" },
+          common.map((sg, k) => h("button", { key: sg, type: "button", role: "radio", "aria-checked": sg === choice, className: sg === choice ? "on" : "",
+            onClick: () => setPick(k) }, BATCH_LABELS[sg] || sg))),
+        h("button", { type: "button", className: "bta-happly-go", disabled: !sel.size || Object.keys(busy).length > 0, onClick: applyAll },
+          sel.size ? (common.length > 1 ? `Apply to ${sel.size}` : `${BATCH_LABELS[choice] || "Apply"} (${sel.size})`) : "Tick rows to fix them together")));
+  }
+
+  // a tag row's text: the tag, its numbers, and where it comes from
+  function tagMain(t) {
+    const bits = [t.n != null ? String(t.n) : "", t.pct != null ? t.pct + "%" : "", t.added != null ? `kept ${t.kept} of ${t.added}` : ""].filter(Boolean).join(" · ");
+    return [
+      t.performer && h("img", { key: "i", className: "bta-hface", src: `/performer/${t.id}/image`, alt: "", loading: "lazy" }),
+      h("a", { key: "t", href: `/${t.performer ? "performers" : t.gallery_row ? "galleries" : "tags"}/${t.id}`,
+        onClick: (e) => { if (plainClick(e)) { e.preventDefault(); goTo(`/${t.performer ? "performers" : t.gallery_row ? "galleries" : "tags"}/${t.id}`); } } }, t.name),
+      bits && h("span", { key: "b", className: "bta-hpill" }, bits),
+      t.note && h("div", { key: "n", className: "bta-hsub" }, t.note),
+      t.gallery && h("div", { key: "g", className: "bta-hsub" }, "from ",
+        h("a", { href: `/galleries/${t.gallery_id}`, onClick: (e) => { if (plainClick(e)) { e.preventDefault(); goTo(`/galleries/${t.gallery_id}`); } } }, t.gallery))];
+  }
+
+  // tags on items (came back / No answered but on anyway): the same tag with the same cause becomes one row
+  function eventRows(evs) {
+    const groups = new Map();
+    for (const t of evs) {
+      const sig = t.id + "|" + (t.sources || []).map((x) => x.what + (x.actions || []).map((a) => a.op + (a.id || "")).join()).join("|") + "|" + (t.by || "");
+      if (!groups.has(sig)) groups.set(sig, { ...t, items: [] });
+      groups.get(sig).items.push(t);
+    }
+    return [...groups.values()].map((g) => {
+      const n = g.items.length;
+      const when = g.items.map((x) => x.when).filter(Boolean).sort().pop();
+      const fixes = [...(g.sources || []).flatMap((x) => x.actions || []),
+        { kind: "fix", op: "tag_off_items", tag: g.id, items: g.items.map((x) => x.item), label: n > 1 ? `Take it off the ${n} items` : "Take it off" }];
+      return { key: g.items.map((x) => x.item).join() + g.id, tag: { id: g.id, name: g.name }, fixes,
+        main: [
+          h("a", { key: "t", href: `/tags/${g.id}`, onClick: (e) => { if (plainClick(e)) { e.preventDefault(); goTo(`/tags/${g.id}`); } } }, g.name),
+          " on ",
+          ...g.items.slice(0, 3).flatMap((x, k) => [k ? ", " : "", h("a", { key: x.item, href: x.item_link, target: "_blank", rel: "noopener" }, x.item.replace(":", " "))]),
+          n > 3 ? ` and ${n - 3} more` : "",
+          h("div", { key: "w", className: "bta-hsub" },
+            (g.sources || []).length ? "because " + g.sources.map((x) => x.what).join("; ") : g.by ? "" : "no cause found - you or a scraper may have added it back",
+            g.by !== undefined ? ` · back ${when ? new Date(when * 1000).toLocaleDateString() : ""} · ${g.by ? `put back by "${g.by}"` : "outside the nightly jobs"}` : "")] };
+    });
+  }
+
+  function Teachers({ tag, onClose, page }) {
+    const [r, setR] = React.useState(null);
+    React.useEffect(() => {
+      ask({ mode: "tag_teachers", tag: tag.id }).then((x) => setR({ state: "done", ...x })).catch((e) => setR({ state: "error", message: e.message }));
+    }, [tag.id]);
+    return h("div", { className: "bta-health-teach" + (page ? " on-page" : "") },
+      !page && h("div", { className: "bta-setup-title" }, `What teaches ${tag.name}`,
+        h("button", { type: "button", className: "bta-fr-chip", style: { marginLeft: 8 }, onClick: onClose }, "Close")),
+      !r && h("div", { className: "bta-setup-detail" }, "Looking at the items you said No to and their closest look-alikes…"),
+      r && r.state === "error" && h("div", { className: "bta-setup-detail" }, "Couldn't: " + r.message),
+      r && r.state === "done" && h("div", null,
+        h("div", { className: "bta-setup-detail" }, r.teachers.length
+          ? `For the ${r.looked} item(s) you said No to ${tag.name}, these tagged pictures were most often among the 20 closest look-alikes - they're what made it suggest ${tag.name}. If one doesn't really show ${tag.name}, take the tag off it; if they're all one kind (drawn, one set), tag them and add that tag to "Tags: skip items with these tags".`
+          : "Nothing to show: none of the items you said No to have a fingerprint."),
+        r.gallery && h("div", { className: "bta-setup-detail" }, `${r.gallery.pct}% of them are from the gallery `,
+          h("a", { href: `/galleries/${r.gallery.id}`, onClick: (e) => { if (plainClick(e)) goTo(`/galleries/${r.gallery.id}`); } }, r.gallery.name), ". ",
+          h(FixOne, { fixes: [{ kind: "fix", op: "skip_gallery", gallery: r.gallery.id, label: "Don't learn from this gallery" }] })),
+        h("div", { className: "bta-health-pics" }, r.teachers.map((t) => h("div", { key: t.key, className: "bta-health-pic" },
+          h("a", { href: t.link, target: "_blank", rel: "noopener", title: t.title },
+            h("img", { src: t.picture, loading: "lazy", alt: "" }),
+            h("span", null, `${t.count}×${t.kind === "scene" ? " · scene" : ""}`)),
+          h(FixOne, { fixes: [{ kind: "fix", op: "tag_off_items", tag: tag.id, items: [t.key], label: "Take it off" }] }))))));
+  }
+
+  // "What teaches them?" for a performer: every face they're matched by, with the picture it came from
+  const FACE_STATUS = { ok: ["", "on a picture they're on"], drawing: ["bad", "from a drawing"], not_on: ["bad", "from a picture they're no longer on"],
+    gone: ["", "its picture is gone"] };
+  function FaceTeachers({ who, onClose, page }) {
+    const [r, setR] = React.useState(null);
+    React.useEffect(() => {
+      ask({ mode: "face_teachers", performer: who.id }).then((x) => setR({ state: "done", ...x })).catch((e) => setR({ state: "error", message: e.message }));
+    }, [who.id]);
+    return h("div", { className: "bta-health-teach" + (page ? " on-page" : "") },
+      !page && h("div", { className: "bta-setup-title" }, `What ${who.name} is matched by`,
+        h("button", { type: "button", className: "bta-fr-chip", style: { marginLeft: 8 }, onClick: onClose }, "Close")),
+      !r && h("div", { className: "bta-setup-detail" }, "Looking up their faces…"),
+      r && r.state === "error" && h("div", { className: "bta-setup-detail" }, "Couldn't: " + r.message),
+      r && r.state === "done" && h("div", null,
+        h("div", { className: "bta-setup-detail" }, `Their profile picture${r.profiles > 1 ? ` (and ${r.profiles - 1} photo(s) where they're alone)` : ""}, plus `
+          + `${r.faces.length} face(s) learned from pictures you tagged or matches you accepted. A face from a drawing or from a picture `
+          + `they're no longer on makes them come up for anyone who looks like it - forget it.`),
+        h("div", { className: "bta-health-pics" },
+          h("div", { className: "bta-health-pic" }, h("a", { href: `/performers/${who.id}`, target: "_blank", rel: "noopener" },
+            h("img", { src: r.performer.picture, alt: "" }), h("span", null, "profile"))),
+          r.faces.map((f) => h("div", { key: f.fp, className: "bta-health-pic" + (FACE_STATUS[f.status][0] === "bad" ? " bad" : "") },
+            h("a", { href: f.link || undefined, target: "_blank", rel: "noopener", title: FACE_STATUS[f.status][1] },
+              f.picture ? h("img", { src: f.picture, loading: "lazy", alt: "" }) : h("div", { className: "bta-hface-none" }, "?"),
+              h("span", null, `${f.like}%${f.kind === "conf" ? " · accepted" : ""}`)),
+            h("small", { className: "bta-hface-st" }, FACE_STATUS[f.status][1]),
+            h(FixOne, { fixes: [
+              { kind: "fix", op: "face_forget", which: "never", performer: who.id, fp: f.fp, label: "Stop learning this face" },
+              { kind: "fix", op: "face_forget", which: "one", performer: who.id, fp: f.fp, label: "Forget for now" }] })))),
+        h("div", { className: "bta-setup-do" },
+          h("span", { className: "bta-setup-detail" }, r.no_learn ? `Faces aren't learned for ${who.name}: only the profile picture counts. `
+            : `Not worth learning faces for ${who.name} at all (a drawn character, a mask)? `),
+          h(FixOne, { fixes: [{ kind: "fix", op: "face_nolearn", performer: who.id, on: !r.no_learn,
+            label: r.no_learn ? "Learn faces for them again" : "Stop learning faces for them" }] })),
+        r.never > 0 && h("div", { className: "bta-setup-do" },
+          h("span", { className: "bta-setup-detail" }, `You've stopped ${r.never} face(s) from being learned for ${who.name}. `),
+          h(FixOne, { fixes: [{ kind: "fix", op: "face_allow", performer: who.id, label: "Allow them again" }] }))));
+  }
+
+  // A tag with a rule, on a page of its own (/ai-rule-review?tag=ID): who the rule depends on, and the items that break
+  // it - take the tag off, or keep them. "← Healthy tags" goes back.
+  const RULE_PAGE = "/ai-health-review";
+  const reviewLink = (kind, id, name) => `${RULE_PAGE}?kind=${kind}&${kind === "faces" ? "performer" : "tag"}=${encodeURIComponent(id)}`
+    + (name ? `&name=${encodeURIComponent(name)}` : "");
+  function HealthReviewPage() {
+    const q = new URLSearchParams(location.search);
+    const kind = q.get("kind") || "rule";
+    const [bar, setBar] = React.useState(null);
+    const toast = React.useCallback((text, undo, error) => setBar({ text, undo, error }), []);
+    const back = () => goTo(HEALTH_PAGE);
+    const head = (title, sub) => [
+      h("div", { key: "top", className: "bta-rule-top" },
+        h("button", { type: "button", className: "bta-rule-back", onClick: back }, "← Healthy tags")),
+      h("h2", { key: "t", className: "bta-rule-title" }, title, sub && h("small", null, " - " + sub))];
+    let body;
+    if (kind === "teach") {
+      const tag = { id: q.get("tag"), name: q.get("name") || "this tag" };
+      body = [...head(tag.name, "what teaches it"), h(Teachers, { key: "b", tag, onClose: back, page: true })];
+    } else if (kind === "faces") {
+      const who = { id: q.get("performer"), name: q.get("name") || "this performer" };
+      body = [...head(who.name, "what they're matched by"), h(FaceTeachers, { key: "b", who, onClose: back, page: true })];
+    } else {
+      body = [h(RuleReview, { key: "b", tagId: q.get("tag"), head })];
+    }
+    return h(HealthToast.Provider, { value: toast }, h("div", { className: "bta-setup bta-health bta-rule-page" },
+      h(UndoBar, { bar, setBar }), body));
+  }
+  function RuleReview({ tagId, head }) {
+    const [r, setR] = React.useState(null);
+    const load = React.useCallback(() => {
+      setR(null);
+      ask({ mode: "rule_items", tag: tagId }).then((x) => setR({ state: "done", ...x })).catch((e) => setR({ state: "error", message: e.message }));
+    }, [tagId]);
+    React.useEffect(load, [tagId]);
+    const name = r && r.tag ? r.tag.name : "…";
+    const keys = r && r.items ? r.items.map((x) => x.key) : [];
+    return h("div", null,
+      ...head(name, "items that don't fit its rule"),
+      h("button", { type: "button", className: "bta-hlink", onClick: load }, "↻ Check again"),
+      !r && h("div", { className: "bta-setup-banner" }, "Looking them up…"),
+      r && r.state === "error" && h("div", { className: "bta-setup-banner fail" }, "Couldn't: " + r.message),
+      r && r.state === "done" && h("div", null,
+        h("p", { className: "bta-setup-detail" }, h("b", null, `Rule: ${r.rule}. `),
+          r.broken ? `${r.broken.toLocaleString()} item(s) have ${name} but don't fit it`
+            + (r.items.length < r.broken ? ` - the first ${r.items.length} are here; the rest come up when you check again.` : ".")
+            + " Take it off the ones where it's wrong, keep the ones that are right (they won't be flagged again)."
+            : "Every item with it fits the rule."),
+        r.owners.length > 0 && h("details", { className: "bta-setup-faq bta-hjobs" },
+          h("summary", null, "Who the rule depends on", h("small", null, ` ${r.owners.length} ${r.owners[0].kind}(s) with ${name}`)),
+          h("div", { className: "bta-hrows" }, r.owners.map((o) => h("div", { key: o.kind + o.id, className: "bta-hrow" },
+            h("div", { className: "bta-hrow-main" },
+              o.picture && h("img", { className: "bta-hface", src: o.picture, alt: "", loading: "lazy" }),
+              h("a", { href: o.link, target: "_blank", rel: "noopener" }, o.name)),
+            h(FixOne, { fixes: [
+              { kind: "fix", op: "tag_off_owner", tag: r.tag.id, owner: o.kind, id: o.id, label: `Take ${name} off` },
+              { kind: "fix", op: "tag_off_owner_all", tag: r.tag.id, owner: o.kind, id: o.id, label: "Take it off them and all their items",
+                hint: `${name} off this ${o.kind} and off every scene and image of theirs that has it` }] }))))),
+        keys.length > 0 && h("div", { className: "bta-rule-all" },
+          h(FixOne, { fixes: [{ kind: "fix", op: "rule_clean", tag: r.tag.id, label: `Take ${name} off all ${r.broken.toLocaleString()}` }] }),
+          h(FixOne, { fixes: [{ kind: "fix", op: "health_ok", group: "rule_items", keys: keys.map((k) => `${r.tag.id}|${k}`), label: `Keep all ${keys.length} shown` }] })),
+        h("div", { className: "bta-rule-grid" }, r.items.map((it) => h("div", { key: it.key, className: "bta-rule-tile" },
+          h("a", { href: it.link, target: "_blank", rel: "noopener", title: it.why, className: "bta-rule-pic" },
+            h("img", { src: it.picture, loading: "lazy", alt: "" }), it.kind === "scene" && h("span", null, "scene")),
+          h("small", { className: "bta-hface-st" }, it.why),
+          h("div", { className: "bta-rule-acts" },
+            h(FixOne, { fixes: [{ kind: "fix", op: "tag_off_items", tag: r.tag.id, items: [it.key], label: "Take it off" }] }),
+            h(FixOne, { fixes: [{ kind: "fix", op: "health_ok", group: "rule_items", key: `${r.tag.id}|${it.key}`, label: "Keep" }] })))))));
+  }
+
+  function JobsReview({ jobs }) {
+    if (!jobs || !jobs.length) return h("div", { className: "bta-setup-detail" }, "No job in your nightly list adds tags.");
+    return h("div", null, jobs.map((j, k) => h("div", { key: k, className: "bta-setup-check " + (j.level === "info" ? "" : j.level) },
+      h("span", { className: "bta-setup-icon" }, STATUS[j.level][0]),
+      h("div", { style: { minWidth: 0, flex: 1 } },
+        h("div", { className: "bta-setup-title" }, j.job),
+        h("div", { className: "bta-setup-detail" }, (j.adds ? `Adds ${j.adds}. ` : "") + j.note + (j.back ? ` It put back ${j.back} tag(s) you took off in the last 30 days.` : "")),
+        (j.actions || []).length ? h("div", { className: "bta-setup-do" }, h(FixOne, { fixes: j.actions }))
+          : j.fix && h("div", { className: "bta-setup-fix" }, j.fix)))));
+  }
+
+  // The last check, kept while you're on other pages (a review, a tag): back on Healthy tags it shows at once, where you
+  // were, and checks again in the background (fixes done meanwhile show up when that's back)
+  const healthMemo = { res: null, at: 0, scroll: 0 };
+  function HealthPage() {
+    const [res, setRes] = React.useState(() => (healthMemo.res ? { ...healthMemo.res, refreshing: true } : { state: "loading" }));
+    const [pick, setPick] = React.useState("");
+    const [why, setWhy] = React.useState(null);
+    const [bar, setBar] = React.useState(null); // the Undo bar
+    const toast = React.useCallback((text, undo, error) => setBar({ text, undo, error }), []);
+    const load = React.useCallback((fresh) => {
+      if (fresh || !healthMemo.res) setRes({ state: "loading" });
+      else setRes((r0) => ({ ...r0, refreshing: true }));
+      Promise.all([ask({ mode: "tag_health" }), gql("{ plugins { id enabled } }").catch(() => ({ plugins: [] }))])
+        .then(([r, pl]) => {
+          const got = { state: "done", ...r, plugins: (pl.plugins || []).filter((x) => x.enabled !== false).map((x) => x.id) };
+          healthMemo.res = got;
+          healthMemo.at = Date.now();
+          setRes(got);
+        })
+        .catch((e) => setRes((r0) => (r0.state === "done" ? { ...r0, refreshing: false, refreshError: e.message } : { state: "error", message: e.message })));
+    }, []);
+    React.useEffect(() => {
+      // (back from a review: where you were; then check again in the background)
+      if (healthMemo.res && healthMemo.scroll) {
+        const y = healthMemo.scroll;
+        [0, 60, 250].forEach((ms) => setTimeout(() => window.scrollTo(0, y), ms));  // (as the page settles)
+      }
+      load(false);
+      // (only while this page is open: leaving for a review scrolls the new page to the top)
+      const keep = () => { if (location.pathname === HEALTH_PAGE) healthMemo.scroll = window.scrollY; };
+      window.addEventListener("scroll", keep, { passive: true });
+      return () => window.removeEventListener("scroll", keep);
+    }, []);
+    const tagsByName = React.useMemo(() => new Map(((res.tags) || []).map(([id, name]) => [name.toLowerCase(), { id, name }])), [res.tags]);
+    function explain(name) {
+      const t = tagsByName.get(String(name || "").trim().toLowerCase());
+      if (!t) { setWhy({ state: "error", message: "No tag by that name" }); return; }
+      setWhy({ state: "loading", name: t.name });
+      ask({ mode: "tag_explain", tag: t.id }).then((r) => setWhy({ state: "done", ...r })).catch((e) => setWhy({ state: "error", message: e.message }));
+    }
+    const n = res.numbers || {};
+    const fmt = (x) => (x == null ? "–" : Number(x).toLocaleString());
+    const warn = (res.issues || []).filter((i) => i.level === "warn").length;
+    return h(HealthToast.Provider, { value: toast }, h("div", { className: "bta-setup bta-health" },
+      h(UndoBar, { bar, setBar }),
+      helpH2("Healthy tags", "healthy-tags.md"),
+      h("p", { className: "bta-setup-sub" }, "What helps and hurts tag suggestions, checked on your library. Nothing is changed unless you press a button. ",
+        h("button", { type: "button", className: "btn btn-secondary btn-sm", onClick: () => load(true), disabled: res.state === "loading" || res.refreshing },
+          res.refreshing ? "Checking again…" : "↻ Check again"), " ",
+        h("button", { type: "button", className: "btn btn-secondary btn-sm", onClick: () => goTo(SETUP_PAGE) }, "🩺 Setup & troubleshooting")),
+      res.state === "loading" && h("div", { className: "bta-setup-banner" }, "Looking at your tags… (a few seconds)"),
+      res.refreshing && h("div", { className: "bta-health-updating" }, "Showing the last check - checking again…"),
+      res.state === "error" && h("div", { className: "bta-setup-banner fail" }, "Couldn't check: " + res.message),
+      res.state === "done" && h("div", { className: "bta-setup-banner " + (warn ? "warn" : "ok") },
+        warn ? `${warn} thing${warn > 1 ? "s" : ""} likely skewing suggestions` : "Nothing obviously skewing suggestions",
+        h("small", null, `${fmt(n.tagged)} of ${fmt(n.scenes + n.images)} items tagged · ${fmt(n.learn_items)} teach the look-alikes · `
+          + `${fmt(n.used_tags)} tags in use · the AI model picks from ${fmt(n.vocab)}` + (n.skipped ? ` · ${fmt(n.skipped)} skipped` : ""))),
+      res.state === "done" && h("div", null,
+        h("h3", null, "Worth a look"),
+        res.issues.filter((i) => i.id !== "jobs").map((i) => h("div", { key: i.id, className: "bta-setup-check " + (i.level === "warn" ? "warn" : i.level === "ok" ? "ok" : "") },
+          h("span", { className: "bta-setup-icon" }, STATUS[i.level === "ok" ? "ok" : i.level === "warn" ? "warn" : "info"][0]),
+          h("div", { style: { minWidth: 0, flex: 1 } },
+            h("div", { className: "bta-setup-title" }, i.title),
+            h("div", { className: "bta-setup-detail" }, i.detail),
+            i.by_job && h("div", { className: "bta-setup-detail" }, "Put back by: " + i.by_job.map((x) => `${x.job} (${x.n})`).join(", ")),
+            i.tags.length > 0 && h(FixList, { rows: i.tags[0].item ? eventRows(i.tags) : i.tags.map((t) => ({
+              key: t.id + "|" + (t.gallery_id || ""), tag: t, main: tagMain(t), onTeach: () => goTo(reviewLink("teach", t.id, t.name)),
+              onFaceTeach: () => goTo(reviewLink("faces", t.id, t.name)),
+              fixes: [...(t.fixes || []), ...i.actions.filter((a) => a.kind === "pick-setting" || a.kind === "teachers"),
+                ...(i.id === "few" ? [{ kind: "link", href: `/ai-tag-find?tag=${t.id}`, label: "Find more pictures" }] : [])] })) }),
+            i.actions.some((a) => a.kind !== "pick-setting" && a.kind !== "teachers") && h("div", { className: "bta-setup-do" + (i.separate ? " bta-h-steps" : "") },
+              i.separate  // (each step its own button: "stricter" / "looser" / "learn again")
+                ? i.actions.map((a) => h(FixOne, { key: a.label, fixes: [a] }))
+                : h(FixOne, { fixes: i.actions.filter((a) => a.kind !== "pick-setting" && a.kind !== "teachers") }))))),
+        (() => {
+          const nj = (res.issues.find((i) => i.id === "jobs") || {}).jobs || [];
+          const warn = nj.filter((j) => j.level === "warn").length;
+          return h("details", { className: "bta-setup-faq bta-hjobs" },
+            h("summary", null, "Nightly jobs that add tags", h("small", null, ` ${nj.length} job(s)` + (warn ? ` · ${warn} to look at` : ""))),
+            h("p", { className: "bta-setup-detail" }, "From your nightly list: what each puts on items, whether it leaves alone tags you've taken off, and combinations that copy, spread or teach wrong tags."),
+            h(JobsReview, { jobs: nj }));
+        })(),
+        h("h3", null, "Why isn't a tag suggested?"),
+        h("form", { className: "bta-health-why", onSubmit: (e) => { e.preventDefault(); explain(pick); } },
+          h("input", { className: "form-control", list: "bta-health-tags", value: pick, placeholder: "A tag's name, e.g. Glasses",
+            onChange: (e) => { setPick(e.target.value); if (tagsByName.has(e.target.value.toLowerCase())) explain(e.target.value); } }),
+          h("datalist", { id: "bta-health-tags" }, (res.tags || []).map(([id, name]) => h("option", { key: id, value: name }))),
+          h("button", { type: "submit", className: "btn btn-primary" }, "Check")),
+        why && why.state === "loading" && h("div", { className: "bta-setup-detail" }, `Checking ${why.name}…`),
+        why && why.state === "error" && h("div", { className: "bta-setup-detail" }, why.message),
+        why && why.state === "done" && h("div", null, why.reasons.map((r, k) => h("div", { key: k, className: "bta-setup-check " + (r.level === "info" ? "" : r.level) },
+          h("span", { className: "bta-setup-icon" }, STATUS[r.level][0]),
+          h("div", { style: { minWidth: 0, flex: 1 } }, h("div", { className: "bta-setup-detail bta-health-reason" }, r.text),
+            r.action && h("div", { className: "bta-setup-do" }, h(FixOne, { fixes: [].concat(r.action), tag: why.tag })))))),
+        why && why.state === "done" && h("div", { className: "bta-setup-do" },
+          h("button", { type: "button", className: "btn btn-secondary btn-sm", onClick: () => goTo(reviewLink("teach", why.tag.id, why.tag.name)) },
+            `What teaches ${why.tag.name}? (from the items you said No to)`), " ",
+          h("button", { type: "button", className: "btn btn-primary btn-sm", onClick: () => goTo(`/ai-tag-find?tag=${why.tag.id}`) },
+            `✨ Find more pictures for ${why.tag.name}`)),
+        (() => {
+          const pj = HEALTH_PERF_JOBS.filter(([, , plugin]) => !plugin || (res.plugins || []).includes(plugin));
+          return h("details", { className: "bta-setup-faq bta-hjobs" },
+            h("summary", null, "Jobs that keep performers healthy", h("small", null, ` ${pj.length} jobs`)),
+            pj.map(([task, text, plugin]) => h("div", { key: task, className: "bta-setup-check" },
+              h("div", { style: { minWidth: 0, flex: 1 } }, h("div", { className: "bta-setup-title" }, task + (plugin ? " (Better Organizing Tools)" : "")),
+                h("div", { className: "bta-setup-detail" }, text)),
+              h(HealthAction, { a: { kind: "task", task, plugin, label: "Run" } }))),
+            h("div", { className: "bta-setup-do" },
+              h(HealthAction, { a: { kind: "link", href: "/review?mode=faces", label: "Review → Faces" } }),
+              h(HealthAction, { a: { kind: "link", href: NIGHTLY_PAGE, label: "🌙 Put jobs in the nightly list" } })));
+        })(),
+        h("details", { className: "bta-setup-faq bta-hjobs" },
+          h("summary", null, "Jobs that keep tags healthy", h("small", null, ` ${HEALTH_JOBS.length} jobs`)),
+          HEALTH_JOBS.map(([task, text]) => h("div", { key: task, className: "bta-setup-check" },
+            h("div", { style: { minWidth: 0, flex: 1 } }, h("div", { className: "bta-setup-title" }, task), h("div", { className: "bta-setup-detail" }, text)),
+            h(HealthAction, { a: { kind: "task", task, label: "Run" } }))),
+          h("div", { className: "bta-setup-do" },
+            h(HealthAction, { a: { kind: "link", href: "/review?mode=tags_check", label: "Review → Tags → Check: doubtful tags" } }),
+            h(HealthAction, { a: { kind: "link", href: "/review?mode=tags_similar", label: "Review → Tags → Similar: tags to merge" } }),
+            h(HealthAction, { a: { kind: "link", href: NIGHTLY_PAGE, label: "🌙 Put jobs in the nightly list" } })))),
+      h("h3", null, "Tips"),
+      HEALTH_LEARN.map(([title, items]) => h("details", { key: title, className: "bta-setup-faq" },
+        h("summary", null, title),
+        h("ul", { className: "bta-health-list" }, items.map((x, k) => h("li", { key: k }, x)))))));
+  }
+
+  // ---- Find more for a tag (/ai-tag-find?tag=ID) ----------------------------
+  // Pictures that may be the tag, found from its own pictures and its name;
+  // tap the ones that are, add the tag to them, and the next round learns from
+  // your answers. For tags on few items, which look-alikes rarely suggest.
+  const TAG_FIND_PAGE = "/ai-tag-find";
+  function TagFindPage() {
+    const q = new URLSearchParams(location.search);
+    const tagId = q.get("tag");
+    const [kinds, setKinds] = React.useState(new Set((q.get("kinds") || "image,scene").split(",")));
+    const [st, setSt] = React.useState({ state: "loading", items: [] });
+    const [picked, setPicked] = React.useState(new Set());
+    const [busy, setBusy] = React.useState(false);
+    const [note, setNote] = React.useState("");
+    const [rounds, setRounds] = React.useState([]); // [{added:[keys], no:[keys]}] for Undo
+    const seen = React.useRef(new Set());
+    const load = React.useCallback((ks) => {
+      setSt((x) => ({ ...x, state: "loading" }));
+      setPicked(new Set());
+      ask({ mode: "tag_find", tag: tagId, kinds: [...ks], limit: 30, skip: [...seen.current] })
+        .then((r) => { r.items.forEach((x) => seen.current.add(x.key)); setSt({ state: "done", ...r }); })
+        .catch((e) => setSt({ state: "error", items: [], message: e.message }));
+    }, [tagId]);
+    React.useEffect(() => { if (tagId) load(kinds); }, [tagId]);
+    if (!tagId) return h("div", { className: "bta-setup" }, h("h2", null, "Find more for a tag"), h("p", null, "Open it from a tag's page."));
+    const tag = st.tag || { name: "…" };
+    const items = st.items || [];
+    const toggle = (k) => setPicked((s0) => { const n = new Set(s0); n.has(k) ? n.delete(k) : n.add(k); return n; });
+    async function save(noRest) {
+      const add = items.filter((x) => picked.has(x.key)).map((x) => x.key);
+      const no = noRest ? items.filter((x) => !picked.has(x.key)).map((x) => x.key) : [];
+      setBusy(true); setNote("");
+      try {
+        if (add.length) await setOnKeys(add, "tag_ids", tagId, "ADD");
+        if (no.length) await ask({ mode: "review_no_many", kind: "tags", pairs: no.map((k) => [k, tagId]), no: true });
+        setRounds((r) => [...r, { add, no }]);
+        setNote(`✓ ${add.length ? `Added ${tag.name} to ${add.length}` : "Nothing added"}${no.length ? `, ${no.length} marked No` : ""} - the next ones learn from that.`);
+        load(kinds);
+      } catch (e) { setNote("Couldn't save: " + e.message); }
+      finally { setBusy(false); }
+    }
+    async function undo() {
+      const last = rounds[rounds.length - 1];
+      if (!last) return;
+      setBusy(true);
+      try {
+        if (last.add.length) await setOnKeys(last.add, "tag_ids", tagId, "REMOVE");
+        if (last.no.length) await ask({ mode: "review_no_many", kind: "tags", pairs: last.no.map((k) => [k, tagId]), no: false });
+        setRounds((r) => r.slice(0, -1));
+        setNote(`↶ Undone: ${tag.name} taken off ${last.add.length}${last.no.length ? `, ${last.no.length} No's forgotten` : ""}.`);
+      } catch (e) { setNote("Couldn't undo: " + e.message); }
+      finally { setBusy(false); }
+    }
+    const setKind = (k) => {
+      const n = new Set(kinds); n.has(k) ? n.delete(k) : n.add(k);
+      if (!n.size) return;
+      setKinds(n); seen.current = new Set(); load(n);
+    };
+    const total = rounds.reduce((a, r) => a + r.add.length, 0);
+    // (the save bar sits above a menu fixed to the bottom of the screen - Stash's on a phone)
+    const [lift, setLift] = React.useState(0);
+    React.useEffect(() => {
+      const measure = () => {
+        const nav = [...document.querySelectorAll("nav, .navbar, [class*='bottom-nav'], [class*='tabbar']")].find((e) => {
+          const cs = getComputedStyle(e), r = e.getBoundingClientRect();
+          return cs.position === "fixed" && r.height > 0 && r.top > window.innerHeight / 2 && r.bottom >= window.innerHeight - 4;
+        });
+        setLift(nav ? Math.round(window.innerHeight - nav.getBoundingClientRect().top) : 0);
+      };
+      measure();
+      window.addEventListener("resize", measure);
+      const t = setTimeout(measure, 1500);
+      return () => { window.removeEventListener("resize", measure); clearTimeout(t); };
+    }, []);
+    return h("div", { className: "bta-search bta-tagfind", style: lift ? { paddingBottom: lift + 8 } : null },
+      h("h2", { className: "bta-h2-help" }, "Find more: ", h("a", { href: `/tags/${tagId}`, onClick: (e) => { if (plainClick(e)) goTo(`/tags/${tagId}`); } }, tag.name),
+        h(HelpLink, { page: "search.md", anchor: "find-more-pictures-for-a-tag" })),
+      h("p", { className: "bta-search-help" },
+        st.state === "done" || st.examples != null
+          ? `Pictures that may be ${tag.name}, found from ${st.examples ? `${st.examples} of your pictures with it` : "no pictures yet"}${st.text ? `${st.examples ? " and" : ""} its name` : ""}`
+            + (st.nos ? `, and away from ${st.nos} you said No to` : "") + ". Tap the ones that are, then save - each round learns from your answers."
+          : "Looking…"),
+      h("div", { className: "bta-search-filters" },
+        [["image", "Photos"], ["scene", "Scenes"]].map(([k, label]) => h("button", { key: k, type: "button",
+          className: "bta-fr-chip" + (kinds.has(k) ? " active" : ""), onClick: () => setKind(k) }, (kinds.has(k) ? "✓ " : "") + label)),
+        items.length > 0 && h("button", { type: "button", className: "bta-fr-chip", onClick: () => setPicked(picked.size === items.length ? new Set() : new Set(items.map((x) => x.key))) },
+          picked.size === items.length ? "Select none" : "Select all"),
+        rounds.length > 0 && h("button", { type: "button", className: "bta-fr-chip", disabled: busy, onClick: undo }, "↶ Undo last round"),
+        total > 0 && h("span", { className: "bta-search-sub" }, ` ${total} added so far`)),
+      note && h("div", { className: "bta-fr-note" }, note),
+      st.state === "error" && h("div", { className: "bta-fr-empty" }, "Couldn't look: " + st.message),
+      st.state === "loading" && h("div", { className: "bta-fr-empty" }, "Looking through your library…"),
+      st.state === "done" && !items.length && h("div", { className: "bta-fr-empty" }, "Nothing more to show - every close match has been answered."),
+      st.state === "done" && items.length > 0 && h("div", { className: "bta-search-grid bta-tagfind-grid" }, items.map((it) =>
+        h("div", { key: it.key, className: "bta-search-card bta-tagfind-card" + (picked.has(it.key) ? " on" : ""), role: "button", tabIndex: 0,
+          "aria-pressed": picked.has(it.key), onClick: () => toggle(it.key), onKeyDown: (e) => { if (e.key === " " || e.key === "Enter") { e.preventDefault(); toggle(it.key); } } },
+          h("div", { className: "bta-search-pic" }, h("img", { src: it.picture, loading: "lazy", alt: "" }),
+            h("span", { className: "bta-search-kind" }, it.kind === "image" ? "Photo" : "Scene"),
+            h("span", { className: "bta-tagfind-tick" }, picked.has(it.key) ? "✓" : ""),
+            h("a", { className: "bta-tagfind-open", href: it.link, target: "_blank", rel: "noopener", title: "Open it", onClick: (e) => e.stopPropagation() }, "Open ↗")),
+          h("div", { className: "bta-search-meta" }, h("div", { className: "bta-search-title" }, it.title || ""))))),
+      items.length > 0 && h("div", { className: "bta-tagfind-bar", style: lift ? { bottom: lift } : null },
+        h("button", { type: "button", className: "btn btn-success", disabled: busy || !picked.size, onClick: () => save(false) },
+          `✓ Add ${tag.name} to ${picked.size}`),
+        h("button", { type: "button", className: "btn btn-secondary", disabled: busy, onClick: () => save(true) },
+          picked.size ? `✓ Add to ${picked.size}, No to the other ${items.length - picked.size}` : `✕ None of these (No to all ${items.length})`),
+        h("button", { type: "button", className: "btn btn-link", disabled: busy, onClick: () => load(kinds) }, "Skip - show others")));
+  }
+  // a "Find more" button on Stash's tag page
+  function checkTagPage() {
+    const m = location.pathname.match(/^\/tags\/(\d+)/);
+    if (!m) return;
+    const row = document.querySelector("#tag-page .details-edit");
+    if (!row || row.parentElement.querySelector(".bta-tagfind-link")) return;
+    const a = document.createElement("a");
+    a.className = "btn btn-secondary bta-tagfind-link";
+    a.href = `${TAG_FIND_PAGE}?tag=${m[1]}`;
+    a.textContent = "✨ Find more pictures for this tag";
+    a.addEventListener("click", (e) => { if (plainClick(e)) { e.preventDefault(); goTo(a.getAttribute("href")); } });
+    row.after(a);
   }
 
   // ---- Nightly & after-scan jobs page (/ai-nightly) ----------------------
@@ -5032,7 +6138,7 @@ const plainClick = (e) => {
       const t = setInterval(() => load(true), 15000);
       return () => clearInterval(t);
     }, [tab, last && last.done, last && last.started]);
-    const shell = (body) => h("div", { className: "bta-setup bta-night" }, h("h2", null, "Nightly & after-scan jobs"), body);
+    const shell = (body) => h("div", { className: "bta-setup bta-night" }, helpH2("Nightly & after-scan jobs", "automation.md", "nightly-and-after-scan-jobs"), body);
     if (err) return shell(h("div", { className: "bta-setup-banner fail" }, "Couldn't load: " + err));
     if (!info || !drafts) return shell(h("div", { className: "bta-setup-banner" }, "Loading…"));
     const draft = drafts[tab];
@@ -5490,7 +6596,7 @@ const plainClick = (e) => {
       onClick: () => { setShow(k); setCount(TAG_PIC_STEP); } }, label);
     return h("div", { className: "bta-tp-page" },
       h("div", { className: "bta-tp-top" },
-        h("h2", null, "Tag pictures"),
+        helpH2("Tag pictures", "titles-studios-pictures.md", "pictures"),
         h("button", { type: "button", className: "btn btn-sm btn-secondary", disabled: !!job || !!batch, onClick: findAgain,
           title: "Works out every tag's most typical picture again (in the background; changes nothing)" },
           job ? `Finding… ${Math.round((job.progress || 0) * 100)}%` : data && data.at ? "Find again" : "Find the most typical pictures")),
@@ -5563,6 +6669,9 @@ const plainClick = (e) => {
     api.register.route(TAG_PIC_PAGE, TagPicturesPage);
     api.register.route(SETUP_PAGE, SetupPage);
     api.register.route(NIGHTLY_PAGE, NightlyPage);
+    api.register.route(HEALTH_PAGE, HealthPage);
+    api.register.route(TAG_FIND_PAGE, TagFindPage);
+    api.register.route(RULE_PAGE, HealthReviewPage);
     api.register.route(REVIEW_PATH, FaceReview);
     api.register.route(REVIEW_PAGE, FaceReview);
     // "Review" and "Search" in Stash's menu, made from Stash's own pieces (react-bootstrap's Nav.Link, its

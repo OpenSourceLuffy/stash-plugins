@@ -9,6 +9,9 @@
   "use strict";
 
   const PLUGIN_ID = "BetterTaggingTools";
+  // "? Help": the matching page of the docs (docs/better-organizing in the plugins' repository), in a new tab
+  const DOCS_BASE = "https://github.com/OpenSourceLuffy/stash-plugins/blob/main/docs/better-organizing/";
+  const docsAnchor = (text) => String(text).toLowerCase().replace(/[^\w\- ]/g, "").trim().replace(/ /g, "-");
   const api = window.PluginApi;
   if (!api || !api.patch) return;
   const React = api.React;
@@ -1734,10 +1737,13 @@
         head.className = "bt-task-group";
         head.dataset.group = key;
         head.innerHTML = '<span class="bt-tg-arrow" aria-hidden="true"></span><span class="bt-tg-title"></span>' +
-          '<span class="bt-tg-count"></span><span class="bt-tg-blurb"></span>';
+          '<span class="bt-tg-count"></span><span class="bt-tg-help bt-help-link" role="link" tabindex="0">? Help</span><span class="bt-tg-blurb"></span>';
         head.querySelector(".bt-tg-title").textContent = title;
         head.querySelector(".bt-tg-blurb").textContent = blurb;
-        head.addEventListener("click", () => {
+        const helpUrl = DOCS_BASE + "tasks-reference.md#" + docsAnchor(`Tools: ${title}`);
+        head.querySelector(".bt-tg-help").title = "What these tasks do (opens the docs)";
+        head.addEventListener("click", (e) => {
+          if (e.target.closest(".bt-tg-help")) { e.stopPropagation(); window.open(helpUrl, "_blank", "noopener"); return; }
           const now = openGroups();
           now.has(key) ? now.delete(key) : now.add(key);
           try {
@@ -1788,6 +1794,14 @@
       head.className = "bt-settings-head";
       head.style.order = String(i * 100);
       head.textContent = title;
+      const help = document.createElement("a");
+      help.className = "bt-help-link";
+      help.href = DOCS_BASE + "settings-reference.md#" + docsAnchor(`Tools: ${title}`);
+      help.target = "_blank";
+      help.rel = "noopener";
+      help.textContent = "? Help";
+      help.title = "What these settings do (opens the docs)";
+      head.appendChild(help);
       box.appendChild(head);
       keys.forEach((k, j) => {
         const row = rowOf(k);
