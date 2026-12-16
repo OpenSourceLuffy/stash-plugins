@@ -37,6 +37,7 @@ import json
 import math
 import os
 import platform
+import re
 import shutil
 import sqlite3
 import subprocess
@@ -1249,10 +1250,13 @@ def progress(fraction: float, message: str | None = None) -> None:
     sys.stderr.flush()
 
 
+# Paged by id, newest first: each page asks for the ids below the last one
+# it got (Stash starts there, instead of counting its way past every scene
+# before it); an older Stash without the id filter gets page numbers.
+LIBRARY_PAGE = 200
 LIBRARY_QUERY = """
-query AutoSeekLibrary($page: Int!) {
-  findScenes(filter: { page: $page, per_page: 200, sort: "created_at", direction: DESC }) {
-    count
+query AutoSeekLibrary($f: FindFilterType, $s: SceneFilterType) {
+  findScenes(filter: $f, scene_filter: $s) {
     scenes { id }
   }
 }
@@ -1265,11 +1269,23 @@ def library_task(args: dict, server: dict) -> dict:
     each answer is saved as it is found."""
     lower_priority()
     ids: list[str] = []
-    page = 1
+    page, by_id = 1, True
     while True:
-        found = stash_query(server, LIBRARY_QUERY, {"page": page})["findScenes"]
+        find = {"per_page": LIBRARY_PAGE, "sort": "id", "direction": "DESC"}
+        scene_filter = {}
+        if ids and by_id:
+            scene_filter["id"] = {"value": int(ids[-1]), "modifier": "LESS_THAN"}
+        elif not by_id:
+            find["page"] = page
+        try:
+            found = stash_query(server, LIBRARY_QUERY, {"f": find, "s": scene_filter})["findScenes"]
+        except Exception as error:
+            if not (ids and by_id and re.search(r'"id" is not defined|unknown field', str(error), re.I)):
+                raise
+            by_id = False  # an older Stash: by page number from here (same order)
+            continue
         ids += [scene["id"] for scene in found["scenes"]]
-        if not found["scenes"] or len(ids) >= found["count"]:
+        if len(found["scenes"]) < LIBRARY_PAGE:
             break
         page += 1
     done = set()
