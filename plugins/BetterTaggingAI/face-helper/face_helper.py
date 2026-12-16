@@ -105,6 +105,11 @@ CLIP_MODEL = os.path.join(HERE, "models", "clip_vit_b32_vision.onnx")
 CLIP_TEXT_MODEL = os.path.join(HERE, "models", "clip_vit_b32_text_quantized.onnx")
 CLIP_TOKENIZER = os.path.join(HERE, "models", "clip_tokenizer.json")
 BODY_MODEL = os.path.join(HERE, "models", "nudenet_320n.onnx")
+# Optional second look for faces (InsightFace's SCRFD, as Immich uses - its weights are for non-commercial use):
+# when YuNet finds no face, SCRFD looks again (and turned sideways / upside down). Setup offers to download it.
+SCRFD_MODEL = os.path.join(HERE, "models", "face_detection_scrfd_10g.onnx")
+SCRFD_MIN = 0.5      # SCRFD's certainty for a face
+SCRFD_MIN_FACE = 28  # px; a second look also takes smaller faces than YuNet (still big enough to recognise)
 BODY_PARTS = [
     "FEMALE_GENITALIA_COVERED", "FACE_FEMALE", "BUTTOCKS_EXPOSED", "FEMALE_BREAST_EXPOSED",
     "FEMALE_GENITALIA_EXPOSED", "MALE_BREAST_EXPOSED", "ANUS_EXPOSED", "FEET_EXPOSED", "BELLY_COVERED",
@@ -273,6 +278,79 @@ def _providers(ort):
     return [p for p in ("CUDAExecutionProvider", "CPUExecutionProvider") if p in have] or ["CPUExecutionProvider"]
 
 
+_scrfd = None
+_scrfd_lock = threading.Lock()
+
+
+def scrfd_ok():
+    return os.path.exists(SCRFD_MODEL) and _onnxruntime() is not None
+
+
+def _scrfd_detect(img, thr=SCRFD_MIN, size=640, nms=0.4):
+    """SCRFD (InsightFace det_10g): faces as YuNet's rows [x, y, w, h, 10 landmark numbers, score] in img's pixels."""
+    global _scrfd
+    if _scrfd is None:
+        ort = _onnxruntime()
+        _scrfd = ort.InferenceSession(SCRFD_MODEL, providers=_providers(ort))
+    h, w = img.shape[:2]
+    sc = size / max(h, w)
+    nh, nw = int(round(h * sc)), int(round(w * sc))
+    pad = np.zeros((size, size, 3), np.uint8)
+    pad[:nh, :nw] = cv2.resize(img, (nw, nh))
+    blob = cv2.dnn.blobFromImage(pad, 1 / 128, (size, size), (127.5, 127.5, 127.5), swapRB=True)
+    with _scrfd_lock:
+        outs = _scrfd.run(None, {_scrfd.get_inputs()[0].name: blob})
+    boxes, kpss, scores = [], [], []
+    for i, stride in enumerate((8, 16, 32)):
+        s_, b_, k_ = outs[i][:, 0], outs[i + 3] * stride, outs[i + 6] * stride
+        n = size // stride
+        cy, cx = np.mgrid[:n, :n]
+        centers = np.repeat(np.stack([cx, cy], -1).reshape(-1, 2).astype(np.float32) * stride, 2, axis=0)
+        keep = s_ >= thr
+        if not keep.any():
+            continue
+        c, d, k = centers[keep], b_[keep], k_[keep]
+        boxes.append(np.stack([c[:, 0] - d[:, 0], c[:, 1] - d[:, 1], c[:, 0] + d[:, 2], c[:, 1] + d[:, 3]], -1))
+        scores.append(s_[keep])
+        kpss.append((k.reshape(-1, 5, 2) + c[:, None, :]).reshape(-1, 10))
+    if not boxes:
+        return []
+    B, S_, K = np.concatenate(boxes), np.concatenate(scores), np.concatenate(kpss)
+    idx = cv2.dnn.NMSBoxes([[float(b[0]), float(b[1]), float(b[2] - b[0]), float(b[3] - b[1])] for b in B], S_.tolist(), thr, nms)
+    out = []
+    for i in np.array(idx).flatten():
+        b, k = B[i] / sc, K[i] / sc
+        out.append(np.array([b[0], b[1], b[2] - b[0], b[3] - b[1], *k.tolist(), float(S_[i])], np.float32))
+    return out
+
+
+# a picture turned so a sideways or upside-down face stands up, and how to turn a point back
+_TURNS = (
+    (cv2.ROTATE_90_CLOCKWISE, lambda x, y, w, h: (y, h - 1 - x)),
+    (cv2.ROTATE_180, lambda x, y, w, h: (w - 1 - x, h - 1 - y)),
+    (cv2.ROTATE_90_COUNTERCLOCKWISE, lambda x, y, w, h: (w - 1 - y, x)),
+)
+
+
+def _second_look(img, scale):
+    """No face from YuNet: SCRFD, upright and then turned. [(picture the face is in, its row, how to turn its box back)]."""
+    h, w = img.shape[:2]
+    for turn, back in ((None, None),) + _TURNS:
+        t = cv2.rotate(img, turn) if turn is not None else img
+        found = [f for f in _scrfd_detect(t) if min(f[2], f[3]) >= SCRFD_MIN_FACE * scale]
+        if found:
+            found = sorted(found, key=lambda f: -f[2] * f[3])[:MAX_FACES]
+            return [(t, f, (lambda f, back=back: _box_back(f, back, w, h)) if back else None) for f in found]
+    return []
+
+
+def _box_back(f, back, w, h):
+    """A box found in the turned picture, in the picture's own pixels."""
+    pts = [back(x, y, w, h) for x, y in ((f[0], f[1]), (f[0] + f[2], f[1]), (f[0], f[1] + f[3]), (f[0] + f[2], f[1] + f[3]))]
+    xs, ys = [p[0] for p in pts], [p[1] for p in pts]
+    return [min(xs), min(ys), max(xs) - min(xs), max(ys) - min(ys)]
+
+
 def faces_in(data):
     img = cv2.imdecode(np.frombuffer(data, np.uint8), cv2.IMREAD_COLOR)
     if img is None:
@@ -285,17 +363,20 @@ def faces_in(data):
     with _lock:
         _detector.setInputSize((w, h))
         _, found = _detector.detect(img)
-        if found is None:
-            return []
-        found = sorted(found, key=lambda f: -f[2] * f[3])[:MAX_FACES]
+        found = sorted(found if found is not None else [], key=lambda f: -f[2] * f[3])[:MAX_FACES]
+        rows = [(img, f, None) for f in found if min(f[2], f[3]) >= MIN_FACE * scale]
+        if not rows and scrfd_ok():
+            try:
+                rows = _second_look(img, scale)
+            except Exception:
+                rows = []  # (the second look is extra: never fails the picture)
         out = []
-        for f in found:
-            if min(f[2], f[3]) < MIN_FACE * scale:
-                continue
-            emb = _recognizer.feature(_recognizer.alignCrop(img, f)).flatten()
+        for pic, f, back in rows:
+            emb = _recognizer.feature(_recognizer.alignCrop(pic, f)).flatten()
             emb = emb / (np.linalg.norm(emb) or 1.0)
+            box = back(f) if back else [float(v) for v in f[:4]]
             out.append({
-                "box": [round(float(v) / scale) for v in f[:4]],
+                "box": [round(float(v) / scale) for v in box],
                 "score": round(float(f[14]), 3),
                 "emb": [round(float(v), 5) for v in emb],
             })
@@ -689,7 +770,7 @@ class Handler(BaseHTTPRequestHandler):
         if self.path == "/health":
             ort_ok = _onnxruntime() is not None  # (the picture models need it: a damaged one means they don't work)
             self._send(200, {"ok": True, "embed": ort_ok and os.path.exists(CLIP_MODEL), "body": ort_ok and os.path.exists(BODY_MODEL),
-                             "match": True, "knn": True, "knn_stored": True, "cluster": True, "cluster_fast": True, "ocr": HAVE_OCR, "apple": HAVE_OCR, "shotcrop": True,
+                             "match": True, "second_look": scrfd_ok(), "knn": True, "knn_stored": True, "cluster": True, "cluster_fast": True, "ocr": HAVE_OCR, "apple": HAVE_OCR, "shotcrop": True,
                              "text": ort_ok and os.path.exists(CLIP_TEXT_MODEL) and os.path.exists(CLIP_TOKENIZER),
                              **({} if ort_ok else {"onnxruntime_error": _ort.get("error")}),
                              **dict(zip(("gpu", "gpu_note", "gpu_checking"), _gpu())), "gpu_report": True})
@@ -762,7 +843,7 @@ class Handler(BaseHTTPRequestHandler):
                 results = [faces_in(p) for p in pictures]
         except Exception as e:  # bad input: say so, keep running
             return self._send(400, {"error": str(e)})
-        self._send(200, {"results": results})
+        self._send(200, {"results": results, **({"second_look": scrfd_ok()} if self.path == "/faces" else {})})
 
     def log_message(self, fmt, *args):  # quiet
         pass

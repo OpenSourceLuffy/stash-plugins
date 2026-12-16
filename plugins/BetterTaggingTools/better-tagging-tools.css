@@ -265,3 +265,10 @@ body > .react-select__menu-portal {
 .bt-series-name { margin-bottom: 4px; font-weight: 600; }
 .bt-series-parts { margin: 6px 0 8px; padding-left: 0; list-style: none; }
 .bt-series-parts .form-check-label { overflow-wrap: anywhere; }
+
+/* "? Help" links to the docs */
+.bt-help-link { display: inline-block; margin-left: 10px; padding: 1px 8px; border-radius: 999px; font-size: 0.72rem; font-weight: 600;
+  letter-spacing: 0; text-transform: none; vertical-align: middle; color: inherit !important; opacity: 0.75; text-decoration: none !important;
+  border: 1px solid rgba(128, 128, 128, 0.45); cursor: pointer; }
+.bt-help-link:hover { opacity: 1; border-color: var(--primary, #137cbd); }
+.bt-task-group .bt-tg-help { margin-left: 8px; }

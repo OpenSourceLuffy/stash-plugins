@@ -37,6 +37,11 @@ def main():
         c._plugin_dir = c.base_dir(sys.argv[2])
         c.tag_review_job_main(sys.argv[2])
         return
+    if sys.argv[1:2] == ["--store-move"]:  # 1.13: the scan records moved into the database, in the background
+        c.PLUGIN_ID = c.AI_ID
+        c._plugin_dir = c.base_dir(sys.argv[2])
+        c.store_move_main(sys.argv[2])
+        return
     if sys.argv[1:2] == ["--night-track"]:  # follows tonight's queued jobs, notes how they went
         c.night_track_main(sys.argv[2], sys.argv[3] if len(sys.argv) > 3 else "night")
         return
@@ -160,7 +165,7 @@ def main():
         elif mode == "tag_review":
             print(json.dumps({"output": c.run_tag_review(stash, plugin_dir, args.get("tag"),
                                                          int(args.get("limit") or 40), args.get("skip") or [],
-                                                         fresh=bool(args.get("fresh")))}))
+                                                         fresh=bool(args.get("fresh")), order=args.get("order"))}))
         elif mode == "video_scan":
             c.run_video_scan(stash, plugin_dir)
         elif mode == "video_markers":
@@ -194,6 +199,36 @@ def main():
                                                                 args.get("title"), args.get("trim_prev", True) is not False)}))
         elif mode == "marker_add_undo":
             print(json.dumps({"output": c.run_marker_add_undo(stash, args.get("undo"))}))
+        elif mode == "tag_health":
+            print(json.dumps({"output": c.run_tag_health(stash, plugin_dir)}))
+        elif mode in ("tag_bars", "tag_bars_preview"):
+            c.run_tag_bars(stash, plugin_dir, preview=mode == "tag_bars_preview")
+        elif mode == "weights_test":
+            c.run_weights_test(stash, plugin_dir)
+        elif mode == "night_review":
+            print(json.dumps({"output": c.run_night_review(stash, plugin_dir, args.get("tag"), int(args.get("limit") or 40),
+                                                           args.get("skip") or [], int(args.get("nights") or 1))}))
+        elif mode == "night_answer_many":
+            print(json.dumps({"output": c.run_night_answer_many(plugin_dir, args.get("pairs") or [], bool(args.get("keep")),
+                                                                bool(args.get("undo")))}))
+        elif mode == "night_answer":
+            print(json.dumps({"output": c.run_night_answer(plugin_dir, args["key"], args["tag"], bool(args.get("keep")),
+                                                           bool(args.get("undo")))}))
+        elif mode == "tag_find":
+            print(json.dumps({"output": c.run_tag_find(stash, plugin_dir, args["tag"], args.get("kinds") or ("scene", "image"),
+                                                       int(args.get("limit") or 30), args.get("skip") or [])}))
+        elif mode == "tag_teachers":
+            print(json.dumps({"output": c.run_tag_teachers(stash, plugin_dir, args["tag"])}))
+        elif mode == "health_fix":
+            print(json.dumps({"output": c.run_health_fix(stash, plugin_dir, args.get("fix") or {})}))
+        elif mode == "rule_items":
+            print(json.dumps({"output": c.run_rule_items(stash, plugin_dir, args["tag"])}))
+        elif mode in ("face_bars", "face_bars_preview"):
+            c.run_face_bars(stash, plugin_dir, preview=mode == "face_bars_preview")
+        elif mode == "face_teachers":
+            print(json.dumps({"output": c.run_face_teachers(stash, plugin_dir, args["performer"])}))
+        elif mode == "tag_explain":
+            print(json.dumps({"output": c.run_tag_explain(stash, plugin_dir, args["tag"])}))
         elif mode == "sprite_frames":
             c.run_sprite_frames(stash, plugin_dir, args.get("limit"))
         elif mode == "picture_search":
@@ -289,6 +324,12 @@ def main():
             print(json.dumps({"output": c.run_find_ollama(stash, plugin_dir)}))
         elif mode == "diagnose_ai":
             print(json.dumps({"output": c.run_diagnose_ai(stash, plugin_dir)}))
+        elif mode == "store_check":
+            c.run_store_check(plugin_dir)
+        elif mode == "store_move":
+            c.run_store_move(plugin_dir)
+        elif mode == "store_export":
+            c.store_export_json(plugin_dir)
         elif mode == "diagnose_log":
             res = c.run_diagnose(stash, plugin_dir)
             mark = {"ok": "OK  ", "warn": "WARN", "fail": "FAIL", "info": "INFO"}

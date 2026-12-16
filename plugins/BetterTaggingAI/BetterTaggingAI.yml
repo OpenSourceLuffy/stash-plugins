@@ -1,6 +1,6 @@
 name: Better Organizing AI Add-on (local AI)
 description: Local AI for Stash - nothing leaves your computer. Tags scenes and images from your own tag list (checked against the items you've already tagged that look most alike), writes titles, recognises performers' faces, finds a scene's studio from the account in its watermark, adds body tags and hair / eye colour, and tidies up studios and galleries. A Review page to accept or undo suggestions with a swipe, "Ask AI" buttons while editing, and tasks for the whole library or new items. Runs on Ollama and a small local helper, on a Mac or any ordinary computer, with no NVIDIA graphics card or online service needed. An add-on for Better Organizing Tools that also works on its own.
-version: "1.11.0"
+version: "1.13.0"
 url: https://github.com/OpenSourceLuffy/stash-plugins/tree/main/plugins/BetterTaggingAI
 exec:
   - python
@@ -52,6 +52,18 @@ tasks:
     defaultArgs:
       mode: "night_run"
   # --- Tags ---
+  - name: "Data: check the database"
+    description: "Checks the database your scan records are kept in (since 1.13): that it opens, saves and is intact, the disk space, and how the move from the old files went. What to do about anything wrong is in the log and under Troubleshooting in the docs."
+    defaultArgs:
+      mode: "store_check"
+  - name: "Data: move the scan records into the database now"
+    description: "Happens by itself after updating to 1.13 (in the background for a big library). Run it to do it now and watch its progress, or to try again after fixing what stopped it."
+    defaultArgs:
+      mode: "store_move"
+  - name: "Data: write the records back as JSON files (before going back to 1.12)"
+    description: "Only needed to install an older version again: writes look_items.json and face_items.json as it expects them. Updating again later brings in what it scanned meanwhile."
+    defaultArgs:
+      mode: "store_export"
   - name: "Tags: scan scenes and images for look-alikes (do this first)"
     description: "Makes a picture fingerprint of every scene and image, once (under a second each). Look-alike tags, Search and Review need it. Needs the face helper; stop and rerun to carry on."
     defaultArgs:
@@ -100,6 +112,18 @@ tasks:
     description: "Writes the clothing tags the quick task would add to the log. Changes nothing."
     defaultArgs:
       mode: "body_looks_preview"
+  - name: "Tags: learn each tag's bar (for look-alike tags)"
+    description: "Works out, for every tag, how sure the look-alikes must be before it's added - so each tag is right about as often as \"Tags: how often look-alike tags should be right\" asks (one bar for all was right 46% of the time, a bar each 59%). Run it after the look-alike scan; a few seconds to a minute."
+    defaultArgs:
+      mode: "tag_bars"
+  - name: "Tags: preview each tag's bar (no changes)"
+    description: "Writes the bars the task above would set to the log. Changes nothing."
+    defaultArgs:
+      mode: "tag_bars_preview"
+  - name: "Tags: test the weights on your library (no changes)"
+    description: "Writes to the log how many of your tags the suggestions find at 55% / 65% / 75% right - with your \"Tags: weight of ...\" settings and with others - by hiding each of your tags and seeing whether it comes back. Changes nothing; under a minute."
+    defaultArgs:
+      mode: "weights_test"
   # --- Faces ---
   - name: "Faces: scan scenes and images"
     description: "Finds the faces in every scene and image once, for matching and \"Might also be in\". Stop it and run it again to carry on."
@@ -113,6 +137,10 @@ tasks:
     description: "Learns more of each performer's faces (other angles and lighting) from scenes and photos where they're alone."
     defaultArgs:
       mode: "faces_learn_tagged"
+  - name: "Faces: learn each performer's bar"
+    description: "How alike a face must be for each performer, learned from your library: items where you tagged one performer and your No answers in Review. Adding a performer by itself then uses their own bar (fewer wrong ones; a right match that misses it is still suggested in Review), and performers often suggested wrongly (a face like many people's) need more to be suggested. The rest keep the Faces settings' bars. Run it after \"learn more\"; the nightly run can do it."
+    defaultArgs:
+      mode: "face_bars"
   - name: "Faces: find performers in scenes without any"
     description: "Finds who's in scenes without performers: adds confident matches if \"add confident matches automatically\" is on, else lists them in the log."
     defaultArgs:
@@ -130,6 +158,10 @@ tasks:
     defaultArgs:
       mode: "faces_preview"
   # --- Markers & positions ---
+  - name: "Faces: preview each performer's bar (no changes)"
+    description: "Writes the bars \"learn each performer's bar\" would set to the log. Nothing is saved."
+    defaultArgs:
+      mode: "face_bars_preview"
   - name: "Markers: download the video model (needed first)"
     description: "Downloads Auto Seek's video model (about 100 MB, checked against its SHA-256) into Stash's config folder, so AI markers and positions work without the Auto Seek plugin. Only needed once."
     defaultArgs:
@@ -368,6 +400,78 @@ settings:
     displayName: "Tags: look-alike suggestions on the edit page from (%)"
     description: "On the edit page, show a look-alike tag when at least this share of the most alike items have it. Default 20. The tasks only add a tag at 50% or more - this doesn't change that."
     type: NUMBER
+  aiLookAim:
+    displayName: "Tags: how often look-alike tags should be right (%)"
+    description: "What \"Tags: learn each tag's bar\" aims at: each tag gets the lowest bar where its look-alike suggestions were right this often. Higher: fewer, surer tags. Default 60."
+    type: NUMBER
+  tagChildNoTeach:
+    displayName: "Tags: child tags don't teach their parent tags"
+    description: "Off (the default): a picture with a child tag (e.g. Standing Blowjob) also counts as an example of its parent tags (Blowjob), and a parent isn't suggested where a child tag already says it. On: each tag learns only from its own pictures."
+    type: BOOLEAN
+  tagNoContext:
+    displayName: "Tags: don't use performers, galleries and tags that go together"
+    description: "Off (the default): a tag suggestion counts how many of the item's performer's other items have it, how many of its gallery's pictures do, and how often it goes with the item's other tags - not just the look (tested: 45% -> 75% of your tags found at the same accuracy). On: the look alone."
+    type: BOOLEAN
+  aiPickSupport:
+    displayName: "Tags: how much the AI model's picks must be backed (%)"
+    description: "An AI model pick is only added if the look-alikes, performer, gallery and tags that go together give it at least this much. Default 30 (tested: from 15 to 30 kept every right pick and dropped a quarter of the wrong ones). Lower: more of the AI's own ideas; higher: fewer, surer."
+    type: NUMBER
+  tagWeightLook:
+    displayName: "Tags: weight of the look-alikes (%)"
+    description: "How much the closest look-alikes count in a tag suggestion. 100 = as tested (the best mix on a real library); 0 leaves them out. After changing a weight, run \"Tags: learn each tag's bar\" (and \"Tags: test the weights\" to see the effect)."
+    type: NUMBER
+  tagWeightPerformer:
+    displayName: "Tags: weight of the performer's other items (%)"
+    description: "How much it counts that the item's performer's other items have the tag. 100 = as tested; 0 leaves it out."
+    type: NUMBER
+  tagWeightGallery:
+    displayName: "Tags: weight of the gallery's other pictures (%)"
+    description: "How much it counts that the item's gallery's other pictures have the tag. 100 = as tested; 0 leaves it out."
+    type: NUMBER
+  tagWeightTogether:
+    displayName: "Tags: weight of tags that go together (%)"
+    description: "How much it counts that the tag usually goes with tags the item already has (Bondage -> BDSM). 100 = as tested; 0 leaves it out."
+    type: NUMBER
+  tagWeightStudio:
+    displayName: "Tags: weight of the studio's other items (%)"
+    description: "How much it counts that the item's studio's other items have the tag. 0 by default: on a real library it added nothing once the performer and gallery were counted. Run \"Tags: test the weights\" to see it on yours."
+    type: NUMBER
+  tagNeedsPerformer:
+    displayName: "Tags: only suggest these when the item's performer has it"
+    description: "Tag names, separated by commas. Suggested or added only for items whose performer has the tag themselves - e.g. a tag about who someone is. (The setting \"only suggest these when a performer, gallery or studio has it\" does the same with a choice of whose tag counts for all its tags; this is per tag.)"
+    type: STRING
+  tagNeedsGallery:
+    displayName: "Tags: only suggest these when the item's gallery has it"
+    description: "Tag names, separated by commas. Suggested or added only for pictures whose gallery has the tag - e.g. a tag for a whole set (a theme, a place) that shouldn't spread to look-alikes elsewhere."
+    type: STRING
+  tagParentOnly:
+    displayName: "Tags: don't suggest these themselves - their child tags say it"
+    description: "Umbrella tags, separated by commas (e.g. BDSM, Oral Sex). They're never suggested or added by the add-on (look-alikes, the AI model, body tags, Review); their child tags still are. They stay on items, and Stash finds them with their child tags when you filter \"with sub-tags\". Healthy tags suggests ones that cast too wide a net."
+    type: STRING
+  tagStrict:
+    displayName: "Tags: only suggest these when very sure (85%+)"
+    description: "Tag names, separated by commas (e.g. Outdoor, Asian). Suggested and added only when the look-alikes are at least 85% sure, whatever the tag's own bar - for tags that cast too wide a net."
+    type: STRING
+  tagContextLookMin:
+    displayName: "Tags: performer and together need this much from the look-alikes (%)"
+    description: "The performer's other items and the tags that go together only count when the look-alikes give the tag at least this much - so a performer's usual tags aren't put on everything they're in. Empty: 10 (tested on 4,000 items: such picks went from 41% and 29% right to 96%, finding 1-3 points fewer of your tags). 0 turns it off. Run \"Tags: learn each tag's bar\" after changing it."
+    type: NUMBER
+  tagNeedsContext:
+    displayName: "Tags: only suggest these when a performer, gallery or studio has it"
+    description: "Tag names, separated by commas (e.g. Celeb). These are only suggested or added for items whose performer, gallery or studio has that tag itself (which of them count: the next setting) - put Celeb on your celebrity performers, and only their scenes and photos get it."
+    type: STRING
+  tagNeedsContextFrom:
+    displayName: "Tags: for the setting above, count the tag on the item's"
+    description: "performer, gallery, studio - any of them, separated by commas (e.g. performer, studio). Empty: all three. Leave galleries out when some galleries tagged Celeb are mixed collections: every picture in such a gallery would pass."
+    type: STRING
+  reviewBatchMax:
+    displayName: "Review: most pictures Batch view shows at once"
+    description: "Batch view shows one tag's (or performer's) suggestions together; when there are more than this, it shows this many, then the next ones after you answer. Empty: 50 (5 to 400)."
+    type: NUMBER
+  reviewTagOrder:
+    displayName: "Review: order of tag suggestions"
+    description: "Which Review → Tags → Suggested shows first: best (the surest, mixed - the default), most (the tags suggested for the most items first), untagged (items with no or fewest tags first), or few (tags on the fewest items first). Also on the Suggested tab itself."
+    type: STRING
   tagSkipTags:
     displayName: "Tags: skip items with these tags"
     description: "Tag names, separated by commas (e.g. Comics, Drawn). Scenes and images with one of these tags or a child tag, and the images in galleries that have one, are left out of look-alike tags: they aren't learned from, aren't given look-alike suggestions or Check flags, and don't count towards the most used tags the AI model chooses from. Their own tags stay as they are."
@@ -381,6 +485,22 @@ settings:
     displayName: "Faces: likeness needed to add automatically (%)"
     description: "How alike a face must be to be added without asking. Default 50; higher is stricter."
     type: NUMBER
+  faceLookSuggest:
+    displayName: "Faces: suggest performers from look-alike pictures when they agree at least (%)"
+    description: "For pictures with no face, or one too blurry, small or covered to match: Review → Faces suggests the performer most of its closest look-alike pictures have (its own gallery left out). Default 70 (tested: about half of no-face pictures named, 97% right); higher is stricter, 0 turns it off. Only suggested, never added by itself."
+    type: NUMBER
+  faceLookAgree:
+    displayName: "Faces: look-alike pictures count as agreeing (or pointing elsewhere) at (%)"
+    description: "How strongly a picture's look-alikes must lean to one performer to back a face match or contradict it. Default 50; 0 stops using them for face matches."
+    type: NUMBER
+  faceLookAgreeAdd:
+    displayName: "Faces: when the look-alikes agree, add by itself from this likeness (%)"
+    description: "A face match its look-alike pictures agree with is added from this likeness (tested: every one of 1,700 right at 36). Default 36; 0 keeps the usual bar."
+    type: NUMBER
+  faceLookAddAnyway:
+    displayName: "Faces: add by itself even when the look-alikes point to someone else"
+    description: "Off (default): a face match whose look-alike pictures are mostly someone else is left for Review instead (tested: those were right 72% of the time, and nearly all No answers were these)."
+    type: BOOLEAN
   faceOnlyFavourites:
     displayName: "Faces: only favourite performers"
     description: "Review → Faces and the face tasks only suggest or add your favourite performers. Faces are still compared with everyone, so a look-alike isn't mistaken for a favourite."

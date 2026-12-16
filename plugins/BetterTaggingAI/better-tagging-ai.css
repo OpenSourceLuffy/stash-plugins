@@ -987,7 +987,10 @@ body.mui-light .bta-confirm-box {
 }
 
 .bta-all-tile.off .bta-all-pick { box-shadow: inset 0 0 0 3px #e0564f; }
-.bta-all-tile.off .bta-all-pick img { opacity: 0.35; filter: grayscale(1); }
+/* (left out: greyed - black and white, a little washed out - but still easy to see; 35% over the dark tile made
+   dark pictures all but disappear) */
+.bta-all-tile.off .bta-all-pick { background: #8a8f96; }
+.bta-all-tile.off .bta-all-pick img { opacity: 0.72; filter: grayscale(1) contrast(0.9) brightness(1.08); }
 .bta-all-tile.off .bta-all-mark { background: #e0564f; }
 
 .bta-all-view {
@@ -1288,16 +1291,16 @@ body.mui-light .bta-batch-foot { background: linear-gradient(to bottom, transpar
 
   .bta-fr-card { border-radius: 14px; }
 
-  /* 100dvh: the screen without the browser's own bars; minus the header,
+  /* 100svh: the screen with the browser's own bars showing (steady while scrolling); minus the header,
      the name panel, the buttons and the tab bar */
   .bta-fr-pic {
     height: calc(100vh - 274px - env(safe-area-inset-bottom));
-    height: calc(100dvh - 274px - env(safe-area-inset-bottom));
+    height: calc(100svh - 274px - env(safe-area-inset-bottom));
     min-height: 220px;
   }
   .bta-fr:has(.bta-fr-views) .bta-fr-pic {
     height: calc(100vh - 306px - env(safe-area-inset-bottom));
-    height: calc(100dvh - 306px - env(safe-area-inset-bottom));
+    height: calc(100svh - 306px - env(safe-area-inset-bottom));
   }
   .bta-fr-head { align-items: flex-start; }
   .bta-fr-head h2 { margin-top: 3px; }
@@ -1330,12 +1333,12 @@ body.mui-light .bta-batch-foot { background: linear-gradient(to bottom, transpar
   /* the name box needs room: a smaller picture grid on "New performer?" */
   .bta-fr-pic.bta-np-pics:has(~ .bta-fr-who .bta-np-name) {
     height: calc(100vh - 350px - env(safe-area-inset-bottom));
-    height: calc(100dvh - 350px - env(safe-area-inset-bottom));
+    height: calc(100svh - 350px - env(safe-area-inset-bottom));
     min-height: 180px;
   }
   .bta-fr-pic.bta-np-pics:has(~ .bta-fr-who .bta-np-ideas) {
     height: calc(100vh - 384px - env(safe-area-inset-bottom));
-    height: calc(100dvh - 384px - env(safe-area-inset-bottom));
+    height: calc(100svh - 384px - env(safe-area-inset-bottom));
     min-height: 160px;
   }
   .bta-np-name { font-size: 16px; padding: 5px 9px; } /* 16px: iPhones don't zoom in on it */
@@ -1579,11 +1582,7 @@ body.mui-light .bta-batch-foot { background: linear-gradient(to bottom, transpar
 .bta-zoom-picking .bta-zoom-scroll { padding-bottom: calc(80px + env(safe-area-inset-bottom)); }
 
 /* Check batch: marked for removal (red) unless you say it fits (green) */
-.bta-batch-grid.chk .bta-all-tile .bta-all-pick { box-shadow: inset 0 0 0 3px #e0564f; }
-.bta-batch-grid.chk .bta-all-tile .bta-all-mark { background: #e0564f; }
-.bta-batch-grid.chk .bta-all-tile .bta-all-pick img { opacity: 1; filter: none; }
-.bta-batch-grid.chk .bta-all-tile.off .bta-all-pick { box-shadow: inset 0 0 0 3px #2fb36b; }
-.bta-batch-grid.chk .bta-all-tile.off .bta-all-mark { background: #2fb36b; }
+/* (Check / Last night tiles look like the others: grey with ✕ = taken off, see the batch grid in the JS) */
 
 /* Review → Studios: merge / delete / add a studio */
 .bta-st-top { position: relative; }
@@ -1649,19 +1648,19 @@ body.mui-light .bta-batch-foot { background: linear-gradient(to bottom, transpar
   .bta-fr-switches .bta-fr-tab { padding: 3px 10px; white-space: nowrap; }
   .bta-fr-pic {
     height: calc(100vh - 308px - env(safe-area-inset-bottom));
-    height: calc(100dvh - 308px - env(safe-area-inset-bottom));
+    height: calc(100svh - 308px - env(safe-area-inset-bottom));
   }
   .bta-fr:has(.bta-fr-views) .bta-fr-pic {
     height: calc(100vh - 320px - env(safe-area-inset-bottom));
-    height: calc(100dvh - 320px - env(safe-area-inset-bottom));
+    height: calc(100svh - 320px - env(safe-area-inset-bottom));
   }
   .bta-fr-pic.bta-np-pics:has(~ .bta-fr-who .bta-np-name) {
     height: calc(100vh - 384px - env(safe-area-inset-bottom));
-    height: calc(100dvh - 384px - env(safe-area-inset-bottom));
+    height: calc(100svh - 384px - env(safe-area-inset-bottom));
   }
   .bta-fr-pic.bta-np-pics:has(~ .bta-fr-who .bta-np-ideas) {
     height: calc(100vh - 418px - env(safe-area-inset-bottom));
-    height: calc(100dvh - 418px - env(safe-area-inset-bottom));
+    height: calc(100svh - 418px - env(safe-area-inset-bottom));
   }
 }
 
@@ -1696,27 +1695,27 @@ body.mui-light .bta-batch-foot { background: linear-gradient(to bottom, transpar
   .bta-fr-pic,
   .bta-fr:has(.bta-fr-views) .bta-fr-pic {
     height: calc(100vh - 320px - env(safe-area-inset-bottom));
-    height: calc(100dvh - 320px - env(safe-area-inset-bottom));
+    height: calc(100svh - 320px - env(safe-area-inset-bottom));
   }
   .bta-fr-pic.bta-np-pics:has(~ .bta-fr-who .bta-np-name) {
     height: calc(100vh - 396px - env(safe-area-inset-bottom));
-    height: calc(100dvh - 396px - env(safe-area-inset-bottom));
+    height: calc(100svh - 396px - env(safe-area-inset-bottom));
   }
   .bta-fr-pic.bta-np-pics:has(~ .bta-fr-who .bta-np-ideas) {
     height: calc(100vh - 430px - env(safe-area-inset-bottom));
-    height: calc(100dvh - 430px - env(safe-area-inset-bottom));
+    height: calc(100svh - 430px - env(safe-area-inset-bottom));
   }
 }
 @media (max-width: 576px) {
   /* Studios cards: room for their text under the pictures */
   .bta-st-card .bta-fr-pic {
     height: calc(100vh - 350px - env(safe-area-inset-bottom));
-    height: calc(100dvh - 350px - env(safe-area-inset-bottom));
+    height: calc(100svh - 350px - env(safe-area-inset-bottom));
     min-height: 180px;
   }
   .bta-st-card:has(.bta-np-name) .bta-fr-pic {
     height: calc(100vh - 400px - env(safe-area-inset-bottom));
-    height: calc(100dvh - 400px - env(safe-area-inset-bottom));
+    height: calc(100svh - 400px - env(safe-area-inset-bottom));
   }
 }
 @media (max-width: 576px) {
@@ -1739,11 +1738,11 @@ body.mui-light .bta-batch-foot { background: linear-gradient(to bottom, transpar
 @media (max-width: 576px) {
   .bta-st-card:has(.bta-np-ideas) .bta-fr-pic {
     height: calc(100vh - 400px - env(safe-area-inset-bottom));
-    height: calc(100dvh - 400px - env(safe-area-inset-bottom));
+    height: calc(100svh - 400px - env(safe-area-inset-bottom));
   }
   .bta-st-card:has(.bta-np-name):has(.bta-np-ideas) .bta-fr-pic {
     height: calc(100vh - 440px - env(safe-area-inset-bottom));
-    height: calc(100dvh - 440px - env(safe-area-inset-bottom));
+    height: calc(100svh - 440px - env(safe-area-inset-bottom));
   }
 }
 .bta-fr-who .bta-st-logo { width: 100%; height: 100%; }
@@ -1860,7 +1859,7 @@ body.mui-light .bta-batch-foot { background: linear-gradient(to bottom, transpar
   /* (that extra line: the swipe card's picture gives up its height) */
   .bta-fr:has(.bta-fr-acts .bta-fr-tab:nth-child(4)):has(.bta-fr-views) .bta-fr-pic {
     height: calc(100vh - 360px - env(safe-area-inset-bottom));
-    height: calc(100dvh - 360px - env(safe-area-inset-bottom));
+    height: calc(100svh - 360px - env(safe-area-inset-bottom));
   }
 }
 .bta-tt-swap { align-self: flex-start; margin: 2px 0 0 28px; }
@@ -2197,3 +2196,330 @@ a.bta-fr-q-name:hover b,
 a.bta-fr-q-name:focus-visible b {
   text-decoration: underline;
 }
+
+/* Healthy tags page */
+.bta-health-chips { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+.bta-health-chip { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 4px; padding: 2px 10px; border-radius: 999px;
+  background: rgba(128, 128, 128, 0.14); font-size: 0.82rem; max-width: 100%; overflow-wrap: anywhere; }
+.bta-health-chip small { opacity: 0.7; }
+.bta-health-chip .btn { padding: 0 6px; font-size: 0.72rem; }
+.bta-health-act { display: inline-flex; align-items: center; gap: 4px; }
+.bta-health-act small { opacity: 0.75; }
+.bta-health-why { display: flex; gap: 8px; margin-bottom: 8px; }
+.bta-health-why input { flex: 1; min-width: 0; }
+.bta-health-reason { opacity: 0.9; }
+.bta-health-list { margin: 0 0 12px; padding-left: 20px; font-size: 0.88rem; opacity: 0.85; }
+.bta-health-list li { margin-bottom: 6px; }
+.bta-health-evs { display: flex; flex-direction: column; gap: 8px; margin-top: 8px; }
+.bta-health-ev { padding: 6px 10px; border-radius: 10px; background: rgba(128, 128, 128, 0.1); font-size: 0.85rem; overflow-wrap: anywhere; }
+.bta-health-ev small { opacity: 0.7; }
+.bta-health-fix { opacity: 0.85; font-style: italic; }
+.bta-health-teach { margin-top: 10px; padding: 10px; border-radius: 10px; background: rgba(128, 128, 128, 0.1); }
+.bta-health-pics { display: grid; grid-template-columns: repeat(auto-fill, minmax(96px, 1fr)); gap: 6px; margin-top: 8px; }
+.bta-health-pic { position: relative; display: block; aspect-ratio: 1; border-radius: 6px; overflow: hidden; background: #000; }
+.bta-health-pic img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.bta-health-pic span { position: absolute; left: 4px; bottom: 4px; font-size: 0.7rem; padding: 0 5px; border-radius: 4px; background: rgba(0,0,0,.65); color: #fff; }
+
+/* Find more for a tag */
+.bta-tagfind-card { position: relative; cursor: pointer; user-select: none; -webkit-tap-highlight-color: transparent; }
+.bta-tagfind-card.on { outline: 3px solid #2fb36b; }
+.bta-tagfind-tick { position: absolute; right: 6px; top: 6px; width: 28px; height: 28px; border-radius: 50%; display: flex; align-items: center;
+  justify-content: center; font-weight: 800; color: #fff; background: rgba(0,0,0,.45); border: 2px solid rgba(255,255,255,.8); }
+.bta-tagfind-card.on .bta-tagfind-tick { background: #2fb36b; border-color: #2fb36b; }
+.bta-tagfind-open { position: absolute; right: 6px; bottom: 6px; font-size: .72rem; padding: 2px 7px; border-radius: 4px; background: rgba(0,0,0,.65);
+  color: #fff !important; text-decoration: none !important; }
+.bta-tagfind-bar { position: sticky; bottom: 0; z-index: 5; display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-top: 12px;
+  padding: 10px 0 calc(10px + env(safe-area-inset-bottom)); background: var(--body-bg, #202b33); }
+.bta-tagfind-link { margin: 0 0 8px; }
+@media (max-width: 575px) {
+  .bta-tagfind-bar { gap: 6px; }
+  .bta-tagfind-bar .btn { padding: 4px 10px; font-size: 0.85rem; }
+}
+.bta-fr-order { display: inline-flex; align-items: center; gap: 6px; margin: 0; font-size: 0.85rem; }
+.bta-fr-order select { width: auto; padding: 2px 8px; height: auto; font-size: 0.85rem; }
+
+/* "? Help" links to the docs */
+.bta-help-link { display: inline-block; margin-left: 10px; padding: 1px 8px; border-radius: 999px; font-size: 0.72rem; font-weight: 600;
+  letter-spacing: 0; text-transform: none; vertical-align: middle; color: inherit !important; opacity: 0.75; text-decoration: none !important;
+  border: 1px solid rgba(128, 128, 128, 0.45); cursor: pointer; }
+.bta-help-link:hover { opacity: 1; border-color: var(--primary, #137cbd); }
+.bta-h2-help { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; }
+.bt-task-group .bt-tg-help { margin-left: 8px; }
+
+/* ---- Review header (2026-12-15): kind tabs + "what to review" menu + Options menu ---- */
+.bta-fr-head2 { display: flex; flex-direction: column; align-items: stretch; gap: 10px; }
+.bta-fr-top { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 12px; }
+.bta-fr-top h2 { margin: 0; }
+.bta-fr-sub2 { color: var(--bta-fr-muted); font-size: 0.9rem; font-variant-numeric: tabular-nums; }
+.bta-fr-undo { margin-left: auto; }
+.bta-fr-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.bta-rm { position: relative; }
+.bta-rm-btn { display: inline-flex; align-items: center; gap: 8px; padding: 5px 12px; border: 1px solid var(--bta-fr-line);
+  border-radius: 999px; background: var(--bta-fr-surface); color: inherit; font-size: 0.9rem; font-weight: 600; max-width: 100%; }
+.bta-rm-btn[aria-expanded="true"] { border-color: var(--primary, #3d8bfd); }
+.bta-rm-main { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+.bta-rm-count { padding: 0 7px; border-radius: 999px; background: var(--primary, #3d8bfd); color: #fff; font-size: 0.72rem;
+  font-variant-numeric: tabular-nums; }
+.bta-rm-ico, .bta-rm-caret { opacity: 0.7; }
+.bta-rm-caret { font-size: 0.7rem; }
+.bta-rm-panel { position: absolute; top: calc(100% + 6px); left: 0; z-index: 1060; min-width: 240px; max-height: 70vh;
+  overflow-y: auto; padding: 6px; border-radius: 12px; }
+.bta-rm-opts .bta-rm-panel { left: auto; right: 0; }
+.bta-rm-row { display: flex; align-items: baseline; gap: 8px; border-radius: 8px; padding: 7px 10px; white-space: normal; }
+.bta-rm-row.on { font-weight: 700; }
+.bta-rm-check { width: 1em; flex: none; color: var(--primary, #3d8bfd); }
+.bta-rm-label { flex: 1; }
+.bta-rm-hint { opacity: 0.6; font-size: 0.75rem; }
+.bta-rm-head { padding: 8px 10px 2px; font-size: 0.68rem; letter-spacing: 0.06em; text-transform: uppercase; }
+.bta-rm-title { display: none; }
+.bta-rm-backdrop { display: none; }
+@media (max-width: 575px) {
+  .bta-fr-bar { gap: 6px; }
+  .bta-fr-kinds { width: 100%; justify-content: space-between; }
+  .bta-fr-kinds .bta-fr-tab { flex: 1; padding-left: 6px; padding-right: 6px; font-size: 0.85rem; }
+  .bta-rm { flex: 1 1 0; min-width: 0; }
+  .bta-rm-btn { width: 100%; justify-content: space-between; }
+  /* on a phone the menus come up from the bottom, within thumb reach */
+  .bta-rm-backdrop { display: block; position: fixed; inset: 0; z-index: 1059; background: rgba(0, 0, 0, 0.4); }
+  .bta-rm-panel, .bta-rm-opts .bta-rm-panel { position: fixed; top: auto; left: 0; right: 0; bottom: 0; min-width: 0; max-height: 75vh;
+    margin: 0; border-radius: 18px 18px 0 0; padding: 8px 10px calc(14px + env(safe-area-inset-bottom, 0px)); }
+  .bta-rm-title { display: flex; justify-content: space-between; align-items: center; padding: 6px 10px 8px; font-weight: 700; }
+  .bta-rm-close { border: 0; background: transparent; color: var(--primary, #3d8bfd); font-weight: 700; }
+  .bta-rm-row { padding: 11px 10px; font-size: 1rem; }
+}
+/* (bigger, easier to tap: 40px on a computer, 44px on a phone - Apple's minimum touch target) */
+.bta-fr-head2 .bta-fr-kinds { padding: 4px; }
+.bta-fr-head2 .bta-fr-kinds .bta-fr-tab { min-height: 32px; padding: 6px 18px; font-size: 0.95rem; }
+.bta-fr-head2 .bta-rm-btn { min-height: 40px; padding: 8px 16px; font-size: 0.95rem; border-width: 1.5px; }
+.bta-fr-head2 .bta-fr-undo { min-height: 36px; padding: 6px 14px; font-weight: 600; max-width: 55vw; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.bta-fr-head2 .bta-rm-count { padding: 1px 8px; font-size: 0.75rem; }
+@media (max-width: 575px) {
+  .bta-fr-head2 .bta-fr-kinds .bta-fr-tab { min-height: 36px; font-size: 0.9rem; }
+  .bta-fr-head2 .bta-rm-btn { min-height: 44px; }
+}
+@media (max-width: 575px) {
+  /* (the queue's name is never cut short: Options takes what's left) */
+  .bta-fr-head2 .bta-rm-act { flex: 0 0 auto; }
+  .bta-fr-head2 .bta-rm-btn { padding-left: 12px; padding-right: 12px; gap: 6px; }
+}
+/* (matching the option B mockup: grey tab track, rounded-rectangle menus, the queue wide and Options small) */
+.bta-fr-head2 .bta-fr-kinds { background: color-mix(in srgb, currentColor 7%, transparent); box-shadow: inset 0 0 0 1px var(--bta-fr-line); }
+.bta-fr-head2 .bta-fr-kinds .bta-fr-tab { opacity: 1; font-weight: 500; }
+.bta-fr-head2 .bta-fr-kinds .bta-fr-tab.active { font-weight: 600; }
+.bta-fr-head2 .bta-rm-btn { border-radius: 12px; font-weight: 500; justify-content: flex-start; }
+.bta-fr-head2 .bta-rm-count { background: color-mix(in srgb, var(--primary, #3d8bfd) 16%, transparent); color: var(--primary, #3d8bfd);
+  font-weight: 700; font-size: 0.8rem; padding: 1px 9px; }
+@media (max-width: 575px) {
+  .bta-fr-head2 .bta-rm-act { flex: 1 1 auto; min-width: 0; }
+  .bta-fr-head2 .bta-rm-opts { flex: 0 0 auto; }
+  .bta-fr-head2 .bta-rm-opts .bta-rm-btn { width: auto; }
+  .bta-fr-head2 .bta-rm-more { display: none; }
+}
+/* (a computer gets the same layout: tabs across, then the queue (wide) beside Options) */
+.bta-fr-head2 .bta-fr-kinds { width: 100%; }
+.bta-fr-head2 .bta-fr-kinds .bta-fr-tab { flex: 1; }
+.bta-fr-head2 .bta-rm-act { flex: 1 1 auto; min-width: 0; }
+.bta-fr-head2 .bta-rm-act .bta-rm-btn { width: 100%; }
+.bta-fr-head2 .bta-rm-opts { flex: 0 1 auto; min-width: 0; max-width: 60%; }
+/* Healthy tags: fix buttons (with Undo), and a "Take it off" under each teaching picture */
+.bta-health-acts { display: flex; flex-wrap: wrap; gap: 6px; margin: 4px 0 2px 12px; }
+.bta-health-act { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 2px; }
+.bta-health-chip .bta-health-act { margin-left: 6px; }
+.bta-health-done { color: var(--success, #2e9e5b); }
+.bta-health-pics .bta-health-pic { aspect-ratio: auto; overflow: visible; background: none; display: flex; flex-direction: column; gap: 4px; }
+.bta-health-pic > a { position: relative; display: block; aspect-ratio: 1; border-radius: 6px; overflow: hidden; background: #000; }
+.bta-health-pic .bta-health-act .btn { width: 100%; }
+.bta-health-pic .bta-health-act { position: static; padding: 0; background: none; color: inherit; font-size: 0.75rem; }
+/* ---- Healthy tags: list rows with the suggested fix + More, tick-and-apply, one Undo bar (2026-12-15) ---- */
+.bta-health { --bta-h-line: color-mix(in srgb, currentColor 12%, transparent); --bta-h-acc: var(--primary, #3d8bfd); }
+.bta-hrows { margin-top: 10px; border-top: 1px solid var(--bta-h-line); }
+.bta-hrow { display: flex; align-items: center; gap: 10px; padding: 8px 2px; border-bottom: 1px solid var(--bta-h-line); min-height: 50px; }
+.bta-hrow-main { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.bta-hrow.done .bta-hrow-main { opacity: 0.55; }
+.bta-hsub { font-size: 0.85em; opacity: 0.75; }
+.bta-hpill { display: inline-block; margin-left: 6px; padding: 0 7px; border-radius: 999px; font-size: 0.78em; font-variant-numeric: tabular-nums;
+  background: color-mix(in srgb, var(--bta-h-acc) 14%, transparent); }
+.bta-hok { color: var(--success, #2e9e5b); font-weight: 600; font-size: 0.88em; }
+.bta-hrow > .bta-hok { flex: none; max-width: 45%; text-align: right; }
+.bta-hrow-acts { display: flex; align-items: center; gap: 6px; flex: none; }
+.bta-hfix { min-height: 36px; padding: 6px 12px; border-radius: 10px; border: 1.5px solid var(--bta-h-acc); background: transparent;
+  color: var(--bta-h-acc); font-weight: 600; white-space: nowrap; }
+.bta-hfix:hover:not(:disabled) { background: color-mix(in srgb, var(--bta-h-acc) 12%, transparent); }
+.bta-hfix:disabled { opacity: 0.6; }
+.bta-health .bta-hmore { flex: none; }
+.bta-health .bta-hmore .bta-rm-btn { min-height: 36px; padding: 6px 12px; border-radius: 10px; border-width: 1.5px; font-weight: 500; }
+.bta-health .bta-hmore .bta-rm-panel { left: auto; right: 0; min-width: 280px; }
+.bta-hmenu-row .bta-rm-label { display: flex; flex-direction: column; }
+.bta-hmenu-row .bta-rm-check { display: none; }
+.bta-hcheck { width: 20px; height: 20px; flex: none; accent-color: var(--bta-h-acc); }
+.bta-happly { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 10px; padding: 8px 10px; border-radius: 10px;
+  background: color-mix(in srgb, var(--bta-h-acc) 12%, transparent); }
+.bta-happly.off { background: color-mix(in srgb, currentColor 6%, transparent); }
+.bta-hlink { border: 0; background: none; color: var(--bta-h-acc); padding: 4px 2px; font-weight: 600; }
+.bta-hseg { display: inline-flex; flex-wrap: wrap; border: 1px solid var(--bta-h-line); border-radius: 10px; overflow: hidden; }
+.bta-hseg button { border: 0; background: transparent; color: inherit; padding: 6px 11px; min-height: 36px; opacity: 0.8; }
+.bta-hseg button.on { background: var(--bta-h-acc); color: #fff; opacity: 1; }
+.bta-happly-go { min-height: 36px; padding: 6px 14px; border-radius: 10px; border: 0; background: var(--bta-h-acc); color: #fff; font-weight: 600; margin-left: auto; }
+.bta-happly-go:disabled { opacity: 0.5; }
+.bta-hbar { position: fixed; z-index: 1070; left: 50%; transform: translateX(-50%); bottom: calc(18px + env(safe-area-inset-bottom, 0px));
+  display: flex; align-items: center; gap: 14px; max-width: min(560px, calc(100vw - 24px)); padding: 10px 14px; border-radius: 12px;
+  background: #1d232b; color: #fff; box-shadow: 0 8px 28px rgba(0, 0, 0, 0.35); }
+.bta-hbar-text { min-width: 0; overflow-wrap: anywhere; }
+.bta-hbar button { border: 0; background: none; color: #8fc1f5; font-weight: 700; padding: 4px 2px; flex: none; }
+.bta-hbar .bta-hbar-x { color: #fff; opacity: 0.6; font-weight: 400; }
+.bta-health .bta-setup-do .bta-hrow-acts { flex-wrap: wrap; }
+@media (max-width: 575px) {
+  .bta-hrow { flex-wrap: wrap; }
+  .bta-hrow-main { flex: 1 1 calc(100% - 34px); }
+  .bta-hrow > .bta-hrow-acts { width: 100%; }
+  .bta-hrow > .bta-hrow-acts .bta-hfix { flex: 1; min-height: 44px; white-space: normal; }
+  .bta-health .bta-hmore .bta-rm-btn { min-height: 44px; width: auto; }
+  .bta-hrow > .bta-hok { max-width: none; width: 100%; text-align: left; }
+  .bta-hseg { width: 100%; } .bta-hseg button { flex: 1; min-height: 44px; }
+  .bta-happly-go { width: 100%; min-height: 44px; }
+  .bta-hbar { bottom: calc(78px + env(safe-area-inset-bottom, 0px)); }
+}
+/* (More gets its own border colour here - the Review page's isn't defined on this page; the fix stays on one line) */
+.bta-health .bta-hmore .bta-rm-btn { border: 1.5px solid color-mix(in srgb, currentColor 24%, transparent); background: transparent; color: inherit; }
+@media (max-width: 575px) {
+  .bta-hrow > .bta-hrow-acts .bta-hfix { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; padding-left: 10px; padding-right: 10px; }
+  .bta-hrow > .bta-hrow-acts .bta-hmore { flex: none; }
+}
+/* Batch view: "Showing 50 of 312" */
+.bta-batch-more { padding: 4px 0 0; font-weight: 600; font-size: 0.85rem; }
+.bta-batch > .bta-batch-more { flex: none; }
+/* Healthy tags: "More" opens right under its button on a phone too (not as a sheet from the bottom) */
+@media (max-width: 575px) {
+  .bta-health .bta-hmore .bta-rm-backdrop { display: none; }
+  .bta-health .bta-hmore .bta-rm-panel { position: absolute; top: calc(100% + 6px); bottom: auto; left: auto; right: 0;
+    min-width: 260px; max-width: calc(100vw - 32px); max-height: 60vh; margin: 0; border-radius: 12px; padding: 6px; }
+  .bta-health .bta-hmore .bta-rm-title { display: none; }
+}
+/* Batch: "Showing 50 of 473" in the page's muted text colour (it took a colour meant for a dark overlay) */
+.bta-batch > .bta-batch-more { color: var(--bta-fr-muted); text-shadow: none; }
+/* Batch on a phone: swiping up through the pictures hides the menus and hints so the pictures get the room -
+   they slide up and fade (and slide back down) */
+@media (max-width: 576px) {
+  /* (the page is the screen's height - set once - and the pictures' box takes what the header leaves) */
+  .bta-fr:has(> .bta-batch) { display: flex; flex-direction: column; }
+  .bta-fr:has(> .bta-batch) > .bta-fr-head2 { flex: none; }
+  .bta-fr > .bta-batch { flex: 1 1 auto; min-height: 0; }
+  .bta-fr:has(.bta-batch) .bta-fr-head2 .bta-fr-bar,
+  .bta-batch > .bta-batch-more,
+  .bta-batch > .bta-batch-hint {
+    overflow: hidden;
+    transition: max-height 0.3s cubic-bezier(0.2, 0.8, 0.2, 1), opacity 0.2s ease, margin 0.3s cubic-bezier(0.2, 0.8, 0.2, 1), padding 0.3s cubic-bezier(0.2, 0.8, 0.2, 1);
+  }
+  /* (each just above its real height, so the slide starts at once) */
+  .bta-fr:has(.bta-batch) .bta-fr-head2 .bta-fr-bar { max-height: 104px; }
+  .bta-batch > .bta-batch-more { max-height: 66px; }
+  .bta-batch > .bta-batch-hint { max-height: 54px; }
+  .bta-fr:has(.bta-batch) .bta-fr-head2 { transition: gap 0.3s cubic-bezier(0.2, 0.8, 0.2, 1); }
+  .bta-fr:has(.bta-batch) .bta-fr-head2 h2 { transition: font-size 0.3s cubic-bezier(0.2, 0.8, 0.2, 1); }
+  .bta-batch .bta-batch-head .bta-fr-avatar { transition: width 0.3s cubic-bezier(0.2, 0.8, 0.2, 1), height 0.3s cubic-bezier(0.2, 0.8, 0.2, 1); }
+  .bta-fr:has(.bta-batch.big) .bta-fr-head2 .bta-fr-bar,
+  .bta-batch.big > .bta-batch-more,
+  .bta-batch.big > .bta-batch-hint { max-height: 0; opacity: 0; margin-top: 0; margin-bottom: 0; padding-top: 0; padding-bottom: 0; pointer-events: none; }
+  .bta-fr:has(.bta-batch.big) .bta-fr-head2 h2 { font-size: 1.15rem; }
+  .bta-fr:has(.bta-batch.big) .bta-fr-head2 { gap: 0; }
+  .bta-batch.big .bta-batch-head .bta-fr-avatar { width: 40px; height: 40px; }
+  .bta-batch-head, .bta-batch-all { touch-action: pan-x; }
+}
+@media (max-width: 576px) and (prefers-reduced-motion: reduce) {
+  .bta-fr:has(.bta-batch) .bta-fr-head2 .bta-fr-bar, .bta-batch > .bta-batch-more, .bta-batch > .bta-batch-hint,
+  .bta-fr:has(.bta-batch) .bta-fr-head2, .bta-fr:has(.bta-batch) .bta-fr-head2 h2, .bta-batch .bta-batch-head .bta-fr-avatar { transition: none; }
+}
+/* Healthy tags: "how strict" - each step its own button, side by side (stacked on a phone) */
+.bta-h-steps { display: flex; flex-wrap: wrap; gap: 8px; }
+.bta-h-steps .bta-hrow-acts .bta-hfix { white-space: normal; text-align: left; }
+@media (max-width: 575px) { .bta-h-steps > * { width: 100%; } .bta-h-steps .bta-hrow-acts, .bta-h-steps .bta-hfix { width: 100%; } }
+/* Review: "That's a lot of No's" - a short note near the top, pointing to Healthy tags (fades by itself) */
+.bta-nudge { position: fixed; z-index: 1065; left: 50%; transform: translateX(-50%); top: calc(64px + env(safe-area-inset-top, 0px));
+  width: min(520px, calc(100vw - 24px)); padding: 12px 14px; border-radius: 12px; background: #1d232b; color: #fff;
+  box-shadow: 0 10px 30px rgba(0, 0, 0, 0.35); font-size: 0.92rem; line-height: 1.4; }
+.bta-nudge-acts { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 14px; margin-top: 10px; }
+.bta-nudge-link { border: 0; background: none; color: #a9cdf5; padding: 4px 0; font-weight: 600; }
+@media (prefers-reduced-motion: no-preference) {
+  .bta-nudge { animation: bta-nudge-in 0.28s cubic-bezier(0.2, 0.8, 0.2, 1); }
+  @keyframes bta-nudge-in { from { opacity: 0; transform: translate(-50%, -10px); } }
+}
+/* Healthy tags: a long list shows its first few, then "Show all N" */
+.bta-hshowall { display: block; width: 100%; margin-top: 6px; padding: 8px 10px; border: 1px dashed color-mix(in srgb, currentColor 25%, transparent);
+  border-radius: 10px; background: transparent; color: var(--primary, #3d8bfd); font-weight: 600; text-align: center; }
+.bta-hshowall:hover { background: color-mix(in srgb, var(--primary, #3d8bfd) 8%, transparent); }
+/* Healthy tags: performer rows and "What teaches them?" faces */
+.bta-hface { width: 28px; height: 28px; border-radius: 50%; object-fit: cover; vertical-align: middle; margin-right: 8px; }
+.bta-health-pic.bad > a { box-shadow: 0 0 0 3px #e0564f; }
+.bta-hface-st { font-size: 0.72rem; opacity: 0.75; line-height: 1.2; }
+.bta-health-pic.bad .bta-hface-st { color: #e0564f; opacity: 1; font-weight: 600; }
+.bta-hface-none { display: grid; place-items: center; width: 100%; height: 100%; color: #fff; opacity: 0.6; font-size: 1.4rem; }
+/* Healthy tags: the job sections as drop-downs (closed until opened) */
+.bta-hjobs { margin-top: 14px; border: 1px solid rgba(128, 128, 128, 0.2); border-radius: 12px; padding: 0 12px; }
+.bta-hjobs > summary { font-size: 1.1rem; padding: 12px 2px; list-style: none; display: flex; align-items: baseline; gap: 6px; flex-wrap: wrap; }
+.bta-hjobs > summary::-webkit-details-marker { display: none; }
+.bta-hjobs > summary::after { content: "▾"; margin-left: auto; opacity: 0.6; transition: transform 0.2s ease; }
+.bta-hjobs[open] > summary::after { transform: rotate(180deg); }
+.bta-hjobs > summary small { font-weight: 400; opacity: 0.65; font-size: 0.85rem; }
+.bta-hjobs[open] { padding-bottom: 12px; }
+/* Review header: "Suggested ▾" and "☰ Batch ▾" sized to what they say (no stretched empty button), the view menu on
+   the right */
+.bta-fr-head2 .bta-rm-act { flex: 0 1 auto; min-width: 0; }
+.bta-fr-head2 .bta-rm-act .bta-rm-btn { width: auto; max-width: 100%; }
+.bta-fr-head2 .bta-rm-opts { margin-left: auto; flex: 0 1 auto; min-width: 0; }
+@media (max-width: 576px) {
+  .bta-fr-head2 .bta-rm-act { flex: 0 1 auto; }
+  .bta-fr-head2 .bta-rm-opts { flex: 0 1 auto; }
+}
+/* Review header: the view menu right next to "Suggested", as an icon (the current view) and ▾; its name is read out but
+   not shown, and the menu names each view beside its icon */
+.bta-fr-head2 .bta-rm-opts { margin-left: 0; }
+.bta-rm-iconbtn .bta-rm-btn { gap: 4px; padding-left: 12px; padding-right: 10px; }
+.bta-rm-iconbtn .bta-rm-ico { display: inline-flex; opacity: 0.85; }
+.bta-rm-iconbtn .bta-rm-ico svg { display: block; }
+.bta-rm-sr { position: absolute !important; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
+.bta-rm-vico { display: inline-flex; vertical-align: -4px; margin-right: 8px; opacity: 0.8; }
+
+/* Batch / List: a picture you leave out is greyed with a grey layer over it (Safari on iPhone drops a picture that has
+   a filter while its box scrolls, so the filter alone made them vanish); the marks stay above the layer */
+.bta-all-tile.off .bta-all-pick img { opacity: 1; filter: grayscale(1); -webkit-transform: translateZ(0); transform: translateZ(0); }
+.bta-all-tile.off .bta-all-pick::after { content: ""; position: absolute; inset: 0; background: rgba(150, 155, 162, 0.5); pointer-events: none; border-radius: inherit; }
+.bta-all-tile .bta-all-mark, .bta-all-tile .bta-all-view, .bta-all-tile .bta-batch-score, .bta-all-tile .bta-fr-tile-kind { z-index: 2; }
+/* the rule review, on its own page: back to Healthy tags, the rule, who it depends on, and the pictures with two buttons each */
+.bta-rule-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 6px; }
+.bta-rule-back { min-height: 40px; padding: 8px 14px; border-radius: 10px; border: 1.5px solid color-mix(in srgb, currentColor 22%, transparent);
+  background: transparent; color: inherit; font-weight: 600; }
+.bta-rule-title { margin: 4px 0 6px; font-size: 1.4rem; }
+.bta-rule-title small { font-weight: 400; opacity: 0.7; font-size: 0.75em; }
+.bta-rule-all { display: flex; flex-wrap: wrap; gap: 8px; margin: 12px 0; }
+.bta-rule-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 12px; }
+.bta-rule-tile { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+.bta-rule-pic { position: relative; display: block; aspect-ratio: 1; border-radius: 10px; overflow: hidden; background: #000; }
+.bta-rule-pic img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.bta-rule-pic span { position: absolute; left: 6px; bottom: 6px; font-size: 0.72rem; padding: 1px 6px; border-radius: 6px; background: rgba(0, 0, 0, 0.65); color: #fff; }
+.bta-rule-acts { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
+.bta-rule-acts .bta-hrow-acts, .bta-rule-acts .bta-hfix { width: 100%; }
+.bta-rule-acts .bta-hfix { padding-left: 6px; padding-right: 6px; min-height: 40px; }
+.bta-rule-acts > :last-child .bta-hfix { border-color: color-mix(in srgb, currentColor 24%, transparent); color: inherit; }
+.bta-rule-acts .bta-hok { font-size: 0.8rem; grid-column: 1 / -1; }
+@media (max-width: 575px) { .bta-rule-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; } }
+/* (answered: the other button goes and the picture dims; Undo is in the bar at the bottom) */
+.bta-rule-tile:has(.bta-hok) .bta-rule-acts .bta-hrow-acts { display: none; }
+.bta-rule-tile:has(.bta-hok) .bta-rule-pic { opacity: 0.45; }
+/* a review on the shared page: no panel box around it */
+.bta-health-teach.on-page { background: none; padding: 0; margin-top: 8px; }
+/* Healthy tags: the last check shown while a new one runs */
+.bta-health-updating { position: sticky; top: calc(8px + env(safe-area-inset-top, 0px)); z-index: 5; display: inline-block; margin: 4px 0 8px;
+  padding: 4px 12px; border-radius: 999px; font-size: 0.82rem; background: color-mix(in srgb, var(--primary, #3d8bfd) 14%, var(--bs-body-bg, #fff)); }
+
+/* Review moved on by itself: an empty list's "moving on" line, and the note on the list it moved to */
+.bta-fr-movingon { margin-top: 6px; color: var(--bs-primary, #137cbd); font-weight: 600; }
+.bta-fr-moved { position: fixed; z-index: 1060; top: calc(env(safe-area-inset-top, 0px) + 12px); left: 50%;
+  transform: translateX(-50%); width: min(560px, calc(100vw - 24px)); box-sizing: border-box;
+  display: flex; align-items: center; gap: 10px; padding: 10px 12px 10px 16px; border-radius: 12px;
+  background: #e3eef7; color: #1d2733; font-size: 0.95em; box-shadow: 0 6px 24px rgba(0, 0, 0, 0.18);
+  animation: bta-moved-life 4.5s ease both; pointer-events: auto; }
+@keyframes bta-moved-life { 0% { opacity: 0; transform: translate(-50%, -8px); } 6% { opacity: 1; transform: translate(-50%, 0); }
+  85% { opacity: 1; transform: translate(-50%, 0); } 100% { opacity: 0; transform: translate(-50%, -8px); } }
+@media (prefers-reduced-motion: reduce) { .bta-fr-moved { animation: none; } }
+.bta-fr-moved span { flex: 1; }
+.bta-fr-moved-x { border: 0; background: transparent; color: inherit; opacity: 0.7; font-size: 1.05em; min-width: 32px; min-height: 32px; }

@@ -2,6 +2,10 @@
 
 Newest first.
 
+## 1.5.3 (2026-12-15)
+
+- "Blur titles" also blurs the scene and photo titles on Better Organizing AI's Review cards and Healthy tags page.
+
 ## 1.5.2 (2026-11-27)
 
 - The floating Blur button's "on" colour is the theme's main colour.

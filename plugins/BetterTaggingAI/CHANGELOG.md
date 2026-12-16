@@ -4,6 +4,255 @@ Newest first. Versions are what Stash shows under Settings → Plugins. The add-
 (`btt_core.py`) with [Better Organizing Tools](../BetterTaggingTools), so some versions only bring
 that plugin's changes.
 
+## 1.13.0 (2026-12-16)
+
+Built for big libraries, step 1: the scan records move into a database.
+
+- **Picture fingerprints and found faces are kept in `better_organizing.db`** (SQLite, part of Python - nothing to
+  install) instead of `look_items.json` and `face_items.json`. Those two files were read whole by nearly every page
+  and task, and rewritten whole on every save. Now a lookup reads one item and a save writes only what changed:
+  on a made-up library of a million items, 49 MB of memory instead of about 4 GB, and saving 50 new fingerprints is
+  instant instead of rewriting a gigabyte. Every Review tab and Healthy tags give the same results as before
+  (checked side by side on the same data).
+- **Moving in happens by itself**, once: in a few seconds for up to roughly 300,000 items, in the background for
+  more (pages say how far along it is meanwhile). It checks for disk space and write access first, reads the old
+  files a piece at a time (a million items moved with 53 MB of memory), and is all-or-nothing: if it stops, nothing
+  is lost and it says why. The old files are kept as `.before-db`.
+- **New tasks (Setup & schedules):** **Data: check the database** (opens, saves, intact, disk space, how the move
+  went - with what to do), **Data: move the scan records into the database now** (with a progress bar), and **Data:
+  write the records back as JSON files (before going back to 1.12)**. Updating again later brings in whatever the
+  older version scanned meanwhile.
+- The setup page (`/ai-setup`) has a **Database** section. Troubleshooting in the docs covers every message.
+- **Review moves on by itself when a list runs out:** Suggested → Check → Similar → New (and the same along the
+  Tags, Studios and Galleries rows), skipping empty lists, with a note saying which had nothing left. Not when you
+  picked the list yourself, or are looking at one performer or tag.
+- **Check no longer counts suspects that are gone:** a performer (or gallery) taken off an item since Check last
+  looked - or a deleted item - still counted in its Batch group, which then showed "Showing 0 of 1" and got stuck.
+  Batch view also skips any group that turns out empty.
+- **Windows: `setup.ps1 -FacesSecondLook`** sets up the face helper's optional second look for faces, like
+  `setup.sh --faces-second-look` on a Mac or Linux (until now only those could).
+- Saved with SQLite's rollback journal, never WAL: WAL corrupted test databases on the folder Docker Desktop shares
+  with a Mac.
+
+## 1.12.0 (2026-12-15)
+
+- **Look-alike pictures for performers:** where there's no face to match (or one too blurry, small or covered), Review
+  → Faces suggests the performer most of a picture's 20 closest look-alike pictures have, its own gallery left out
+  (tested on 5,500 items: about half the no-face pictures named, 97% right). A face match its look-alikes agree with is
+  added from a lower likeness (every one of 1,700 right); one they point away from is left for Review (right only 72%;
+  they'd have held back 327 of 331 wrong face suggestions). Four settings: how strongly they must agree to suggest,
+  to back or contradict, the likeness enough when they agree, and adding anyway.
+  In Batch and List view those pictures show "look 84%" (the look-alikes' share) instead of a face likeness of 0%.
+- **Batch view:** the performer's (or tag's) photo and name at the top open their page; ✕ or Back returns to Review.
+- **Faster Review → Faces and Healthy tags, and ready for big libraries** (the same results, checked against the
+  old code). Faces → Suggested: 7.1 s → 1.9 s; one performer's pictures (Batch view) 6.0 s → 0.9 s; Faces → New
+  3.0 s → 0.5 s; Healthy tags 7.4 s → 4.7 s (on the author's library). How:
+  - Faces lists only the items that have a performer, not every item, and looks up the cards' own items by id.
+  - The look-alike votes for pictures nobody is on are kept for 30 minutes in face_look_votes.json (a look-alike
+    search of every such picture used to run on each load); at most the newest 20,000 are asked about at once.
+  - face_items.json is read once per load instead of three times; the account-studio check runs once instead of twice.
+  - "New performer?" groups fetch only the items in them (it listed every item with all its details).
+  - Each gallery's "does it look drawn?" answer is kept in gallery_drawn.json until its pictures or the look-alike
+    scan change.
+  - Batch view makes one request instead of three on Faces (3.0 s instead of 5.6-7.1 s to show the first
+    performer): it no longer loads the one-at-a-time list as well, and uses the pictures from its first answer
+    when they all came in it.
+  - Tags -> Suggested lists every marker once per request instead of twice (one tag's suggestions: 2.2 s -> 1.5 s).
+  - Healthy tags lists every tagged item once instead of three times.
+  - Whole-library listings added in 1.12 (Healthy tags, the performer / gallery / studio signals, tag bars, skip
+    tags, a performer's face sources) are paged by id like the rest since 1.11, not by page number (an hour against
+    a few minutes on a 6-million-image library).
+- **Batch view looks the same on every tab:** a grey picture with ✕ is a No (left out, or taken off), a normal one
+  with ✓ a yes (added, or kept). On Last night and Check the kept pictures were grey until you tapped *Mark all to
+  remove* - the other way round.
+- **Undo in Batch view** names what it takes back (*↶ Undo Sahani Singh (35)*) and asks first when that's a whole round:
+  one stray tap on it was taking a performer back off every picture of the round and forgetting its No's, so they
+  were all asked again.
+- **Each performer's own face bar:** the new task *Faces: learn each performer's bar* (in the nightly list after "learn
+  more") learns how alike a face must be for each performer from items where you tagged one performer and your No
+  answers in Review. Adding a performer by itself uses their bar; Review keeps one bar except for "magnets" (performers
+  often suggested wrongly), which need more. Tested on 4,600 items, learned on half and checked on the other: wrong
+  additions 5-7% -> 3-4%; a right match that misses its performer's bar is still suggested in Review. On the author's
+  library: 143 performers got their own bar, 25 magnets.
+- **Back on Healthy tags, the last check shows at once** (where you were on the page) while a new one runs in the
+  background; "↻ Check again" starts a fresh one.
+- **Healthy tags' reviews open on a page of their own** with **← Healthy tags** to go back: a ruled tag's items
+  that don't fit (each picture with **Take it off** / **Keep**), "What teaches it?" for a tag and "What teaches
+  them?" for a performer - instead of a panel inside the long Healthy tags page.
+- **Healthy tags: tags with a rule on items that don't fit it** - for each tag with a rule (only when its performer /
+  gallery / studio has it, child tags instead): **Review them** shows who the rule depends on (the performers or
+  galleries with the tag, each with Take it off) and the items that break it, each with **Take it off** or **It's
+  right** (not flagged again), or all of them at once - **Take it off all that don't fit** covers every one, not just
+  those shown. A performer, gallery or studio can lose the tag on its own or **with all their items**. Undo for all.
+- **Top tags leaves alone every tag with a rule in the AI add-on** (skip items with these tags, only suggest these when
+  a performer / gallery / studio has it, don't suggest these themselves, only when very sure) - on performers, studios
+  and galleries. Ones it added before stay; Healthy tags lists them with a button to take them off.
+- **Healthy tags: galleries that make real pictures count as drawings** (a skip tag on a gallery whose pictures mostly
+  look like photos) and **Top tags is working against your tags** (skip tags it gave photo galleries, "who" tags it
+  gave performers), each with a fix and Undo.
+- **A set isn't "drawn" because part of it is:** Top tags no longer gives a gallery a "skip items with these tags"
+  tag (Comics, Animated...); one it gave before counts for the skip lists only when the gallery's pictures look
+  drawn (each picture's look-alike fingerprint compared with "a drawing" / "a photograph"). On the author's library, the Celeb, SFW-ish and Outdoor galleries had Animated /
+  Comics from Top tags, which kept 1,000+ real photos from teaching faces (Celeb items skipped: 1,243 -> 287).
+- **Healthy tags: performers suggested for faces that aren't them** - ranked by your No answers in Review → Faces,
+  with why: faces learned from drawings or from pictures they're no longer on, or a profile picture that looks like
+  many people. Fixes: **Forget N bad faces** (the ones from drawings or pictures they're no longer on), **What teaches them?** (every face they're
+  matched by, with the picture it came from and **Forget this face**), **Change their profile picture**, **Review their
+  suggestions**, **Forget all their learned faces**. On the author's library, two drawn characters with half of all
+  face No answers were matched only by faces from comic pages.
+- **Performers you've stopped learning faces for leave the "suggested for faces that aren't them" list** (they stayed,
+  ranked by their old No answers); they're listed under "Faces aren't learned for N performer(s)" with **Learn faces
+  for them again**.
+- **Stop learning faces for a performer** (Healthy tags, and in "What teaches them?"): only their profile picture counts
+  from then on - learned and accepted faces are forgotten and none are learned again, also not by accepting a match
+  in Review. **Learn faces for them again** undoes it. And per face: **Stop learning this face** (never learned for
+  them again; accepting it in Review allows it) or **Forget for now**.
+- **"Faces: learn more" also forgets faces from skipped items** (drawings), accepted ones included - before, a face
+  from an item later put on the skip list was kept.
+- **Healthy tags: long lists show 5 rows** and **Show all N**.
+- **Healthy tags: jobs that keep performers healthy** - the face jobs and Tools' *Top tags: tag performers with their
+  top tags*, each with **Run**.
+- **Healthy tags: the job sections are drop-downs** (nightly jobs, performers, tags), closed until opened; the nightly one
+  says how many jobs need a look.
+- **Review: "That's a lot of No's"** - after 20+ No answers to tags (40%+ of your answers), a short note names the tags
+  you said No to most and points to Healthy tags. It fades after 12 seconds, shows at most once a day, and **Don't show
+  again** turns it off.
+- **Faces the face helper missed:** an optional second look (InsightFace's SCRFD detector, as Immich uses; set up with
+  `setup.sh --faces-second-look` - its weights are for non-commercial use only). When the small detector finds no face,
+  SCRFD looks again, also turned sideways and upside down; pictures where faces were found stay as they were. Items
+  scanned before with no face are looked at once more by "Faces: scan scenes and images". On the author's library:
+  faces found in 497 of 1,545 such images (32%) and 114 of 246 scenes (46%); checked by eye on 60 of them, 19 of the
+  23 real faces found and no faces "found" on bodies.
+- **Healthy tags: tags that cast too wide a net** (e.g. BDSM, Outdoor): the tags with the most wrong suggestions and No
+  answers, each with how much of it carries a child tag. Umbrella tags get **Suggest its child tags instead** (new
+  setting *Tags: don't suggest these themselves - their child tags say it*: never suggested or added by the add-on,
+  body tags included; its children still are); others **Only when very sure (85%+)** (new setting *Tags: only suggest
+  these when very sure*); plus **Only when its performer has it** / **Only when its gallery has it** (new per-tag
+  settings *Tags: only suggest these when the item's performer has it* / *… gallery has it*), **Don't learn from it
+  (ignore it)**, **What teaches it?** and **Review its suggestions**.
+- **Healthy tags: how strict tag suggestions are** - how often the suggestions that clear their bar are right on your
+  library, how many No answers aren't learned yet, and one-tap steps: **make it stricter** (too many wrong
+  suggestions), **make it looser** (tags you'd want missing) or **learn the bars again now**, each relearning every
+  tag's bar, with Undo. (On the author's library, 60% → 80% cut wrong suggestions by about 60%, right ones by 18%.)
+- **Top tags don't undo you:** a top tag you take off a performer, studio or gallery isn't put back, even while
+  their items still have it; and tags that say who someone is (the AI add-on's "only suggest these when a
+  performer, gallery or studio has it", e.g. Celeb) are never added as top tags - performers got Celeb from their
+  images, which got it because the performer had it.
+- **Wrong face matches don't keep coming back:** a face "Faces: learn more from what you've tagged" learned from an
+  item is forgotten once you take the performer off that item (each learned face now remembers its item), and
+  items on "Faces: skip items with these tags" never teach. A performer wrongly put on a set of comic pages kept
+  being suggested for every drawn face like them; after the next run they aren't.
+- **Healthy tags: drawn and animated tags not skipped everywhere** (Comics, Animated, Manga, Doujinshi…) with
+  **Skip for faces** / **Skip for look-alike tags** buttons.
+- **A performer's usual tags aren't put on everything they're in:** the performer and "tags that go together" signals
+  now only count when the look-alikes back the tag at least 10% (setting *Tags: performer and together need this
+  much from the look-alikes*). Tested on 4,000 items: tags carried by them alone were right 41% and 29% of the time;
+  with the change, 556 fewer wrong picks for 319 fewer right ones. Relearn the bars after updating (the nightly
+  run does it; Healthy tags says so).
+- **Batch view shows 50 at a time:** a tag or performer with hundreds of suggestions shows the first 50 ("Showing 50 of
+  1,095"), then the next 50 after you answer. The new setting *Review: most pictures Batch view shows at once* changes
+  it (5 to 400).
+- **Review's header:** "Suggested ▾" is sized to what it says, and the view menu sits right next to it as an icon of the
+  current view (a card with arrows for Swipe, rows for List, a grid with a tick for Batch); the menu shows each view's
+  icon beside its name.
+- **On an iPhone, the swipe card's picture keeps its size while you scroll** (it followed Safari's address bar as it
+  shrank and grew), and Batch view's pictures don't re-fit mid-scroll either.
+- **A picture you leave out in Batch / List view stays visible while you scroll** (greyed with a grey layer over it;
+  Safari drops a picture with a filter inside a scrolling box).
+- **Batch view goes back to the top of the pictures after an answer** - for the next 50 of the same tag, or the next
+  tag or performer.
+- **Batch view can be sorted:** Options → Sort - most suggestions first, fewest first, or A to Z (which tag or
+  performer comes next; remembered in this browser).
+- **Batch view on a phone:** swiping up through the pictures hides the menus and hints, so the pictures get twice the
+  room; back at the top, a swipe down brings them back - sliding smoothly, the buttons staying put. "Showing 50 of
+  …" is readable again.
+- **A picture you leave out in Batch and List view is greyed out** (black and white, a little washed out) instead of
+  fading to almost nothing on a dark tile.
+- **Healthy tags: a fix on every row** - the suggested one as a button, the others under More ▾, one Undo bar at the
+  bottom (only a merge asks first), tick boxes and "Apply to N" when 3+ rows share a fix, and the same tag with the same
+  cause on several items shown as one row. The fixes: take a tag off an item, a gallery and
+  its pictures, a studio or a scene's markers; don't learn from a gallery (tags it with a skip tag); tick Ignore Auto
+  Tag on a tag; set Identify's Tags option to Ignore or stop it marking scenes organized; merge tags that look like
+  one; take a job out of the nightly list or move it. "What teaches it?" has Take it off under each picture.
+- **Choose whose tag counts for "only suggest these when a performer, gallery or studio has it":** the new
+  setting *Tags: for the setting above, count the tag on the item's* takes performer, gallery, studio or any mix
+  (empty: all three). Galleries tagged Celeb that are mixed collections let Celeb through for every picture in them;
+  with performers only, wrong Celeb picks went from 579 to 152 in a test on 4,000 items, keeping 95% of the right ones.
+- **Review's header, redesigned:** Faces / Tags / Studios / Galleries stay as tabs; what to review (Suggested, Last
+  night, Markers, Check…) is one menu showing how many are left; and one **Options** menu holds the view (Swipe, List,
+  Batch), the sort and the filters, with the current choices shown on its button. On a phone both menus open from
+  the bottom of the screen. It no longer grows a row for every new tab or option.
+- **New documentation** for both plugins, in [docs/better-organizing](../../docs/better-organizing/README.md):
+  getting started, how tagging works, Review, Healthy tags, faces, markers, search, automation, the Tools
+  features, every setting and task, models and hardware, your data and troubleshooting - with pictures and
+  diagrams. The README is now a short overview.
+- **? Help** on every page of the add-on (Review - per tab -, Healthy tags, Search, Find more, Setup, Nightly jobs,
+  Tag pictures) and on each settings group and task group: opens the matching part of the docs in a new tab.
+- **The AI model's picks need more backing:** a pick is added when the look-alikes, performer, gallery and tags that
+  go together give it at least 30% (was 15%) - tested on 60 items, that kept every right pick and dropped a quarter
+  of the wrong ones (43% -> 57% right). New setting "Tags: how much the AI model's picks must be backed (%)".
+- **New: Review → Tags → Last night.** Every tag the nightly jobs put on an item - the add-on's, Stash's Auto Tag and
+  Identify's, and new items' from a scan - is noted with the job that added it, and shown here the morning after.
+  Keep it (it then counts as yours, so look-alikes learn from it) or take it off (it's remembered as a No and never
+  put back); Swipe, List and Batch (one tag at a time) work as on the other tabs, with Undo.
+- **New settings "Tags: weight of the look-alikes / performer's other items / gallery's other pictures / tags that go
+  together (%)"** (100 = as tested), "Tags: weight of the studio's other items (%)" (0 by default - it added nothing
+  once the performer and gallery were counted), and a task **"Tags: test the weights on your library (no changes)"** that writes
+  how many of your tags would be found at 55 / 65 / 75% right with your weights and with others. Healthy tags says
+  when the tags' bars need learning again after a change.
+- **Tag suggestions look at more than the picture.** Besides the closest look-alikes, a suggestion now counts how many
+  of the item's performer's other items have the tag, how many of its gallery's pictures do, and how often the tag
+  goes with the tags the item already has (Bondage -> BDSM). Tested on 4,000 tagged items with their own tags hidden:
+  at the same accuracy (65% right), the share of your tags found went from 45% to 75%. Review's cards say what backed
+  each one ("38% of its performer's other items have it · goes with Titjob"). The tags' bars are learned on the new
+  scores. Setting "Tags: don't use performers, galleries and tags that go together" turns it off.
+- **Items with no tags** get their best few ideas in Review even under the bar - from their look-alikes and, without
+  a fingerprint, from their performer and gallery alone ("it has no tags yet - its best guess").
+- **New setting "Tags: only suggest these when a performer, gallery or studio has it"** (e.g. Celeb): such a tag is
+  only suggested or added for items whose performer, gallery or studio carries it - in Review, the tasks, the AI
+  model's picks and Find more. Healthy tags lists tags that look like this (almost always on a performer's or
+  studio's items) with a button to add them.
+- **Each tag gets its own bar** (new task "Tags: learn each tag's bar (for look-alike tags)", in the nightly list after the
+  look-alike scan). One bar (50%) for every tag was right for some tags and wrong for others; now each tag is added
+  from the lowest bar where its suggestions were right as often as the new setting "Tags: how often look-alike tags
+  should be right" asks (60%). It learns from your library with each picture's own gallery left out, and counts your
+  No answers in Review as wrong. Tested earlier on the whole library: look-alike tags went from 46% to 59% right with
+  as many found. Review shows a suggestion from the lower of its bar and 50%.
+- **Child tags teach their parent tags:** a picture with a child tag (Standing Blowjob) is an example of its parents
+  too (Blowjob), and a parent isn't suggested where a child tag already says it. Turn it off with "Tags: child tags
+  don't teach their parent tags".
+- **Rare tags in Review → Tags → Suggested:** tags on only 1-4 of your pictures, which look-alikes never reach, get
+  a few suggestions each - the pictures most like theirs - mixed in with the rest ("only 2 of your pictures have this
+  tag - this one looks like them").
+- **New setting "Review: order of tag suggestions"**, also a menu on the Suggested tab: surest first (the default),
+  the tags suggested for the most items first, items with no tags first, or tags with few items first.
+- **New: "✨ Find more pictures for this tag"** on every tag's page (and from Healthy tags). It finds pictures
+  that may be the tag from the tag's own pictures and its name, for tags on only a few items, which look-alike
+  suggestions rarely reach. Tap the ones that are it and add the tag to them (or say No to the rest); each round
+  learns from your answers, and Undo takes a round back. (Tested by hiding half of 11 small tags' pictures:
+  60 of 169 came back in the first 30.)
+- **New page: Healthy tags** (Settings → Tasks, or the Setup page → 🏷 Healthy tags). It checks your library for what
+  skews tag suggestions, each with what to do - a setting to change, a task to run or a Review tab to open:
+  tags that learn mostly from one gallery, tags that look like the same tag, tags with too few examples, tags on
+  most of the library, tags below the AI model's cut-off, tags you keep removing or saying No to, organized items
+  still carrying the add-on's tags, and items with no tags or fingerprint.
+- **"Why isn't a tag suggested?"** on the same page: type a tag and it lists every reason - ignored, a gallery
+  name, a body or pose tag, too few of your own examples, most of its pictures skipped or from one gallery,
+  stopped because you removed it, or outside the AI model's list.
+- Tips on the same page: how tagging works, common pitfalls, and why a tag might not show up.
+- **Tags you take off stay off.** The add-on now notices tags you take off an item (when you open Healthy tags,
+  and at the start and end of the nightly jobs), and none of its jobs puts them back on that item - including
+  "Gallery images: add the gallery's tags…" and "Top tags: tag studios' items…", which used to copy them back.
+  If something else puts one back, Healthy tags shows it with the nightly job that ran just before, or the
+  likely source (the gallery, the studio, a marker, the file name for Auto Tag, Identify) and how to stop it.
+- **Said No, but it's on there anyway:** tags you answered No to in Review that are on the item anyway, with
+  what added them.
+- **"What teaches it?"** for a tag you keep saying No to: the tagged pictures that were most often among the
+  closest look-alikes of the items you said No to, and the gallery most of them come from.
+- **Nightly jobs that add tags:** your nightly list checked for jobs that put back tags you took off (Identify,
+  Auto Tag), Identify's "Set organized" (it makes the add-on's guesses count as checked), studio top tags spreading
+  through the studio's items, look-alike tagging before the scan, and two AI-model tagging jobs doing the same work.
+
 ## 1.11.0 (2026-12-14)
 
 - **New: Search → By picture - which video is this contact sheet from?** Choose, drop or paste a

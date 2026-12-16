@@ -92,7 +92,9 @@ html.pb-on.pb-titles:not(.pb-replace) :is(
   .bta-quick-prev,
   .bta-quick-name:not(:focus),
   .bta-chapter-title:not(:focus),
-  .bta-search-title
+  .bta-search-title,
+  .bta-fr-meta a,
+  .bta-health-ev a[target]
 ) {
   filter: blur(var(--pb-text-blur)) !important;
 }
@@ -106,7 +108,9 @@ html.pb-on.pb-titles.pb-replace :is(
   .scene-file-card .card-header .TruncatedText,
   .bta-quick-name:not(:focus),
   .bta-chapter-title:not(:focus),
-  .bta-search-title
+  .bta-search-title,
+  .bta-fr-meta a,
+  .bta-health-ev a[target]
 ) {
   filter: blur(var(--pb-text-blur)) !important;
 }
