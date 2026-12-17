@@ -11,6 +11,20 @@
   --mui-shadow-hover: 0 8px 20px rgba(0, 0, 0, 0.5);
 }
 
+/* ===== Colours for other plugins =====
+   Modern UI's colours as Bootstrap's standard variables, so plugins that read them (Stash Curator, for one) follow
+   Modern UI - dark and light - instead of their own built-in palette. Stash itself doesn't use them (it's on an
+   older Bootstrap), so nothing of Stash's changes. They're set on the page's root (html), not body: plugins define
+   their own colours from them there (Curator does, on :root), and a variable set lower down wouldn't reach them. */
+:root:has(> body.mui) {
+  --bs-body-bg: #202b33;
+  --bs-body-color: #f5f8fa;
+  --bs-tertiary-bg: #2a3741;
+  --bs-secondary-bg: #30404d;
+  --bs-border-color: rgba(255, 255, 255, 0.12);
+  --bs-secondary-color: #a7b6c2;
+}
+
 /* ===== Shared card look ===== */
 
 body.mui :is(.scene-card, .scene-marker-card, .performer-card, .image-card, .gallery-card,
@@ -1268,6 +1282,16 @@ body.mui.mui-light {
 
   background-color: var(--mui-l-bg) !important;
   color: var(--mui-l-text);
+}
+
+/* Modern UI's light colours for other plugins (see "Colours for other plugins" at the top) */
+:root:has(> body.mui.mui-light) {
+  --bs-body-bg: #f4f6f8;
+  --bs-body-color: #1c2127;
+  --bs-tertiary-bg: #ffffff;
+  --bs-secondary-bg: #e9edf1;
+  --bs-border-color: rgba(16, 22, 26, 0.12);
+  --bs-secondary-color: #5f6b7c;
 }
 
 /* ----- Text and links ----- */
