@@ -2218,7 +2218,7 @@ a.bta-fr-q-name:focus-visible b {
 .bta-health-pics { display: grid; grid-template-columns: repeat(auto-fill, minmax(96px, 1fr)); gap: 6px; margin-top: 8px; }
 .bta-health-pic { position: relative; display: block; aspect-ratio: 1; border-radius: 6px; overflow: hidden; background: #000; }
 .bta-health-pic img { width: 100%; height: 100%; object-fit: cover; display: block; }
-.bta-health-pic span { position: absolute; left: 4px; bottom: 4px; font-size: 0.7rem; padding: 0 5px; border-radius: 4px; background: rgba(0,0,0,.65); color: #fff; }
+.bta-health-pic > a > span, .bta-health-pic > span { position: absolute; left: 4px; bottom: 4px; font-size: 0.7rem; padding: 0 5px; border-radius: 4px; background: rgba(0,0,0,.65); color: #fff; }
 
 /* Find more for a tag */
 .bta-tagfind-card { position: relative; cursor: pointer; user-select: none; -webkit-tap-highlight-color: transparent; }
@@ -2331,7 +2331,10 @@ a.bta-fr-q-name:focus-visible b {
 .bta-health-pic .bta-health-act .btn { width: 100%; }
 .bta-health-pic .bta-health-act { position: static; padding: 0; background: none; color: inherit; font-size: 0.75rem; }
 /* ---- Healthy tags: list rows with the suggested fix + More, tick-and-apply, one Undo bar (2026-12-15) ---- */
-.bta-health { --bta-h-line: color-mix(in srgb, currentColor 12%, transparent); --bta-h-acc: var(--primary, #3d8bfd); }
+.bta-health { --bta-h-line: color-mix(in srgb, currentColor 12%, transparent); --bta-h-acc: var(--primary, #3d8bfd);
+  /* (the accent as text: 38% of the way to the text colour - darker on light themes, lighter on dark ones - so
+     it reads at 4.5:1; the theme's own blue was 3.7:1 on Modern UI light and about 3:1 on dark) */
+  --bta-h-acc-text: color-mix(in srgb, var(--bta-h-acc) 62%, currentColor); }
 .bta-hrows { margin-top: 10px; border-top: 1px solid var(--bta-h-line); }
 .bta-hrow { display: flex; align-items: center; gap: 10px; padding: 8px 2px; border-bottom: 1px solid var(--bta-h-line); min-height: 50px; }
 .bta-hrow-main { flex: 1; min-width: 0; overflow-wrap: anywhere; }
@@ -2343,7 +2346,7 @@ a.bta-fr-q-name:focus-visible b {
 .bta-hrow > .bta-hok { flex: none; max-width: 45%; text-align: right; }
 .bta-hrow-acts { display: flex; align-items: center; gap: 6px; flex: none; }
 .bta-hfix { min-height: 36px; padding: 6px 12px; border-radius: 10px; border: 1.5px solid var(--bta-h-acc); background: transparent;
-  color: var(--bta-h-acc); font-weight: 600; white-space: nowrap; }
+  color: var(--bta-h-acc-text, var(--bta-h-acc)); font-weight: 600; white-space: nowrap; }
 .bta-hfix:hover:not(:disabled) { background: color-mix(in srgb, var(--bta-h-acc) 12%, transparent); }
 .bta-hfix:disabled { opacity: 0.6; }
 .bta-health .bta-hmore { flex: none; }
@@ -2355,7 +2358,7 @@ a.bta-fr-q-name:focus-visible b {
 .bta-happly { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 10px; padding: 8px 10px; border-radius: 10px;
   background: color-mix(in srgb, var(--bta-h-acc) 12%, transparent); }
 .bta-happly.off { background: color-mix(in srgb, currentColor 6%, transparent); }
-.bta-hlink { border: 0; background: none; color: var(--bta-h-acc); padding: 4px 2px; font-weight: 600; }
+.bta-hlink { border: 0; background: none; color: var(--bta-h-acc-text, var(--bta-h-acc)); padding: 4px 2px; font-weight: 600; }
 .bta-hseg { display: inline-flex; flex-wrap: wrap; border: 1px solid var(--bta-h-line); border-radius: 10px; overflow: hidden; }
 .bta-hseg button { border: 0; background: transparent; color: inherit; padding: 6px 11px; min-height: 36px; opacity: 0.8; }
 .bta-hseg button.on { background: var(--bta-h-acc); color: #fff; opacity: 1; }
@@ -2523,3 +2526,16 @@ a.bta-fr-q-name:focus-visible b {
 @media (prefers-reduced-motion: reduce) { .bta-fr-moved { animation: none; } }
 .bta-fr-moved span { flex: 1; }
 .bta-fr-moved-x { border: 0; background: transparent; color: inherit; opacity: 0.7; font-size: 1.05em; min-width: 32px; min-height: 32px; }
+
+/* A fix's buttons inside a picture tile (Healthy tags' "what teaches it" / "what they're matched by", also on their own
+   page): stacked, as wide as the tile, the words wrapping - the row form (one line, "More" beside it) ran across the
+   next tiles on a phone */
+.bta-health-pic .bta-hrow-acts { display: flex; flex-direction: column; align-items: stretch; gap: 4px; width: 100%; min-width: 0; }
+.bta-health-pic .bta-hfix { width: 100%; min-width: 0; white-space: normal; line-height: 1.2; font-size: 0.8rem; padding: 6px 8px; min-height: 36px; }
+.bta-health-pic .bta-hmore { width: 100%; min-width: 0; }
+.bta-health-teach .bta-hmore .bta-rm-btn, .bta-health-pic .bta-hmore .bta-rm-btn { min-height: 36px; padding: 6px 10px; border-radius: 10px;
+  border-width: 1.5px; font-weight: 500; }
+.bta-health-pic .bta-hmore .bta-rm-btn { width: 100%; justify-content: center; font-size: 0.8rem; }
+.bta-health-pic .bta-hok { font-size: 0.78rem; line-height: 1.2; }
+/* (a tile's "More" menu is never wider than the screen; ReviewMenu moves it fully onto it) */
+.bta-health-pic .bta-hmore .bta-rm-panel { max-width: calc(100vw - 16px); }
