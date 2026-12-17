@@ -3211,11 +3211,23 @@ const plainClick = (e) => {
       return () => { document.removeEventListener("pointerdown", away); document.removeEventListener("keydown", key); };
     }, [open]);
     const close = () => setOpen(false);
+    // (a menu that opens under its button - not the sheet from the bottom - is moved back onto the screen when it
+    //  would stick out: "More" on a picture in the left column of a phone opened half off the left edge)
+    const panel = React.useRef(null);
+    React.useLayoutEffect(() => {
+      const el = panel.current;
+      if (!open || !el) return;
+      el.style.transform = "";
+      if (getComputedStyle(el).position === "fixed") return;
+      const r = el.getBoundingClientRect(), pad = 8;
+      const dx = r.left < pad ? pad - r.left : r.right > innerWidth - pad ? Math.max(pad - r.left, innerWidth - pad - r.right) : 0;
+      if (dx) el.style.transform = `translateX(${Math.round(dx)}px)`;
+    }, [open]);
     return h("div", { className: "bta-rm" + (className ? " " + className : ""), ref: box },
       h("button", { type: "button", className: "bta-rm-btn", "aria-haspopup": "menu", "aria-expanded": open, onClick: () => setOpen(!open) },
         label, h("span", { className: "bta-rm-caret", "aria-hidden": "true" }, "▾")),
       open && h("div", { className: "bta-rm-backdrop", onClick: close }),
-      open && h("div", { className: "dropdown-menu show bta-rm-panel", role: "menu" },
+      open && h("div", { className: "dropdown-menu show bta-rm-panel", role: "menu", ref: panel },
         title && h("div", { className: "bta-rm-title" }, title, h("button", { type: "button", className: "bta-rm-close", onClick: close }, "Done")),
         children(close)));
   }

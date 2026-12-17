@@ -4,6 +4,17 @@ Newest first. Versions are what Stash shows under Settings → Plugins. The add-
 (`btt_core.py`) with [Better Organizing Tools](../BetterTaggingTools), so some versions only bring
 that plugin's changes.
 
+## 1.13.1 (2026-12-17)
+
+- **Healthy tags → "what they're matched by" / "what teaches it":** on a phone, each picture's buttons ran across
+  the pictures next to it and "More" showed as a dark label in the corner. They're now stacked under the picture,
+  as wide as it, the words wrapping.
+- **"More" menus stay on the screen:** one opened under a picture in the left column hung half off the left edge;
+  every Review / Healthy tags menu that opens under its button now moves itself fully onto the screen.
+- **Healthy tags' blue buttons and links are easier to read:** the theme's blue on its own was 3.7:1 against
+  Modern UI's light background and about 3:1 on dark - under the 4.5:1 that text needs. Their text now leans a
+  little toward the page's text colour (darker on light themes, lighter on dark ones).
+
 ## 1.13.0 (2026-12-16)
 
 Built for big libraries, step 1: the scan records move into a database.
