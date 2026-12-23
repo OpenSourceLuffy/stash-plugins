@@ -2,6 +2,21 @@
 
 Newest first. Versions are what Stash shows under Settings → Plugins.
 
+## 0.59.4 (2026-12-23)
+
+- **More plugin pages on the phone tab bar:** pages that other plugins add as a button at the top right of Stash's
+  bar (RedTok, for one) now show up under More → Edit tab bar, so they can go on the tab bar too. Before, only
+  pages in Stash's main menu (like Binge) were offered. Stash's own buttons there (donate, statistics, help,
+  log out) aren't added.
+
+## 0.59.3 (2026-12-17)
+
+- **Other plugins can follow Modern UI's colours:** Modern UI now also gives its colours as Bootstrap's standard
+  variables (`--bs-body-bg`, `--bs-body-color`, `--bs-tertiary-bg`, `--bs-secondary-bg`, `--bs-border-color`,
+  `--bs-secondary-color`), in dark and light. Plugins that read them - Stash Curator, for one - now match Modern UI
+  instead of using their own palette (Curator was near-black in dark mode and stayed dark in light mode). Stash
+  itself doesn't use these, so nothing of Stash's changes.
+
 ## 0.59.2 (2026-11-27)
 
 - The update window (shown when one of your OpenSourceLuffy plugins has a new version) follows your

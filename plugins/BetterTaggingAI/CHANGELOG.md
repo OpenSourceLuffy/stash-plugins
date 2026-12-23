@@ -4,6 +4,14 @@ Newest first. Versions are what Stash shows under Settings → Plugins. The add-
 (`btt_core.py`) with [Better Organizing Tools](../BetterTaggingTools), so some versions only bring
 that plugin's changes.
 
+## 1.13.2 (2026-12-23)
+
+- **Fixed:** moving the scan records into the add-on's database stopped with "UnicodeEncodeError ... surrogates
+  not allowed" when a file name had a character Stash couldn't read properly (often a ü, ä or é in a file name
+  from an old Windows encoding). Those characters are now saved as "�", and the items still count as scanned,
+  so nothing is scanned again. Run the task "Data: move the scan records into the database now" once after
+  updating (or just use the add-on: it tries again by itself).
+
 ## 1.13.1 (2026-12-17)
 
 - **Healthy tags → "what they're matched by" / "what teaches it":** on a phone, each picture's buttons ran across

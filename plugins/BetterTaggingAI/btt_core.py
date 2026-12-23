@@ -6618,6 +6618,15 @@ def autotag_index(stash, plugin_dir):
     return index
 
 
+def clean_text(s):
+    """s without lone surrogates (e.g. "\\udcfc" from a file name in an old Windows encoding), which can't be saved
+    as UTF-8 (the database, JSON written as UTF-8): they become "\ufffd". Proper surrogate pairs become their
+    character."""
+    if not isinstance(s, str) or not any("\ud800" <= c <= "\udfff" for c in s):
+        return s
+    return s.encode("utf-16", "surrogatepass").decode("utf-16", "replace")
+
+
 def item_path(kind, item):
     """The item's file path (a gallery: its zip, else its folder)."""
     if kind == "gallery":
@@ -6626,7 +6635,7 @@ def item_path(kind, item):
     else:
         files = item.get("visual_files") if kind == "image" else item.get("files")
         path = ((files or [None])[0] or {}).get("path") or ""
-    return path.replace("\\", "/")
+    return clean_text(path.replace("\\", "/"))  # (cleaned as the records keep it: see clean_text)
 
 
 def autotag_path(kind, item):
@@ -8586,11 +8595,11 @@ def _store_put(db, table, items, bump=True):
     rows, gone = [], []
     for key, v in items:
         if v is None:
-            gone.append((key,))
+            gone.append((clean_text(key),))
         elif table == "looks":
-            rows.append((key, v.get("p"), base64.b64decode(v["e"]) if v.get("e") else None))
+            rows.append((clean_text(key), clean_text(v.get("p")), base64.b64decode(v["e"]) if v.get("e") else None))
         else:
-            rows.append((key, v.get("p"), json.dumps({k: x for k, x in v.items() if k != "p"}, separators=(",", ":"))))
+            rows.append((clean_text(key), clean_text(v.get("p")), json.dumps({k: x for k, x in v.items() if k != "p"}, separators=(",", ":"))))
     if rows:
         # (an update keeps its row's place, as a key kept its place in the JSON file: items are read back in that
         #  order, and look-alike searches break exact ties by it)

@@ -3342,10 +3342,21 @@
     function scanPages() {
       const pages = [{ key: "home", label: "Home", href: "/", svg: icon("home") }];
       const seen = new Set(["home", "settings"]);
-      document.querySelectorAll(".top-nav .navbar-collapse .navbar-nav .nav-link").forEach((item) => {
+      // Menu items, plus page links other plugins put in the buttons on the
+      // right of the top bar (e.g. RedTok). Stash's own buttons there
+      // (donate, stats, settings, help, log out) are marked .nav-utility,
+      // and its "New" button is skipped too.
+      const items = [...document.querySelectorAll(".top-nav .navbar-collapse .navbar-nav .nav-link")];
+      document.querySelectorAll(".top-nav .navbar-buttons a[href]").forEach((a) => {
+        if (a.closest(".nav-utility, .mui-tabbar, .mui-sheet")) return;
+        const href = a.getAttribute("href") || "";
+        if (!href.startsWith("/") || /\/new\/?$/.test(href)) return;
+        items.push(a);
+      });
+      items.forEach((item) => {
         const target = item.querySelector("a[href]") || (item.matches("a[href]") ? item : null) || item.querySelector("button, .btn");
         if (!target) return;
-        const label = (target.textContent || item.textContent || "").trim();
+        const label = (target.textContent || item.textContent || target.getAttribute("title") || "").trim();
         if (!label) return;
         const href = target.getAttribute("href") || null;
         const m = href && href.match(/^\/([a-z]+)\/?$/);
