@@ -18,6 +18,9 @@ that plugin's changes.
   out of extra words, or out of the reasoning when a server leaves the answer empty.
 - **Reading watermarks: "no text" in words counts as none.** A model that answers "The image does not contain any
   text..." instead of NONE (Gemma 4 12B does) no longer has that sentence searched for studio names.
+- **Face helper without a login service (Mac):** `sh face-helper/setup.sh --no-service` sets it up without the launchd
+  service (and removes one an earlier setup made); start it when you need it with `start.sh` in its folder, which
+  every setup now writes (Ctrl-C stops it).
 - *Setup: Ollama address* is now *Setup: AI server address*, and *Setup: AI model (in Ollama)* is *Setup: AI model*
   (the same settings: nothing to set again).
 

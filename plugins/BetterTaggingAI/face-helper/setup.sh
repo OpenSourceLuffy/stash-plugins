@@ -18,6 +18,9 @@
 #                Immich uses): when the small detector finds no face, it looks
 #                again - small, sideways, upside-down and half-hidden faces. Its
 #                weights are for NON-COMMERCIAL use only (InsightFace's licence)
+#   --no-service Mac: no login service (launchd) - start it yourself when you
+#                need it with: sh start.sh in the install folder (Ctrl-C stops
+#                it). Removes the service an earlier run set up
 set -e
 HERE="$(cd "$(dirname "$0")" && pwd)"
 DEST="${FACE_HELPER_DIR:-$HOME/Library/Application Support/face-helper}"
@@ -40,6 +43,7 @@ while [ $# -gt 0 ]; do
     --faces-second-look) SECOND=1; shift ;;
     --listen-all) LISTEN="--host 0.0.0.0"; shift ;;
     --gpu) GPU=1; shift ;;
+    --no-service) NOSERVICE=1; shift ;;
     *) echo "Unknown option: $1"; exit 1 ;;
   esac
 done
@@ -137,8 +141,27 @@ if [ -n "$SECOND" ] || [ -s "$DEST/models/$SCRFD" ]; then
   fi
 fi
 
-if [ "$(uname)" = "Darwin" ]; then
-  PLIST="$HOME/Library/LaunchAgents/face-helper.plist"
+# start.sh: start it by hand, in the foreground (Ctrl-C stops it); the same options as the service
+cat > "$DEST/start.sh" <<ST
+#!/bin/sh
+# Starts the face helper for Better Organizing AI Add-on in this window. Ctrl-C stops it.
+cd "\$(dirname "\$0")" && exec ./venv/bin/python face_helper.py ${LISTEN} "\$@"
+ST
+chmod +x "$DEST/start.sh"
+
+PLIST="$HOME/Library/LaunchAgents/face-helper.plist"
+if [ "$(uname)" = "Darwin" ] && [ -n "$NOSERVICE" ]; then
+  # (an earlier run's login service: stopped and removed, so only start.sh starts it)
+  if [ -f "$PLIST" ] || launchctl print "gui/$(id -u)/face-helper" >/dev/null 2>&1; then
+    launchctl bootout "gui/$(id -u)/face-helper" 2>/dev/null || true
+    rm -f "$PLIST"
+    echo "Removed the face helper's login service from an earlier setup."
+  fi
+  echo "Face helper installed in $DEST. It doesn't start by itself: when you need it, run"
+  echo "  sh \"$DEST/start.sh\""
+  echo "(in a Terminal window you keep open; Ctrl-C stops it)."
+  pgrep -f "$DEST/face_helper.py" >/dev/null 2>&1 && echo "One is running now with the old code: stop it (Ctrl-C) and start it again."
+elif [ "$(uname)" = "Darwin" ]; then
   cat > "$PLIST" <<PL
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -160,9 +183,9 @@ elif pgrep -f "$DEST/face_helper.py" >/dev/null 2>&1; then
   nohup "$DEST/venv/bin/python" "$DEST/face_helper.py" $LISTEN >>"$DEST/face-helper.log" 2>&1 &
   echo "Face helper updated in $DEST and restarted (log: $DEST/face-helper.log)."
 else
-  echo "Face helper installed in $DEST. Start it with: $DEST/venv/bin/python $DEST/face_helper.py${LISTEN:+ $LISTEN}"
+  echo "Face helper installed in $DEST. Start it with: sh \"$DEST/start.sh\""
 fi
 echo "Check it: curl http://127.0.0.1:11535/health"
 [ -n "$GPU" ] && echo "Graphics card: curl http://127.0.0.1:11535/gpu (why it is or isn't used - copy it into a forum post if you need help)"
 echo "The AI model for tags and titles runs in Ollama (https://ollama.com): ollama pull gemma3:4b"
-echo "  (Gemma 3: https://ollama.com/library/gemma3)"
+echo "  or in LM Studio (https://lmstudio.ai) - any vision model; set Setup: AI server address to it"

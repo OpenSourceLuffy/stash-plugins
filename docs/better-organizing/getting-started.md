@@ -64,10 +64,14 @@ A tiny program that turns pictures into "fingerprints" (lists of numbers). From 
 ```sh
 sh face-helper/setup.sh                 # install and start it (Mac, Linux)
 sh face-helper/setup.sh --listen-all    # the same, answering other computers too
+sh face-helper/setup.sh --no-service    # Mac: no login service - start it yourself when needed
 ```
 
 On Windows: `powershell -ExecutionPolicy Bypass -File .\setup.ps1` in the `face-helper` folder - see
 [Models, hardware and other computers](models-and-hardware.md#windows).
+
+With `--no-service` it doesn't start at login: run `sh ~/Library/Application\ Support/face-helper/start.sh` in a Terminal
+when you want it (Ctrl-C stops it). Options combine, e.g. `--listen-all --no-service`.
 
 Check it with `curl http://127.0.0.1:11535/health` - it answers `{"ok": true, ...}`. It listens only on your
 computer and sends nothing anywhere. Run the script again after updating the plugin.
