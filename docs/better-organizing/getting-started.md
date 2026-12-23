@@ -32,7 +32,7 @@ flowchart LR
 1. Install [Ollama](https://ollama.com): on a Mac `brew install ollama` then `brew services start ollama`; on
    Linux `curl -fsSL https://ollama.com/install.sh | sh`; on Windows, the installer from ollama.com.
 2. Download the model: `ollama pull gemma3:4b`. Check it with `curl http://localhost:11434/api/tags`.
-3. Set **Setup: Ollama address** if needed:
+3. Set **Setup: AI server address** if needed:
 
    | Stash runs… | Address |
    | --- | --- |
@@ -40,6 +40,21 @@ flowchart LR
    | installed directly | `http://localhost:11434` (found by itself from 1.7.1) |
    | in Docker on Linux | run the container with `network_mode: host`, then `http://127.0.0.1:11434` |
    | on another computer | see [Models, hardware and other computers](models-and-hardware.md#ollama-or-the-face-helper-on-another-computer) |
+
+#### Or LM Studio (any OpenAI-compatible server)
+
+Instead of Ollama you can use [LM Studio](https://lmstudio.ai), or another server with an OpenAI-compatible API
+(llama.cpp's `llama-server`, vLLM):
+
+1. In LM Studio, download a **vision** model (one marked as seeing pictures, e.g. Gemma 3 or Gemma 4) and load it.
+2. Start the server: Developer tab → *Start server* (or `lms server start`). If Stash runs in Docker or on another
+   computer, turn on **Serve on Local Network** in the server's settings and let its port through the firewall.
+3. Set **Setup: AI server address** to it, e.g. `http://192.168.1.20:1234`. On port 1234, or with an address ending in
+   `/v1`, it's recognised by itself; on any other port also set **Setup: AI server type** to `openai`.
+4. Leave **Setup: AI model** empty to use the vision model LM Studio has loaded, or set it to the model's id as
+   `lms ls` / the Developer tab shows it. With *Require API key* on, put the key in **Setup: AI server API key**.
+
+The setup page's checks, *List the installed models* and *Find Ollama* work for LM Studio too.
 
 ### The face helper
 

@@ -4,6 +4,23 @@ Newest first. Versions are what Stash shows under Settings → Plugins. The add-
 (`btt_core.py`) with [Better Organizing Tools](../BetterTaggingTools), so some versions only bring
 that plugin's changes.
 
+## 1.14.0 (2026-12-23)
+
+- **LM Studio, or any OpenAI-compatible server, instead of Ollama:** set *Setup: AI server address* to it (e.g.
+  `http://192.168.1.20:1234`). Port 1234, or an address ending in `/v1`, is recognised by itself; otherwise set the new
+  *Setup: AI server type* to `openai`. Pictures go as data URLs and the answer formats as JSON schemas, so tags, titles,
+  details, watermarks and performer details all work as they do with Ollama. Leave *Setup: AI model* empty to use the
+  vision model LM Studio has loaded. The new *Setup: AI server API key* is for a server that asks for one.
+- **The setup page checks LM Studio too:** whether it answers, whether the model is there, can see pictures and is
+  loaded; *List the installed models* and *Find Ollama* (which tries LM Studio's port) work for it.
+- **Thinking models (Gemma 4, Qwen 3) work:** requests ask for thinking off (`enable_thinking: false`), Gemma 4's empty
+  `<|channel>thought...<channel|>` block and `<think>` blocks are dropped from answers, and a JSON answer is picked
+  out of extra words, or out of the reasoning when a server leaves the answer empty.
+- **Reading watermarks: "no text" in words counts as none.** A model that answers "The image does not contain any
+  text..." instead of NONE (Gemma 4 12B does) no longer has that sentence searched for studio names.
+- *Setup: Ollama address* is now *Setup: AI server address*, and *Setup: AI model (in Ollama)* is *Setup: AI model*
+  (the same settings: nothing to set again).
+
 ## 1.13.1 (2026-12-17)
 
 - **Healthy tags → "what they're matched by" / "what teaches it":** on a phone, each picture's buttons ran across

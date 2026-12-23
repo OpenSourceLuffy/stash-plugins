@@ -9,7 +9,7 @@ graphics card needed (about 5 seconds a picture on an Apple M4).
 
 | Job | Model | Size | Comes with the plugin? | Can you switch it? |
 | --- | --- | --- | --- | --- |
-| Tags, titles, details, watermarks, hair and eye colour | **Gemma 3 4B** (Google), in Ollama | 3.3 GB | no - `ollama pull gemma3:4b` | yes: *Setup: AI model (in Ollama)*, any Ollama model that sees pictures (only gemma3:4b is tested) |
+| Tags, titles, details, watermarks, hair and eye colour | **Gemma 3 4B** (Google), in Ollama | 3.3 GB | no - `ollama pull gemma3:4b` | yes: *Setup: AI model*, any vision model in Ollama or LM Studio (only gemma3:4b is tested) |
 | Finding faces | **YuNet** (OpenCV) | 0.2 MB | yes | no |
 | Finding faces YuNet missed (optional) | **SCRFD** (InsightFace, as Immich uses) - `setup.sh --faces-second-look` | 17 MB | yes | no |
 | Telling faces apart | **SFace** (OpenCV) | 39 MB | yes | no |
@@ -57,8 +57,11 @@ flowchart LR
     :EnvironmentVariables:OLLAMA_HOST string 0.0.0.0" <plist>`), then reload it with `launchctl`.
   - Linux: `sudo systemctl edit ollama`, add `[Service]` / `Environment="OLLAMA_HOST=0.0.0.0"`, restart.
 - **Face helper:** `sh face-helper/setup.sh --listen-all` (Windows: `.\setup.ps1 -ListenAll`).
-- Let ports **11434** and **11535** through that computer's firewall, then set *Setup: Ollama address* and *Setup:
+- Let ports **11434** and **11535** through that computer's firewall, then set *Setup: AI server address* and *Setup:
   face helper address* to `http://<its IP>:11434` / `:11535`.
+- **LM Studio instead of Ollama:** turn on *Serve on Local Network* in its server settings, let its port (1234 by
+  default) through the firewall, and set *Setup: AI server address* to `http://<its IP>:1234` - see
+  [Or LM Studio](getting-started.md#or-lm-studio-any-openai-compatible-server).
 
 Neither has a password, so only do this on a home network you trust (or over a VPN like Tailscale).
 

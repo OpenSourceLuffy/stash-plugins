@@ -1543,7 +1543,7 @@
   // elements aren't moved) under headings; the night time and job lists are
   // set on the jobs page, so they're replaced by a link to it.
   const SETTING_SECTIONS = [
-    ["Setup", ["aiOllamaUrl", "aiModel", "faceHelperUrl", "welcomeOff"]],
+    ["Setup", ["aiOllamaUrl", "aiApi", "aiApiKey", "aiModel", "faceHelperUrl", "welcomeOff"]],
     ["Top bar", ["hideNavReview", "hideNavSearch"]],
     ["New items", ["aiAuto", "aiNewAll", "aiTitleKinds", "aiNewDetails", "aiNewPhotoStudios", "aiNightly"]],
     ["Tags", ["aiTagKinds", "aiTagCount", "aiMaxTags", "aiSkipTagged", "aiIncludeOrganized", "aiNoAutoTag", "aiLookSuggest", "aiLookAim", "tagSkipTags", "tagChildNoTeach", "tagNoContext", "aiPickSupport", "tagWeightLook", "tagWeightPerformer", "tagWeightGallery", "tagWeightTogether", "tagWeightStudio", "tagContextLookMin", "tagParentOnly", "tagStrict", "tagNeedsPerformer", "tagNeedsGallery", "tagNeedsContext", "tagNeedsContextFrom", "reviewTagOrder", "reviewBatchMax", "tagSynonyms"]],
@@ -4447,9 +4447,9 @@ const plainClick = (e) => {
   // ---- Setup & troubleshooting page (/ai-setup) ----------------------------
   const SETUP_PAGE = "/ai-setup";
   const COMMON = [
-    ["\"Can't reach Ollama\"", "Ollama isn't running, or Stash can't see it. On a Mac: brew services start ollama (or open the Ollama app); on Windows: start Ollama from the Start menu (it sits by the clock). Stash in Docker Desktop reaches it at http://host.docker.internal:11434; Stash installed directly at http://localhost:11434; Stash in Docker on Linux needs network_mode: host and http://127.0.0.1:11434. Set it under Setup: Ollama address."],
-    ["Ollama or the face helper is on another computer (no SSH tunnel needed)", "By default each only answers the computer it runs on. On that computer, make Ollama listen on the network: Windows: setx OLLAMA_HOST 0.0.0.0, then quit Ollama by the clock and open it again; Mac app: launchctl setenv OLLAMA_HOST 0.0.0.0, then quit and reopen Ollama; Linux: sudo systemctl edit ollama, add [Service] and Environment=\"OLLAMA_HOST=0.0.0.0\", then sudo systemctl restart ollama. For the face helper run setup again with --listen-all (Windows: setup.ps1 -ListenAll). Let ports 11434 and 11535 through its firewall, then set Setup: Ollama address to http://<its IP>:11434 and the face helper address to http://<its IP>:11535. Neither has a password: only on a home network you trust (or a VPN like Tailscale)."],
-    ["\"Ollama doesn't have the model\"", "On the computer running Ollama: ollama pull gemma3:4b (about 3.3 GB). If you set Setup: AI model (in Ollama) to something else, pull that one, and make sure it can see pictures."],
+    ["\"Can't reach Ollama\"", "Ollama isn't running, or Stash can't see it. On a Mac: brew services start ollama (or open the Ollama app); on Windows: start Ollama from the Start menu (it sits by the clock). Stash in Docker Desktop reaches it at http://host.docker.internal:11434; Stash installed directly at http://localhost:11434; Stash in Docker on Linux needs network_mode: host and http://127.0.0.1:11434. Set it under Setup: AI server address."],
+    ["Ollama or the face helper is on another computer (no SSH tunnel needed)", "By default each only answers the computer it runs on. On that computer, make Ollama listen on the network: Windows: setx OLLAMA_HOST 0.0.0.0, then quit Ollama by the clock and open it again; Mac app: launchctl setenv OLLAMA_HOST 0.0.0.0, then quit and reopen Ollama; Linux: sudo systemctl edit ollama, add [Service] and Environment=\"OLLAMA_HOST=0.0.0.0\", then sudo systemctl restart ollama. For the face helper run setup again with --listen-all (Windows: setup.ps1 -ListenAll). Let ports 11434 and 11535 through its firewall, then set Setup: AI server address to http://<its IP>:11434 and the face helper address to http://<its IP>:11535. Neither has a password: only on a home network you trust (or a VPN like Tailscale)."],
+    ["\"Ollama doesn't have the model\"", "On the computer running Ollama: ollama pull gemma3:4b (about 3.3 GB). If you set Setup: AI model to something else, pull that one, and make sure it can see pictures."],
     ["\"Can't reach the face helper\" / faces and look-alikes do nothing", "Install it: from the add-on's folder run sh face-helper/setup.sh (on Windows, in PowerShell: powershell -ExecutionPolicy Bypass -File face-helper\\setup.ps1, with -ListenAll when Stash runs in Docker Desktop). It starts at login; check it with curl http://127.0.0.1:11535/health. Keep it out of Documents, Desktop and Downloads on a Mac (programs started at login can't read those)."],
     ["setup.sh / setup.ps1 fails installing onnxruntime", "Your newest Python is too new for ONNX Runtime. Install an older one (brew install python@3.13) and run PYTHON=python3.13 sh face-helper/setup.sh. On Windows: winget install Python.Python.3.12, then .\\setup.ps1 -Python \"py -3.12\"."],
     ["\"The face helper is too old\"", "A newer add-on needs a newer helper: run sh face-helper/setup.sh again (on Windows, face-helper\\setup.ps1). It updates in place and keeps nothing you'd lose."],
@@ -4500,12 +4500,12 @@ const plainClick = (e) => {
         h("span", { className: "bta-setup-icon" }, t.ok ? "✓" : "✕"),
         h("div", null,
           h("div", { className: "bta-setup-title" }, t.url, t.current ? "  (your setting)" : ""),
-          h("div", { className: "bta-setup-detail" }, t.ok ? `Ollama ${t.version || ""} answers here · ${t.models.length} model(s): ${t.models.join(", ") || "none"}` : t.error),
+          h("div", { className: "bta-setup-detail" }, t.ok ? `${t.server || "Ollama"} ${t.version || ""} answers here · ${t.models.length} model(s): ${t.models.join(", ") || "none"}` : t.error),
           t.ok && !t.current && h("div", { className: "bta-setup-do" },
             h("button", { type: "button", className: "btn btn-sm btn-primary", disabled: saved === t.url, onClick: () => use(t.url) },
               saved === t.url ? "✓ Saved" : "Use this address"))))),
-      !ok.length && row("fail", "Ollama didn't answer at any of these", "", r.advice),
-      ok.length > 0 && !ok.some((t) => t.current) && row("warn", "Your setting is the one that doesn't work", `Setup: Ollama address is ${r.setting}.`, "Press \"Use this address\" on one that answers."));
+      !ok.length && row("fail", `${r.ai_api === "openai" ? "The AI server" : "Ollama"} didn't answer at any of these`, "", r.advice),
+      ok.length > 0 && !ok.some((t) => t.current) && row("warn", "Your setting is the one that doesn't work", `Setup: AI server address is ${r.setting}.`, "Press \"Use this address\" on one that answers."));
   }
 
   function FaqItem({ q, a }) {
@@ -4544,10 +4544,10 @@ const plainClick = (e) => {
       else if (out.state === "models") res = h(React.Fragment, null,
         out.models.length ? out.models.map((m) => h(React.Fragment, { key: m.name },
           row(m.vision === false ? "warn" : m.chosen ? "ok" : "info", m.name + (m.chosen ? "  (the one in use)" : ""),
-            `${m.size_gb} GB · ${m.vision === false ? "text only - can't see pictures" : m.vision ? "can see pictures" : "couldn't tell if it sees pictures"}`)))
-          : row("fail", "No models installed", `Ollama at ${out.url} has none.`, `Run: ollama pull ${out.setting}`),
-        !out.models.some((m) => m.chosen) && row("fail", `Setup: AI model (in Ollama) is "${out.setting}"`, "That one isn't installed.",
-          `Run ollama pull ${out.setting}, or set Setup: AI model (in Ollama) to one of the models above that can see pictures.`));
+            `${m.size_gb != null ? m.size_gb + " GB · " : ""}${m.vision === false ? "text only - can't see pictures" : m.vision ? "can see pictures" : "couldn't tell if it sees pictures"}`)))
+          : row("fail", "No models installed", `${out.ai_api === "openai" ? "The AI server" : "Ollama"} at ${out.url} has none.`, out.get_hint || `Run: ollama pull ${out.setting}`),
+        !out.models.some((m) => m.chosen) && row("fail", `Setup: AI model is "${out.setting}"`, "That one isn't installed.",
+          `${out.get_hint || "Run ollama pull " + out.setting}, or set Setup: AI model to one of the models above that can see pictures.`));
       else if (out.state === "files") res = h(React.Fragment, null,
         out.roots.map((r) => h(React.Fragment, { key: r.root },
           row(r.ok === r.checked ? "ok" : r.ok ? "warn" : "fail", r.root, `${r.ok} of ${r.checked} files checked could be opened.`,
@@ -4952,7 +4952,7 @@ const plainClick = (e) => {
         ["Install Ollama from ollama.com (" + (win ? "the Windows installer; it starts by itself and sits by the clock" : "on a Mac: brew install ollama, then start it with brew services start ollama") +
           "), then get the model (about 3.3 GB)" + (win ? " - in PowerShell:" : ":"), `ollama pull ${c.model || "gemma3:4b"}`],
         [`The add-on looks for it at ${c.ollama_url || "http://localhost:11434"}.` + (docker ? " Stash in Docker Desktop: http://host.docker.internal:11434; in Docker on Linux use network_mode: host and http://127.0.0.1:11434." : "") +
-          " Change it under Setup: Ollama address.", null],
+          " Change it under Setup: AI server address.", null],
       ],
       tips: [tip("\"Can't reach Ollama"), tip("\"Ollama doesn't have")] });
     if (!c.auto_seek) steps.push({ k: "autoseek", img: "setup-scan.jpg", caption: "Settings → Tasks → Markers & positions.", title: "Get the video model (for AI markers)", done: (x) => x.auto_seek, optional: true,

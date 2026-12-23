@@ -1,6 +1,6 @@
 name: Better Organizing AI Add-on (local AI)
 description: Local AI for Stash - nothing leaves your computer. Tags scenes and images from your own tag list (checked against the items you've already tagged that look most alike), writes titles, recognises performers' faces, finds a scene's studio from the account in its watermark, adds body tags and hair / eye colour, and tidies up studios and galleries. A Review page to accept or undo suggestions with a swipe, "Ask AI" buttons while editing, and tasks for the whole library or new items. Runs on Ollama and a small local helper, on a Mac or any ordinary computer, with no NVIDIA graphics card or online service needed. An add-on for Better Organizing Tools that also works on its own.
-version: "1.13.1"
+version: "1.14.0"
 url: https://github.com/OpenSourceLuffy/stash-plugins/tree/main/plugins/BetterTaggingAI
 exec:
   - python
@@ -318,12 +318,20 @@ tasks:
 settings:
   # --- Setup ---
   aiOllamaUrl:
-    displayName: "Setup: Ollama address"
-    description: "Where Ollama runs. Empty: found by itself (host.docker.internal:11434 with Stash in Docker, else 127.0.0.1:11434)."
+    displayName: "Setup: AI server address"
+    description: "Where Ollama, or an OpenAI-compatible server such as LM Studio, runs. Empty: found by itself (Ollama: host.docker.internal:11434 with Stash in Docker, else 127.0.0.1:11434; LM Studio: port 1234). LM Studio on another computer: e.g. http://192.168.1.20:1234."
+    type: STRING
+  aiApi:
+    displayName: "Setup: AI server type"
+    description: "ollama, or openai for an OpenAI-compatible server (LM Studio, llama.cpp, vLLM). Empty: guessed from the address - port 1234 or an address ending in /v1 is openai, anything else Ollama."
+    type: STRING
+  aiApiKey:
+    displayName: "Setup: AI server API key"
+    description: "Only for an OpenAI-compatible server that asks for one (LM Studio with \"Require API key\" on). Sent as a Bearer token."
     type: STRING
   aiModel:
-    displayName: "Setup: AI model (in Ollama)"
-    description: "An Ollama vision model. Default gemma3:4b (about 5 s a picture on an Apple M4); bigger ones are slower."
+    displayName: "Setup: AI model"
+    description: "A vision model. Ollama: its name, default gemma3:4b (about 5 s a picture on an Apple M4). LM Studio: its id as LM Studio lists it (e.g. google/gemma-3-4b); empty uses the vision model loaded in LM Studio. Bigger ones are slower."
     type: STRING
   faceHelperUrl:
     displayName: "Setup: face helper address"

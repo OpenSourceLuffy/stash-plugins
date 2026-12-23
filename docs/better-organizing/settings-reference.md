@@ -72,8 +72,10 @@ Kept by the add-on's own pages (e.g. the nightly jobs page) - easier to change t
 
 | Setting | Kind | What it does |
 | --- | --- | --- |
-| **Setup: Ollama address** | text | Where Ollama runs. Empty: found by itself (host.docker.internal:11434 with Stash in Docker, else 127.0.0.1:11434). |
-| **Setup: AI model (in Ollama)** | text | An Ollama vision model. Default gemma3:4b (about 5 s a picture on an Apple M4); bigger ones are slower. |
+| **Setup: AI server address** | text | Where Ollama, or an OpenAI-compatible server such as LM Studio, runs. Empty: found by itself (Ollama: host.docker.internal:11434 with Stash in Docker, else 127.0.0.1:11434; LM Studio: port 1234). |
+| **Setup: AI server type** | text | `ollama`, or `openai` for an OpenAI-compatible server (LM Studio, llama.cpp, vLLM). Empty: guessed from the address (port 1234 or an address ending in `/v1` is `openai`). |
+| **Setup: AI server API key** | text | Only for an OpenAI-compatible server that asks for one (LM Studio with "Require API key" on). |
+| **Setup: AI model** | text | A vision model. Ollama: its name, default gemma3:4b (about 5 s a picture on an Apple M4). LM Studio: its id as LM Studio lists it; empty uses the vision model loaded in LM Studio. |
 | **Setup: face helper address** | text | Where the face helper runs. Empty: found by itself (host.docker.internal:11535 with Stash in Docker, else 127.0.0.1:11535). |
 | **Setup: hide the welcome and tour** | on / off | Hide the welcome and tour. The tour is also on the setup page. |
 
