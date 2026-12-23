@@ -66,7 +66,7 @@ A cleaner, app-like look for Stash, built to feel good on a phone as well as a c
   **Edit**).
 
 **Phones**
-- App-style tab bar at the bottom of the screen. Pick and reorder its tabs from **More → Edit tab bar**. Pages added by other plugins (e.g. stash-tv) can go on it too.
+- App-style tab bar at the bottom of the screen. Pick and reorder its tabs from **More → Edit tab bar**. Pages added by other plugins can go on it too, whether they sit in the main menu (e.g. stash-tv, Binge) or as a button at the top right (e.g. RedTok).
 - Press and hold a card to select it, then tap others to select several for bulk editing. Or keep
   your finger down after the hold and slide it over more cards to select them all in one go (sliding
   back unselects them again; near the top or bottom of the screen the page scrolls along). Starting

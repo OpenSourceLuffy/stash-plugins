@@ -2,6 +2,13 @@
 
 Newest first. Versions are what Stash shows under Settings → Plugins.
 
+## 0.59.4 (2026-12-23)
+
+- **More plugin pages on the phone tab bar:** pages that other plugins add as a button at the top right of Stash's
+  bar (RedTok, for one) now show up under More → Edit tab bar, so they can go on the tab bar too. Before, only
+  pages in Stash's main menu (like Binge) were offered. Stash's own buttons there (donate, statistics, help,
+  log out) aren't added.
+
 ## 0.59.3 (2026-12-17)
 
 - **Other plugins can follow Modern UI's colours:** Modern UI now also gives its colours as Bootstrap's standard

@@ -5,6 +5,11 @@ Newest first. Versions are what Stash shows under Settings → Plugins. Better O
 only bring the other plugin's changes.
 
 
+## 2.7.1 (2026-12-23)
+
+- Shared code update with the AI add-on 1.13.2 (a fix for file names with unreadable characters). Nothing
+  changes in this plugin.
+
 ## 2.7.0 (2026-12-16)
 
 - Shares the AI add-on's 1.13 code: the scan records it reads (picture fingerprints, found faces) are in the AI
