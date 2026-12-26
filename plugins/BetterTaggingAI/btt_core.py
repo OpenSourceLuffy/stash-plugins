@@ -9106,10 +9106,10 @@ def rejected_tags(item_tags, machine):
 _ANCESTORS = None
 
 
-def tag_ancestors(stash):
+def tag_ancestors(stash, refresh=False):
     """{tag id: set of all its parent tags, up the tree} (once per run)."""
     global _ANCESTORS
-    if _ANCESTORS is None:
+    if refresh or _ANCESTORS is None:
         tags = stash.call("{ findTags(filter: {per_page: -1}) { tags { id parents { id } } } }")["findTags"]["tags"]
         par = {t["id"]: [p["id"] for p in t.get("parents") or []] for t in tags}
         out = {}
@@ -14063,8 +14063,16 @@ def run_semantic_review(stash, plugin_dir, tag=None, limit=40, skip=()):
     live, excluded = tag_lookup(stash, cfg, plugin_dir)
     semantic_blacklist = {x.strip().casefold() for x in cfg.get("text_semantics_tag_blacklist", []) if x.strip()}
     have = all_item_tags(stash)
-    rejected = text_semantics.rejected_pairs(plugin_dir)
     tag_ancestors(stash)
+    try:
+        refresh = text_semantics.refresh_live_corpus(stash, cfg, plugin_dir, have, excluded)
+    except Exception as exc:
+        log("warning", f"Text Semantics could not refresh changed tags: {exc}")
+        return {"items": [], "total": 0, "groups": [],
+                "note": "Text Semantics could not refresh changed tags. Run Text Semantics evaluation and try again."}
+    if refresh.get("needs_evaluation"):
+        return {"items": [], "total": 0, "groups": [], "note": refresh.get("note")}
+    rejected = text_semantics.rejected_pairs(plugin_dir)
     skip = set(skip or ())
     want = str(tag) if tag else None
     rows = []
@@ -14099,7 +14107,8 @@ def run_semantic_review(stash, plugin_dir, tag=None, limit=40, skip=()):
         out.append({**item, "title": image.get("title") or (files[0] or {}).get("basename") or "",
                     "picture": re.sub(r"^https?://[^/]+", "", link),
                     "tags": len(image.get("tags") or [])})
-    return {"items": out, "total": total, "groups": groups}
+    return {"items": out, "total": total, "groups": groups,
+            **({"note": refresh["note"]} if refresh.get("updated") else {})}
 
 
 # --- new performers: the same unknown face in several items --------------
