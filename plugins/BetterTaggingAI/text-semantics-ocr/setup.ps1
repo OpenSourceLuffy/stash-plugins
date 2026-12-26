@@ -34,7 +34,7 @@ New-Item -ItemType Directory -Force -Path $Dest | Out-Null
 if (-not (Test-Path $VenvPy)) { & $PyExe @PyArgs -m venv $Venv; if ($LASTEXITCODE) { throw "Could not create the OCR virtual environment." } }
 Write-Host "Installing RapidOCR and its ONNX Runtime in $Venv ..."
 & $VenvPy -m pip install -q --disable-pip-version-check --upgrade pip
-& $VenvPy -m pip install -q --disable-pip-version-check "rapidocr>=3.10,<4" onnxruntime
+& $VenvPy -m pip install -q --disable-pip-version-check -r (Join-Path $Here "requirements.txt")
 if ($LASTEXITCODE) { throw "RapidOCR installation failed. Try Python 3.12 with: .\setup.ps1 -Python 'py -3.12'" }
 Copy-Item -Force (Join-Path $Here "text_ocr_helper.py") (Join-Path $Dest "text_ocr_helper.py")
 $HostName = "127.0.0.1"; if ($ListenAll) { $HostName = "0.0.0.0" }

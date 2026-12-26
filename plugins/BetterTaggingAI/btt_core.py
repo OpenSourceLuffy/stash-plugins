@@ -561,7 +561,6 @@ def settings(stash, plugin_dir=None):
         "ai": ai_settings(ai_raw),
         "embedding_model": (text_settings.get("embedding_model") or "embeddinggemma-2:270m").strip(),
         "sound_alike_top_k": num("sound_alike_top_k", 20, 1),
-        "tag_matching_language": (text_settings.get("tag_matching_language") if "tag_matching_language" in text_settings else "en"),
         "overwrite_captions": bool(text_settings.get("overwrite_captions")),
         "text_semantics_max_dimension": min(8192, num("text_semantics_max_dimension", 512, 256)),
         "text_semantics_min_characters": num("text_semantics_min_characters", 30, 1),
@@ -4388,6 +4387,7 @@ def run_tag_find(stash, plugin_dir, tag_id, kinds=("scene", "image"), limit=30, 
     kinds = set(kinds or ("scene", "image"))
     item_tags = all_item_tags(stash)
     data = LookCache(plugin_dir).data
+    text_heavy = text_heavy_image_ids(stash, plugin_dir)
     has = {k for k, ts in item_tags.items() if tid in ts}
     if cfg["ai"].get("child_teach", True):  # (a child tag's pictures are this tag's too)
         tag_ancestors(stash)
@@ -4400,7 +4400,7 @@ def run_tag_find(stash, plugin_dir, tag_id, kinds=("scene", "image"), limit=30, 
     reviewed = organized_keys(stash)
     # examples: yours (the add-on's guesses only once the item is organized)
     skipped = tag_skip_keys(stash, cfg)  # ("Tags: skip items with these tags": not examples, not suggested)
-    pos = [k for k in has if (data.get(k) or {}).get("e") and k not in skipped
+    pos = [k for k in has if (data.get(k) or {}).get("e") and k not in skipped and k not in text_heavy
            and (k in reviewed or tid not in (machine.get(k) or []) or tid not in item_tags.get(k, ()))]
     try:
         with open(os.path.join(plugin_dir, "tag_review_not.json")) as f:
@@ -4408,7 +4408,7 @@ def run_tag_find(stash, plugin_dir, tag_id, kinds=("scene", "image"), limit=30, 
     except (OSError, ValueError):
         nos = set()
     gone = {k for k, ts in ((_removed_file(TAG_WATCH) or {}).get("gone") or {}).items() if tid in ts}
-    neg = [k for k in nos | gone if (data.get(k) or {}).get("e")]
+    neg = [k for k in nos | gone if (data.get(k) or {}).get("e") and k not in text_heavy]
     queries, roles = [], []
     if pos:
         vecs = [_ints(data[k]["e"]) for k in pos]
@@ -4611,7 +4611,8 @@ def _health_base(stash, plugin_dir):
         machine = {}
     reviewed = organized_keys(stash)
     skip = tag_skip_keys(stash, cfg)
-    looks = {k for k, e in LookCache(plugin_dir).data.items() if (e or {}).get("e")}
+    text_heavy = text_heavy_image_ids(stash, plugin_dir)
+    looks = {k for k, e in LookCache(plugin_dir).data.items() if (e or {}).get("e") and k not in text_heavy}
     tag_ancestors(stash)
     # what the look-alikes learn from: fingerprinted, not skipped, your own tags
     # (the add-on's count only on organized items)
@@ -5836,7 +5837,9 @@ class TypicalPictures:
         def unit(v):
             n = math.sqrt(sum(x * x for x in v)) or 1.0
             return [x / n for x in v]
-        raw = {k: unit(_ints(e["e"])) for k, e in LookCache(plugin_dir).data.items() if e.get("e")}
+        text_heavy = text_heavy_image_ids(stash, plugin_dir)
+        raw = {k: unit(_ints(e["e"])) for k, e in LookCache(plugin_dir).data.items()
+               if e.get("e") and k not in text_heavy}
         # Take away the library's average look (photos and scenes apart):
         # otherwise the most "average" pictures win for every tag they're
         # on, rather than the ones that show what's special about the tag
@@ -9326,6 +9329,47 @@ def need_context_ok(stash, cfg, kind, item_id, tag_ids):
     return [t for t in tag_ids if ok(t)]
 
 
+_TEXT_HEAVY_IMAGE_CACHE = {}
+
+
+def text_heavy_caption_limit(stash, plugin_dir):
+    """Caption length above which an image is left out of visual tag learning."""
+    raw = plugin_settings(stash, plugin_dir, AI_ID)
+    value = raw.get("visual_text_heavy_caption_chars")
+    try:
+        return max(0, int(140 if value is None or str(value).strip() == "" else value))
+    except (TypeError, ValueError):
+        return 140
+
+
+def text_heavy_image_ids(stash, plugin_dir):
+    """Image keys whose original caption is longer than the visual-learning gate."""
+    threshold = text_heavy_caption_limit(stash, plugin_dir)
+    if threshold <= 0:
+        return set()
+    cache_key = (getattr(stash, "url", id(stash)), threshold)
+    cached = _TEXT_HEAVY_IMAGE_CACHE.get(cache_key)
+    if cached and time.monotonic() - cached[0] < 60:
+        return set(cached[1])
+    found = set()
+    for image in iter_items(stash, "image", fields="custom_fields"):
+        fields = image.get("custom_fields") or {}
+        if isinstance(fields, list):
+            fields = {x.get("name"): x.get("value") for x in fields if isinstance(x, dict)}
+        caption = fields.get("caption") or ""
+        if sum(1 for char in str(caption) if not char.isspace()) > threshold:
+            found.add("image:" + str(image["id"]))
+    _TEXT_HEAVY_IMAGE_CACHE.clear()
+    _TEXT_HEAVY_IMAGE_CACHE[cache_key] = (time.monotonic(), found)
+    return set(found)
+
+
+def look_review_sig(stash, plugin_dir):
+    """Inputs that change visual Review suggestions, including the text-heavy gate."""
+    return scans_sig(plugin_dir, "look_items.json") + [["visual_text_heavy_caption_chars",
+                                                         text_heavy_caption_limit(stash, plugin_dir)]]
+
+
 class LookIndex:
     """Everything needed to guess tags from look-alikes, loaded once per run."""
 
@@ -9353,8 +9397,13 @@ class LookIndex:
         child_teach = cfg["ai"].get("child_teach", True)
         tag_ancestors(stash)  # (implied_tags below, and look_picks)
         self.rows = []  # (key, fingerprint, tags you gave it)
+        text_heavy = text_heavy_image_ids(stash, plugin_dir)
+        self.text_heavy_excluded = 0
         for key, ent in self.cache.data.items():
             if key in self.skip:
+                continue
+            if key in text_heavy:
+                self.text_heavy_excluded += int(bool(tags.get(key) and ent.get("e")))
                 continue
             t = tags.get(key)
             if t and ent.get("e"):
@@ -9363,6 +9412,10 @@ class LookIndex:
                     t = (t | implied_tags(t)) - set(excluded)
                 if t:
                     self.rows.append((key, _ints(ent["e"]), frozenset(t)))
+        if self.text_heavy_excluded:
+            log("info", f"Left {self.text_heavy_excluded} text-heavy image(s) out of visual look-alike learning "
+                f"(caption length over {text_heavy_caption_limit(stash, plugin_dir)} non-whitespace characters). "
+                "They remain eligible for text-semantic matching and can still receive visual suggestions.")
         self.item_tags = tags
         self.why = {}
         self.ctx = None
@@ -13601,7 +13654,7 @@ def tag_review_job_main(plugin_dir):
     try:
         cfg = settings(stash, plugin_dir)
         _, excluded = tag_lookup(stash, cfg, plugin_dir)
-        sig = scans_sig(plugin_dir, "look_items.json")
+        sig = look_review_sig(stash, plugin_dir)
         found, names, n = _tag_review_compute(stash, cfg, plugin_dir, excluded, progress_cb)
         _tag_review_save(plugin_dir, found, names, n, sig, time.time() - started, cfg["ai"]["tag_skip_tags"])
         note(progress=1.0, pid=0, error=None, done=time.time())
@@ -13626,7 +13679,7 @@ def _tag_review_candidates(stash, cfg, plugin_dir, excluded, fresh=False):
         saved = None
     if saved is not None and saved.get("skip", []) != sorted(cfg["ai"]["tag_skip_tags"]):
         saved = None  # ("Tags: skip items with these tags" changed: they're worked out again)
-    sig = scans_sig(plugin_dir, "look_items.json")
+    sig = look_review_sig(stash, plugin_dir)
     if saved and not fresh:
         if time.time() - saved.get("at", 0) < TAG_REVIEW_CACHE_SECONDS or (saved.get("big") and saved.get("sig") == sig):
             return saved["found"], saved["names"]
@@ -13668,7 +13721,7 @@ RARE_MIN_LIKE = 0.75   # likeness to the tag's pictures needed to be suggested
 def _rare_candidates(stash, cfg, plugin_dir, excluded, fresh=False):
     """[[key, tag id, likeness, examples]] for tags with RARE_MAX or fewer examples (kept 15 minutes)."""
     path = os.path.join(plugin_dir, "tag_rare_cache.json")
-    sig = scans_sig(plugin_dir, "look_items.json")
+    sig = look_review_sig(stash, plugin_dir)
     saved = None
     with contextlib.suppress(OSError, ValueError):
         with open(path) as f:
@@ -13861,25 +13914,6 @@ def run_tag_review(stash, plugin_dir, tag=None, limit=40, skip=(), fresh=False, 
         del near_only[:1]
         picks += pose_only[:1]
         del pose_only[:1]
-    # Caption-based semantic suggestions are persisted separately from the
-    # existing look-alike state and only merged into this on-demand Review view.
-    semantic_evidence = {}
-    if PLUGIN_ID == AI_ID:
-        with contextlib.suppress(Exception):
-            import text_semantics
-            for iid, tid, tier, rationale, lang, model, digest, embedding_model, cosine in text_semantics.suggestions(plugin_dir):
-                key, tid = "image:" + str(iid), str(tid)
-                if (want and tid != want) or tid not in live or tid in excluded or tid in have.get(key, ()) \
-                        or tid in nots.get(key, ()) or f"{key}:{tid}" in skip \
-                        or tid in implied_tags(have.get(key, ())) \
-                        or tid in {str(x) for x in removed_tags("image", iid, have.get(key, ()))}:
-                    continue
-                look_score = next((round(p[0] * 100) for p in picks if p[2] == key and str(p[3]) == tid and (key, tid) in ctx_of), None)
-                semantic_evidence[(key, tid)] = {"sound_alike_tier": tier, "rationale": rationale,
-                    "semantic_language": lang, "semantic_model": model, "semantic_embedding_model": embedding_model,
-                    "semantic_digest": digest, "sound_alike_cosine": cosine, "look_alike_score": look_score}
-                if not any(p[2] == key and str(p[3]) == tid for p in picks):
-                    picks.append((0.0, 0, key, tid, {"semantic": semantic_evidence[(key, tid)]}))
     # (the saved suggestions can be older than a tag you've deleted since)
     picks = [p for p in picks if p[3] in live]
     tag_ancestors(stash)
@@ -13944,7 +13978,6 @@ def run_tag_review(stash, plugin_dir, tag=None, limit=40, skip=(), fresh=False, 
                     "why": (f"its marker at {_marker_clock(mk['times'][0])} looks like it" if mk["count"] == 1
                             else f"seen in {mk['count']} of its markers")} if mk and not (v and "frames" in v) else {}),
                 **({"aesthetic": facts[iid]["a"]} if kind == "image" and (facts.get(iid) or {}).get("a") is not None else {}),
-                **(semantic_evidence.get((key, str(t))) or {}),
             })
             if len(out) >= limit:
                 break
@@ -13954,6 +13987,53 @@ def run_tag_review(stash, plugin_dir, tag=None, limit=40, skip=(), fresh=False, 
     per = Counter(t for _, _, _, t, _ in picks)
     groups = [{"id": t, "name": names.get(t, t), "count": c} for t, c in per.most_common()]
     return {"items": out, "total": len(picks), "groups": groups, **({"note": bg_note} if bg_note else {})}
+
+
+def run_semantic_review(stash, plugin_dir, tag=None, limit=40, skip=()):
+    """Review text-semantic suggestions separately from look-alike suggestions."""
+    import text_semantics
+
+    cfg = settings(stash, plugin_dir)
+    live, excluded = tag_lookup(stash, cfg, plugin_dir)
+    have = all_item_tags(stash)
+    with locked_tag_review_not(plugin_dir) as nots:
+        nots = {k: set(v) for k, v in nots.items()}
+    tag_ancestors(stash)
+    skip = set(skip or ())
+    want = str(tag) if tag else None
+    rows = []
+    for iid, tid, tier, rationale, lang, model, digest, embedding_model, cosine in text_semantics.suggestions(plugin_dir):
+        iid, tid = str(iid), str(tid)
+        key = "image:" + iid
+        current = have.get(key, ())
+        if (want and tid != want) or tid not in live or tid in excluded or tid in current \
+                or tid in nots.get(key, ()) or f"{key}:{tid}" in skip \
+                or tid in implied_tags(current) or tid in {str(x) for x in removed_tags("image", iid, current)}:
+            continue
+        rows.append({"kind": "image", "id": iid, "tag": tid, "name": live[tid],
+                     "score": round(float(cosine) * 100), "sound_alike_tier": tier,
+                     "sound_alike_cosine": float(cosine), "rationale": rationale,
+                     "semantic_language": lang, "semantic_model": model,
+                     "semantic_embedding_model": embedding_model, "semantic_digest": digest})
+    rows.sort(key=lambda item: (-item["sound_alike_cosine"], int(item["id"]), int(item["tag"])))
+    total = len(rows)
+    groups = [{"id": tid, "name": live.get(tid, tid), "count": count}
+              for tid, count in Counter(item["tag"] for item in rows).most_common()]
+    rows = rows[:max(0, int(limit))]
+    image_ids = sorted({item["id"] for item in rows}, key=int)
+    images = {str(item["id"]): item for item in find_by_ids(
+        stash, "findImages", "images", image_ids, TAG_REVIEW_FIELDS["image"])} if image_ids else {}
+    out = []
+    for item in rows:
+        image = images.get(item["id"])
+        if not image or item["tag"] in {str(t["id"]) for t in image.get("tags") or []}:
+            continue
+        files = image.get("visual_files") or [{}]
+        link = (image.get("paths") or {}).get("image") or ""
+        out.append({**item, "title": image.get("title") or (files[0] or {}).get("basename") or "",
+                    "picture": re.sub(r"^https?://[^/]+", "", link),
+                    "tags": len(image.get("tags") or [])})
+    return {"items": out, "total": total, "groups": groups}
 
 
 # --- new performers: the same unknown face in several items --------------

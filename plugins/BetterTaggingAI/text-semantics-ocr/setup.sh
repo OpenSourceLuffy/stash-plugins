@@ -26,7 +26,7 @@ done
 mkdir -p "$DEST"
 "$PYTHON" -m venv "$DEST/venv"
 "$DEST/venv/bin/python" -m pip install -q --disable-pip-version-check --upgrade pip
-"$DEST/venv/bin/python" -m pip install -q --disable-pip-version-check 'rapidocr>=3.10,<4' onnxruntime || {
+"$DEST/venv/bin/python" -m pip install -q --disable-pip-version-check -r "$HERE/requirements.txt" || {
   echo "RapidOCR installation failed with $($PYTHON --version). Try PYTHON=python3.12 sh setup.sh"; exit 1;
 }
 cp "$HERE/text_ocr_helper.py" "$DEST/text_ocr_helper.py"

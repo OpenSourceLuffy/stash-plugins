@@ -60,7 +60,7 @@ the right page.
    sh text-semantics-ocr/setup.sh
    ```
 
-   If Stash runs in Docker, add `--listen-all`. This creates a separate environment for RapidOCR and starts its local service; it does not install packages into face-helper or Stash's Python.
+   If Stash runs in Docker, add `--listen-all`. This creates a separate environment for RapidOCR and language detection, then starts its local service; it does not install packages into face-helper or Stash's Python. Re-run setup to add updates such as `langdetect`.
 5. Open **AI setup & troubleshooting** (`/ai-setup`) and follow it.
 
 Step by step: [Getting started](../../docs/better-organizing/getting-started.md). Other computers, Windows and
@@ -81,10 +81,9 @@ Why these: [Models, hardware and other computers](../../docs/better-organizing/m
 ## Image text and semantic tags
 
 After installing the RapidOCR service above, run **Text Semantics: extract text from images** to read writing from every attached image file. OCR runs locally in its
-own virtual environment; it does not use Gemma or the face-helper. Text Semantics evaluation and preview also require
+own virtual environment; RapidOCR itself does not use Gemma or the face-helper. The optional translation setting uses the configured Ollama AI model. Text Semantics evaluation and preview also require
 this service to be installed and running. Without it, the extension stops before contacting the embedding model.
-Extracted text is saved in the image's Stash custom field named `caption`. RapidOCR does not detect language, so
-`caption_lang` is left empty. If Stash runs in Docker, install with `-ListenAll` (Windows) or `--listen-all` (macOS/Linux)
+Extracted text is saved in the image's Stash custom field named `caption`; the isolated service uses `langdetect` to fill `caption_lang`. The original caption is kept as recognized, un-translated text. If Stash runs in Docker, install with `-ListenAll` (Windows) or `--listen-all` (macOS/Linux)
 so the container can reach the service; set **Setup: Text Semantics OCR service address** if it uses a different host or port.
 The extraction task also maintains the image custom field `text_extracted`, set to `true` only when `caption` contains
 non-whitespace text. In Stash, open **Images → Filter → Custom fields**, choose `text_extracted`, and use **is not null**
@@ -98,15 +97,15 @@ shorter than **Text Semantics: minimum extracted text length (characters)** are 
 to filter out short watermarks and usernames while retaining sentence-length text. This threshold applies per image file
 and changing it invalidates cached no-text results. Run
 **Text Semantics: evaluate image captions for tags** to queue supported suggestions in
-**Review → Tags → Suggested**. The matcher compares caption embeddings with tag-name and tagged-caption prototypes; it does not call a generative judge. Install the
+**Review > Tags (Semantics) > Suggested**. The matcher compares caption embeddings with tag-name and tagged-caption prototypes; it does not call a generative judge. Install the
 default embedding model with `ollama pull embeddinggemma-2:270m`. The 10-image preview makes no Review or Stash changes.
-The default prototype uses at most 35% weight from tagged captions (`k=5`), with Medium and High cosine thresholds of 0.35 and 0.45 and at most three suggestions per image. Cosine values are raw similarity scores, not percentages. Captions need 30 non-whitespace characters for matching; this gate preserves CJK and other space-less text. Optional translation is deferred; the matching-language setting has no effect in this version.
+The default prototype uses at most 35% weight from tagged captions (`k=5`), with Medium and High cosine thresholds of 0.35 and 0.45 and at most three suggestions per image. Cosine values are raw similarity scores, not percentages. Captions need 30 non-whitespace characters for matching; this gate preserves CJK and other space-less text. Optional translation is controlled by **Text Semantics: translate extracted captions** (off by default). When enabled, the configured Ollama AI model translates captions in parallel with OCR and saves the result separately in `caption_translated`; the original `caption` stays unchanged. Set **Text Semantics: target language for translation** to a language code such as `en` or a language name. The evaluator uses a cached translation only when it matches the current caption, target language, and translation model. Visual look-alike learning separately leaves out images whose original caption exceeds **Text Semantics: visual learning caption cutoff (characters)** (default 140 non-whitespace characters). Those images can still receive visual suggestions and remain in the text-semantic pool; set the threshold to 0 for no cutoff.
 **Text Semantics: clear local cache** clears extraction and matching caches and removes `caption`, `caption_lang`,
 `caption_translated`, and `text_extracted` from Stash images.
 
 ## Notes
 
-- Stash v0.31 (tested); plugin tasks use Python's standard library; ffmpeg (the one Stash uses). Text Semantics OCR has its own optional RapidOCR environment.
+- Stash v0.31 (tested); plugin tasks use Python's standard library; ffmpeg (the one Stash uses). Text Semantics OCR has its own RapidOCR environment, which also installs `langdetect` for caption language detection.
 - The code is in `btt_core.py`, shared with Better Organizing Tools, so each plugin works on its own.
 - What it keeps and what leaves your computer (nothing): [Your data](../../docs/better-organizing/your-data.md).
 - Something not working? [Troubleshooting](../../docs/better-organizing/troubleshooting.md).

@@ -14,6 +14,9 @@ if sys.stdout is None or sys.stderr is None:
         pass
 
 from rapidocr import RapidOCR
+from langdetect import DetectorFactory, LangDetectException, detect
+
+DetectorFactory.seed = 0
 
 PORT = int(os.environ.get("TEXT_OCR_PORT", "11536"))
 HOST = os.environ.get("TEXT_OCR_HOST", "127.0.0.1")
@@ -42,11 +45,31 @@ class Handler(BaseHTTPRequestHandler):
         if self.path == "/health":
             import rapidocr
             self.send_json(200, {"ok": True, "rapidocr": True,
+                                 "langdetect": True,
                                  "version": str(getattr(rapidocr, "__version__", "installed"))})
         else:
             self.send_json(404, {"error": "not found"})
 
     def do_POST(self):
+        if self.path == "/detect":
+            length = int(self.headers.get("Content-Length", "0"))
+            if length <= 0 or length > MAX_BODY:
+                return self.send_json(413, {"error": "request body is empty or too large"})
+            try:
+                request = json.loads(self.rfile.read(length).decode("utf-8"))
+                texts = request.get("texts")
+                if not isinstance(texts, list):
+                    raise ValueError("texts must be a list")
+                languages = []
+                for text in texts:
+                    try:
+                        value = str(text or "").strip()
+                        languages.append(detect(value) if len(value) >= 10 else "")
+                    except LangDetectException:
+                        languages.append("")
+                return self.send_json(200, {"languages": languages})
+            except Exception as exc:
+                return self.send_json(400, {"error": str(exc)})
         if self.path != "/ocr":
             return self.send_json(404, {"error": "not found"})
         length = int(self.headers.get("Content-Length", "0"))

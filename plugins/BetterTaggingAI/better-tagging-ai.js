@@ -1547,6 +1547,7 @@
     ["Top bar", ["hideNavReview", "hideNavSearch"]],
     ["New items", ["aiAuto", "aiNewAll", "aiTitleKinds", "aiNewDetails", "aiNewPhotoStudios", "aiNightly"]],
     ["Tags", ["aiTagKinds", "aiTagCount", "aiMaxTags", "aiSkipTagged", "aiIncludeOrganized", "aiNoAutoTag", "aiLookSuggest", "aiLookAim", "tagSkipTags", "tagChildNoTeach", "tagNoContext", "aiPickSupport", "tagWeightLook", "tagWeightPerformer", "tagWeightGallery", "tagWeightTogether", "tagWeightStudio", "tagContextLookMin", "tagParentOnly", "tagStrict", "tagNeedsPerformer", "tagNeedsGallery", "tagNeedsContext", "tagNeedsContextFrom", "reviewTagOrder", "reviewBatchMax", "tagSynonyms"]],
+    ["Text Semantics", ["embedding_model", "sound_alike_w_max", "sound_alike_shrinkage_k", "sound_alike_min_caption_chars", "sound_alike_medium_threshold", "sound_alike_high_threshold", "max_suggestions_per_image", "visual_text_heavy_caption_chars", "text_semantics_target_language", "text_semantics_translate", "overwrite_captions", "text_semantics_max_dimension", "text_semantics_min_characters", "textSemanticsOcrUrl"]],
     ["Faces", ["faceAutoAssign", "faceOnlyFavourites", "faceMinItems", "faceSkipTags", "faceAutoMin", "faceSuggestMin", "faceLookSuggest", "faceLookAgree", "faceLookAgreeAdd", "faceLookAddAnyway"]],
     ["Markers & poses", ["aiMarkerTag", "aiMarkerNoStart", "markerTagsStayOnMarker", "poseTags"]],
     ["Scene covers", ["coverReplaceScraped", "coverReplacePicked", "coverReplaceOrganized"]],
@@ -1806,12 +1807,10 @@ const plainClick = (e) => {
       page: (it) => `/tags/${it.tag}`,
       question: (it) => [it.kind === "marker" ? "Tag this marker " : "Tag it ", h("b", null, it.name), "?"],
       meta: (it, pct) => [it.near ? `${pct(it.score)} sure · ${it.near} of its 20 closest look-alikes have it` : "",
-        it.sound_alike_tier ? `Text match: ${it.sound_alike_tier}${Number.isFinite(Number(it.sound_alike_cosine)) ? ` · cosine ${Number(it.sound_alike_cosine).toFixed(2)}` : ""}` : "",
         it.frames ? `seen in ${it.frames} of ${it.looked} video frames` + (it.times && it.times.length ? ` · at ${it.times.map(clock).join(", ")}` : "") : "",
-        it.scene_has ? "its scene has this tag" : "", it.why || "", it.rationale || "", it.aesthetic != null ? `looks ${it.aesthetic}/100` : ""]
+        it.scene_has ? "its scene has this tag" : "", it.why || "", it.aesthetic != null ? `looks ${it.aesthetic}/100` : ""]
         .filter(Boolean).join(" · "),
       tileMeta: (it, pct) => [it.near ? `${pct(it.score)} · ${it.near}/20 look-alikes` : "",
-        it.sound_alike_tier ? `Text: ${it.sound_alike_tier}${Number.isFinite(Number(it.sound_alike_cosine)) ? ` · ${Number(it.sound_alike_cosine).toFixed(2)}` : ""}` : "", it.rationale || "",
         it.frames ? `▶ ${it.frames}/${it.looked} frames` : "", it.scene_has ? "scene has it" : "", it.why ? (/^only \d+ of your pictures (has|have) this tag/.test(it.why) ? "rare tag" : "near-miss") : ""].filter(Boolean).join(" · "),
       extra: (it) => ` · has ${it.tags} tag${it.tags === 1 ? "" : "s"}`,
       noLabel: "✕ No", yesLabel: "✓ Yes, add", noStamp: "NO",
@@ -1972,6 +1971,13 @@ const plainClick = (e) => {
       empty: "No performer looks out of place. New ones show up after face scans." },
     new: { ...REVIEW_MODES.new, base: "new", label: "New", card: true },
     tags: { ...REVIEW_MODES.tags, base: "tags", label: "Suggested" },
+    tags_semantics: { ...REVIEW_MODES.tags, base: "tags", label: "Suggested",
+      load: (only, skip) => ask({ mode: "semantic_review", tag: only || null, limit: 40, skip }),
+      batchLoad: (gid) => ask({ mode: "semantic_review", tag: gid, limit: 400 }),
+      meta: (it) => [it.sound_alike_tier ? `${it.sound_alike_tier} | cosine ${Number(it.sound_alike_cosine).toFixed(2)}` : "",
+        it.rationale || "", it.semantic_language ? `caption language: ${it.semantic_language}` : ""].filter(Boolean).join(" | "),
+      tileMeta: (it) => [it.sound_alike_tier ? `${it.sound_alike_tier} | ${Number(it.sound_alike_cosine).toFixed(2)}` : "", it.rationale || ""].filter(Boolean).join(" | "),
+      empty: "No text-semantic suggestions yet. Run Text Semantics: evaluate image captions for tags after extracting captions." },
     // what the nightly jobs added (Stash's Auto Tag and Identify too): keep or take off
     tags_night: { ...REVIEW_MODES.check, base: "check", label: "Last night",
       load: (only, skip) => ask({ mode: "night_review", tag: only || null, limit: 40, skip }),
@@ -2059,6 +2065,7 @@ const plainClick = (e) => {
   const REVIEW_GROUPS = [
     { key: "faces", label: "Faces", actions: ["faces", "faces_check", "faces_similar", "new"] },
     { key: "tags", label: "Tags", actions: ["tags", "tags_night", "tags_markers", "tags_check", "tags_similar", "tags_new"] },
+    { key: "tags_semantics", label: "Tags (Semantics)", actions: ["tags_semantics"] },
     { key: "studios", label: "Studios", actions: ["studios_add", "studios_check", "studios_new"] },
     { key: "galleries", label: "Galleries", actions: ["galleries_add", "galleries_check", "galleries_new"] },
   ];

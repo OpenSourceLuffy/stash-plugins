@@ -315,11 +315,11 @@ tasks:
     defaultArgs:
       mode: "perf_details_preview"
   - name: "Text Semantics: extract text from images"
-    description: "Reads visible writing with RapidOCR from every image file and stores it in the image caption custom field. Install the optional isolated OCR service with text-semantics-ocr/setup.ps1 (Windows) or text-semantics-ocr/setup.sh (macOS/Linux). Existing captions are kept unless overwrite_captions is on."
+    description: "Reads visible writing with RapidOCR, detects its language, and stores it in caption and caption_lang. Optional translation runs alongside OCR and writes caption_translated without changing the original caption. Existing captions are kept unless overwrite_captions is on. Install or update the isolated environment with text-semantics-ocr/setup.ps1 (Windows) or text-semantics-ocr/setup.sh (macOS/Linux)."
     defaultArgs:
       mode: "text_semantics_extract"
   - name: "Text Semantics: evaluate image captions for tags"
-    description: "Uses embedding similarity between image captions and shrinkage-weighted tag prototypes, then queues matches under Review → Tags → Suggested."
+    description: "Uses embedding similarity between image captions and shrinkage-weighted tag prototypes, then queues matches under Review -> Tags (Semantics)."
     defaultArgs:
       mode: "text_semantics_evaluate"
   - name: "Text Semantics: preview suggestions on 10 images"
@@ -360,10 +360,14 @@ settings:
     displayName: "Text Semantics: maximum sound-alike suggestions per image"
     description: "Maximum number of new sound-alike suggestions for each image. Default 3."
     type: NUMBER
-  tag_matching_language:
-    displayName: "Text Semantics: matching language"
-    description: "Reserved for optional OCR-time translation in a later Text Semantics phase. No translation is performed by cosine matching. Default en."
+  text_semantics_target_language:
+    displayName: "Text Semantics: target language for translation"
+    description: "Language code or name for optional OCR-time caption translation (for example, en or English). Default en. The original caption is always kept."
     type: STRING
+  text_semantics_translate:
+    displayName: "Text Semantics: translate extracted captions"
+    description: "When enabled, translate detected captions during text extraction and save them separately as caption_translated. Uses the configured Ollama AI model and runs alongside OCR. Off by default."
+    type: BOOLEAN
   overwrite_captions:
     displayName: "Text Semantics: overwrite existing captions"
     description: "Off by default. When on, extraction replaces existing caption text only when it finds new text."
@@ -540,6 +544,10 @@ settings:
     displayName: "Tags: skip items with these tags"
     description: "Tag names, separated by commas (e.g. Comics, Drawn). Scenes and images with one of these tags or a child tag, and the images in galleries that have one, are left out of look-alike tags: they aren't learned from, aren't given look-alike suggestions or Check flags, and don't count towards the most used tags the AI model chooses from. Their own tags stay as they are."
     type: STRING
+  visual_text_heavy_caption_chars:
+    displayName: "Text Semantics: visual learning caption cutoff (characters)"
+    description: "Exclude an image from visual look-alike training when its original caption exceeds this many non-whitespace characters. It can still receive visual suggestions and remains in the Text Semantics pool. Set to 0 for no cutoff."
+    type: NUMBER
   tagSynonyms:
     displayName: "Tags: synonyms"
     description: "Words that mean the same, for Review \u2192 Tags \u2192 Similar. Separate with ; - \"Oral = Blowjob\" (the same), \"Blowjob < Oral\" (under it). Common ones are built in."

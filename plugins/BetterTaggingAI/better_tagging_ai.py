@@ -197,6 +197,9 @@ def main():
             print(json.dumps({"output": c.run_tag_review(stash, plugin_dir, args.get("tag"),
                                                          int(args.get("limit") or 40), args.get("skip") or [],
                                                          fresh=bool(args.get("fresh")), order=args.get("order"))}))
+        elif mode == "semantic_review":
+            print(json.dumps({"output": c.run_semantic_review(stash, plugin_dir, args.get("tag"),
+                                                              int(args.get("limit") or 40), args.get("skip") or [])}))
         elif mode == "video_scan":
             c.run_video_scan(stash, plugin_dir)
         elif mode == "video_markers":
