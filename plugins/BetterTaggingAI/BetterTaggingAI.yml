@@ -350,12 +350,12 @@ settings:
     type: NUMBER
   sound_alike_medium_threshold:
     displayName: "Text Semantics: Medium cosine threshold"
-    description: "Minimum raw cosine score for a Medium sound-alike suggestion. Default 0.35."
-    type: NUMBER
+    description: "Minimum raw cosine score for a Medium sound-alike suggestion (0 to 1; decimals allowed). Default 0.35."
+    type: STRING
   sound_alike_high_threshold:
     displayName: "Text Semantics: High cosine threshold"
-    description: "Minimum raw cosine score for a High sound-alike suggestion. Default 0.45."
-    type: NUMBER
+    description: "Minimum raw cosine score for a High sound-alike suggestion (0 to 1; decimals allowed). Default 0.45."
+    type: STRING
   max_suggestions_per_image:
     displayName: "Text Semantics: maximum sound-alike suggestions per image"
     description: "Maximum number of new sound-alike suggestions for each image. Default 3."
