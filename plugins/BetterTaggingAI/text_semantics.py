@@ -187,10 +187,10 @@ def _image_bytes(stash, path):
     return data, hashlib.sha256(data).hexdigest()
 
 
-def _recognize_batch(url, batch, states, db, model):
+def _recognize_batch(url, batch, states, db, model, min_characters):
     """Run a bounded OCR request and attach its results to the owning images."""
     if not batch:
-        return 0
+        return 0, 0
     try:
         answer = _json(url + "/ocr", {"images": [base64.b64encode(item[2]).decode("ascii") for item in batch]}, timeout=180)
         results = answer.get("results") or []
@@ -198,18 +198,21 @@ def _recognize_batch(url, batch, states, db, model):
             raise RuntimeError("OCR helper returned %d results for %d images" % (len(results), len(batch)))
     except Exception as exc:
         results = [{"text": "", "error": str(exc)} for _ in batch]
-    failed = 0
+    failed = discarded = 0
     for (iid, file_fingerprint, _data, label), recognized in zip(batch, results):
         if recognized.get("error"):
             failed += 1
             _log("warning", "Image %s file %s: %s" % (iid, label, recognized["error"]))
             continue
         value = _text(recognized.get("text"))
+        if value and len(value) < min_characters:
+            discarded += 1
+            value = ""
         if value:
             states[iid][1].append(value)
         else:
             db.execute("INSERT OR REPLACE INTO textless(item_id,fingerprint,model) VALUES(?,?,?)", (iid, file_fingerprint, model))
-    return failed
+    return failed, discarded
 
 
 def _sync_text_extracted_field(stash, item_id, fields, has_text):
@@ -230,11 +233,12 @@ def _sync_text_extracted_field(stash, item_id, fields, has_text):
 def extract_image_text(stash, cfg, plugin_dir, *, overwrite=False):
     """Extract and persist text from every visual file attached to each image."""
     url, version = _require_rapidocr(cfg)
-    model = "rapidocr:" + version
+    min_characters = max(1, int(cfg.get("text_semantics_min_characters", 30)))
+    model = "rapidocr:%s:minchars:%d" % (version, min_characters)
     query = "{ findImages(filter: {per_page: 0}) { count } }"
     total = (stash.call(query)["findImages"]["count"] or 0)
     db = _db(plugin_dir)
-    done = failed = no_text = processed = downscaled = 0
+    done = failed = no_text = processed = downscaled = short_text = 0
     _report_progress.last_log = 0
     _log("info", "Text extraction starting for %d image(s), 500 per page." % total)
     try:
@@ -264,7 +268,7 @@ def extract_image_text(stash, cfg, plugin_dir, *, overwrite=False):
                 if not files and (image.get("paths") or {}).get("image"):
                     files = [{"path": image["paths"]["image"]}]
                 seen, texts, fingerprints = set(), [], []
-                states[iid] = (image, texts, fingerprints)
+                states[iid] = (image, texts, fingerprints, fields, prior_has_text)
                 for visual in files:
                     path = visual.get("path")
                     try:
@@ -280,15 +284,19 @@ def extract_image_text(stash, cfg, plugin_dir, *, overwrite=False):
                         pending.append((iid, fingerprint, vision_data, visual.get("basename") or path or "(unknown)"))
                         pending_bytes += len(vision_data)
                         if len(pending) >= 16 or pending_bytes >= 32 * 1024 * 1024:
-                            failed += _recognize_batch(url, pending, states, db, model)
+                            batch_failed, batch_short = _recognize_batch(url, pending, states, db, model, min_characters)
+                            failed += batch_failed
+                            short_text += batch_short
                             pending = []
                             pending_bytes = 0
                     except Exception as exc:
                         failed += 1
                         _log("warning", "Image %s file %s: %s" % (iid, visual.get("basename") or path or "(unknown)", exc))
             # Batch files across images while keeping memory use bounded.
-            failed += _recognize_batch(url, pending, states, db, model)
-            for iid, (image, texts, fingerprints) in states.items():
+            batch_failed, batch_short = _recognize_batch(url, pending, states, db, model, min_characters)
+            failed += batch_failed
+            short_text += batch_short
+            for iid, (image, texts, fingerprints, fields, prior_has_text) in states.items():
                 combined = "\n\n".join(dict.fromkeys(texts))
                 language = ""  # RapidOCR recognizes text but does not detect its language.
                 fingerprint = hashlib.sha256("|".join(fingerprints).encode()).hexdigest()
@@ -310,9 +318,9 @@ def extract_image_text(stash, cfg, plugin_dir, *, overwrite=False):
             db.commit()
     finally:
         db.close()
-    _log("info", "Text extraction finished: %d caption(s), %d textless image(s), %d file failure(s); downscaled %d visual file(s) to at most %d px." %
-         (done, no_text, failed, downscaled, cfg.get("text_semantics_max_dimension", 512)))
-    return {"done": done, "textless": no_text, "failed": failed, "downscaled": downscaled}
+    _log("info", "Text extraction finished: %d caption(s), %d textless image(s), %d file(s) below the %d-character threshold, %d file failure(s); downscaled %d visual file(s) to at most %d px." %
+         (done, no_text, short_text, min_characters, failed, downscaled, cfg.get("text_semantics_max_dimension", 512)))
+    return {"done": done, "textless": no_text, "short_text": short_text, "failed": failed, "downscaled": downscaled}
 
 
 def clear_cache(plugin_dir):

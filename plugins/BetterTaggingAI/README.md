@@ -93,7 +93,10 @@ filter marker for captions extracted before this feature was added. Empty and wh
 That field name can collide with a caption field used by another plugin or workflow; enable **Text Semantics: overwrite
 existing captions** only when replacing its contents is intended. Very tall or wide images are sent as a single image
 and are not tiled. By default, images with a side longer than 512 pixels are downscaled proportionally before OCR;
-change **Text Semantics: maximum image dimension for OCR (pixels)** if small writing needs more detail. Run
+change **Text Semantics: maximum image dimension for OCR (pixels)** if small writing needs more detail. OCR results
+shorter than **Text Semantics: minimum extracted text length (characters)** are discarded; the default is 30 characters
+to filter out short watermarks and usernames while retaining sentence-length text. This threshold applies per image file
+and changing it invalidates cached no-text results. Run
 **Text Semantics: evaluate image captions for tags** to queue supported suggestions in
 **Review → Tags → Suggested**. The configured AI model judges candidates recalled by Ollama embeddings; install the
 default embedding model with `ollama pull embeddinggemma-2:270m`. The 10-image preview makes no Review or Stash changes.

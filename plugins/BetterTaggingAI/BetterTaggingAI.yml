@@ -356,6 +356,10 @@ settings:
     displayName: "Text Semantics: maximum image dimension for OCR (pixels)"
     description: "Images larger than this on either side are downscaled before OCR, preserving their aspect ratio. Default 512 pixels; values are limited to 256-8192."
     type: NUMBER
+  text_semantics_min_characters:
+    displayName: "Text Semantics: minimum extracted text length (characters)"
+    description: "OCR results shorter than this are discarded and cached as having no text. Default 30 characters to filter short watermarks and usernames; set lower to keep shorter sentences."
+    type: NUMBER
   # --- Setup ---
   aiOllamaUrl:
     displayName: "Setup: Ollama address"

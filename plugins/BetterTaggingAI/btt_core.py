@@ -565,6 +565,7 @@ def settings(stash, plugin_dir=None):
         "overwrite_captions": bool(text_settings.get("overwrite_captions")),
         "clear_stash_caption_fields": bool(text_settings.get("clear_stash_caption_fields")),
         "text_semantics_max_dimension": min(8192, num("text_semantics_max_dimension", 512, 256)),
+        "text_semantics_min_characters": num("text_semantics_min_characters", 30, 1),
         "autotag_new": bool(s.get("autoTagNew")),
         "autotag_details": bool(s.get("autoTagDetails")),
         "autotag_details_tags": bool(s.get("autoTagDetailsTags")),
