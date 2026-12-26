@@ -14055,7 +14055,7 @@ def run_tag_review(stash, plugin_dir, tag=None, limit=40, skip=(), fresh=False, 
     return {"items": out, "total": len(picks), "groups": groups, **({"note": bg_note} if bg_note else {})}
 
 
-def run_semantic_review(stash, plugin_dir, tag=None, limit=40, skip=()):
+def run_semantic_review(stash, plugin_dir, tag=None, limit=40, skip=(), order=None):
     """Review text-semantic suggestions separately from look-alike suggestions."""
     import text_semantics
 
@@ -14076,9 +14076,12 @@ def run_semantic_review(stash, plugin_dir, tag=None, limit=40, skip=()):
     rejected = text_semantics.rejected_pairs(plugin_dir)
     skip = set(skip or ())
     want = str(tag) if tag else None
+    deleted_ids = {iid for iid, updated in live_updated_at.items() if updated == "__deleted__"}
     rows = []
     for iid, tid, tier, rationale, lang, model, digest, embedding_model, cosine, title in text_semantics.suggestions(plugin_dir):
         iid, tid = str(iid), str(tid)
+        if iid in deleted_ids:
+            continue
         key = "image:" + iid
         current = have.get(key, ())
         if (want and tid != want) or tid not in live or live[tid].strip().casefold() in semantic_blacklist or tid in excluded or tid in current \
@@ -14091,16 +14094,28 @@ def run_semantic_review(stash, plugin_dir, tag=None, limit=40, skip=()):
                      "semantic_language": lang, "semantic_model": model,
                      "semantic_embedding_model": embedding_model, "semantic_digest": digest,
                      "title": title or ""})
-    rows.sort(key=lambda item: (-item["sound_alike_cosine"], int(item["id"]), int(item["tag"])))
+    order = str(order or plugin_settings(stash, plugin_dir, AI_ID).get("reviewSemanticOrder") or "sure").strip().lower()
+    if order.startswith("least"):
+        rows.sort(key=lambda item: (item["sound_alike_cosine"], int(item["id"]), int(item["tag"])))
+    elif order.startswith("most"):
+        per_tag = Counter(item["tag"] for item in rows)
+        rows.sort(key=lambda item: (-per_tag[item["tag"]], -item["sound_alike_cosine"],
+                                    int(item["id"]), int(item["tag"])))
+    elif order.startswith("untag") or order.startswith("no"):
+        rows.sort(key=lambda item: (len(have.get("image:" + item["id"], ())),
+                                    -item["sound_alike_cosine"], int(item["id"]), int(item["tag"])))
+    elif order.startswith("few") or order.startswith("rare"):
+        tag_uses = Counter(tid for tags in have.values() for tid in tags)
+        rows.sort(key=lambda item: (tag_uses[item["tag"]], -item["sound_alike_cosine"],
+                                    int(item["id"]), int(item["tag"])))
+    else:
+        rows.sort(key=lambda item: (-item["sound_alike_cosine"], int(item["id"]), int(item["tag"])))
     total = len(rows)
     groups = [{"id": tid, "name": live.get(tid, tid), "count": count}
               for tid, count in Counter(item["tag"] for item in rows).most_common()]
     rows = rows[:max(0, int(limit))]
-    deleted_ids = {iid for iid, updated in live_updated_at.items() if updated == "__deleted__"}
     out = []
     for item in rows:
-        if item["id"] in deleted_ids:
-            continue
         out.append({**item,
                     "picture": "/image/%s/thumbnail" % item["id"],
                     "tags": len(have.get("image:" + item["id"], ()))})

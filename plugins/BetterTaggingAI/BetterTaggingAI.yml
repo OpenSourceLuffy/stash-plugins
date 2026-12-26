@@ -552,6 +552,10 @@ settings:
     displayName: "Review: order of tag suggestions"
     description: "Which Review → Tags → Suggested shows first: best (the surest, mixed - the default), most (the tags suggested for the most items first), untagged (items with no or fewest tags first), or few (tags on the fewest items first). Also on the Suggested tab itself."
     type: STRING
+  reviewSemanticOrder:
+    displayName: "Review: order of Text Semantics suggestions"
+    description: "Which Text Semantics suggestions show first: sure (highest cosine first), least (lowest cosine first), most (tags suggested most often first), untagged (images with the fewest tags first), or few (tags used on the fewest cached semantic images first). Also available in Review's Options menu."
+    type: STRING
   tagSkipTags:
     displayName: "Tags: skip items with these tags"
     description: "Tag names, separated by commas (e.g. Comics, Drawn). Scenes and images with one of these tags or a child tag, and the images in galleries that have one, are left out of look-alike tags: they aren't learned from, aren't given look-alike suggestions or Check flags, and don't count towards the most used tags the AI model chooses from. Their own tags stay as they are."

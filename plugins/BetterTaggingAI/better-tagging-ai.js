@@ -1546,7 +1546,7 @@
     ["Setup", ["aiOllamaUrl", "aiModel", "faceHelperUrl", "welcomeOff"]],
     ["Top bar", ["hideNavReview", "hideNavSearch"]],
     ["New items", ["aiAuto", "aiNewAll", "aiTitleKinds", "aiNewDetails", "aiNewPhotoStudios", "aiNightly"]],
-    ["Tags", ["aiTagKinds", "aiTagCount", "aiMaxTags", "aiSkipTagged", "aiIncludeOrganized", "aiNoAutoTag", "aiLookSuggest", "aiLookAim", "tagSkipTags", "tagChildNoTeach", "tagNoContext", "aiPickSupport", "tagWeightLook", "tagWeightPerformer", "tagWeightGallery", "tagWeightTogether", "tagWeightStudio", "tagContextLookMin", "tagParentOnly", "tagStrict", "tagNeedsPerformer", "tagNeedsGallery", "tagNeedsContext", "tagNeedsContextFrom", "reviewTagOrder", "reviewBatchMax", "tagSynonyms"]],
+    ["Tags", ["aiTagKinds", "aiTagCount", "aiMaxTags", "aiSkipTagged", "aiIncludeOrganized", "aiNoAutoTag", "aiLookSuggest", "aiLookAim", "tagSkipTags", "tagChildNoTeach", "tagNoContext", "aiPickSupport", "tagWeightLook", "tagWeightPerformer", "tagWeightGallery", "tagWeightTogether", "tagWeightStudio", "tagContextLookMin", "tagParentOnly", "tagStrict", "tagNeedsPerformer", "tagNeedsGallery", "tagNeedsContext", "tagNeedsContextFrom", "reviewTagOrder", "reviewSemanticOrder", "reviewBatchMax", "tagSynonyms"]],
     ["Text Semantics", ["embedding_model", "sound_alike_w_max", "sound_alike_shrinkage_k", "sound_alike_min_caption_chars", "sound_alike_medium_threshold", "sound_alike_high_threshold", "max_suggestions_per_image", "text_semantics_tag_blacklist", "text_semantics_caption_coverage_threshold", "visual_text_heavy_caption_chars", "text_semantics_target_language", "text_semantics_translate", "overwrite_captions", "text_semantics_max_dimension", "text_semantics_min_characters", "textSemanticsOcrUrl"]],
     ["Faces", ["faceAutoAssign", "faceOnlyFavourites", "faceMinItems", "faceSkipTags", "faceAutoMin", "faceSuggestMin", "faceLookSuggest", "faceLookAgree", "faceLookAgreeAdd", "faceLookAddAnyway"]],
     ["Markers & poses", ["aiMarkerTag", "aiMarkerNoStart", "markerTagsStayOnMarker", "poseTags"]],
@@ -1973,8 +1973,10 @@ const plainClick = (e) => {
     tags: { ...REVIEW_MODES.tags, base: "tags", label: "Suggested" },
     tags_semantics: { ...REVIEW_MODES.tags, base: "tags", label: "Suggested",
       keyOf: (it) => `${it.kind}:${it.id}:${it.tag}`,
-      load: (only, skip) => ask({ mode: "semantic_review", tag: only || null, limit: 40, skip }),
-      batchLoad: (gid, fresh, skip) => ask({ mode: "semantic_review", tag: gid, limit: 400, skip }),
+      load: (only, skip) => ask({ mode: "semantic_review", tag: only || null, limit: 40, skip,
+        ...(semanticOrder ? { order: semanticOrder } : {}) }),
+      batchLoad: (gid, fresh, skip) => ask({ mode: "semantic_review", tag: gid, limit: 400, skip,
+        ...(semanticOrder ? { order: semanticOrder } : {}) }),
       yes: async (it) => {
         await setOnItem(it, "tag_ids", it.tag, "ADD");
         await ask({ mode: "text_semantics_feedback", image_id: it.id, tag_id: it.tag, action: "yes" });
@@ -3191,8 +3193,12 @@ const plainClick = (e) => {
   // a nightly job's name, short enough for a tile ("Tags: tag … (look-alikes)" -> "look-alikes")
   const shortJob = (j) => { const m = String(j).match(/\(([^()]+)\)\s*(\([^()]*\))?$/); return (m ? m[1] : String(j)).slice(0, 24); };
   let tagOrder = null; // (the order picked on the page: sent with each load, so it applies at once)
+  let semanticOrder = null;
   const TAG_ORDERS = [["best", "Surest first"], ["most", "Tags with the most items first"], ["untagged", "Items with no tags first"],
     ["few", "Tags with few items first"]];
+  const SEMANTIC_ORDERS = [["sure", "Most sure first"], ["least", "Least sure first"],
+    ["most", "Tags suggested most often first"], ["untagged", "Items with no tags first"],
+    ["few", "Tags on fewest items first"]];
   // the sort the Tags → Suggested list uses (the setting "Review: order of tag suggestions")
   // "Review: most pictures Batch view shows at once" (default 50): a group with more shows them 50 at a time
   let batchMaxCache = null;
@@ -3230,6 +3236,25 @@ const plainClick = (e) => {
       after && after();
     };
     return [v || "best", pick];
+  }
+
+  function useSemanticOrder() {
+    const [v, setV] = React.useState(semanticOrder);
+    React.useEffect(() => {
+      if (v) return;
+      gql("{ configuration { plugins } }").then((d) => {
+        const raw = String(((d.configuration.plugins || {})[PLUGIN_ID] || {}).reviewSemanticOrder || "sure").toLowerCase();
+        semanticOrder = (SEMANTIC_ORDERS.find(([k]) => raw.startsWith(k)) || SEMANTIC_ORDERS[0])[0];
+        setV(semanticOrder);
+      }).catch(() => { semanticOrder = "sure"; setV("sure"); });
+    }, []);
+    const pick = async (nv, after) => {
+      setV(nv);
+      semanticOrder = nv;
+      try { await changeSetting(PLUGIN_ID, "reviewSemanticOrder", () => nv); } catch (err) { /* (applies from the next load) */ }
+      after && after();
+    };
+    return [v || "sure", pick];
   }
 
   // A button that opens a menu: under the button on a computer, a sheet from the bottom on a phone.
@@ -3452,6 +3477,7 @@ const plainClick = (e) => {
     const [instead, setInstead] = React.useState(null);
     const [pickInstead, setPickInstead] = React.useState(false);
     const [tagOrd, pickTagOrd] = useTagOrder();
+    const [semanticOrd, pickSemanticOrder] = useSemanticOrder();
     const batchFresh = React.useRef(false);
     const groupsFor = React.useRef(""); // which tab (and filter) the groups belong to
     const [confirmNew, setConfirmNew] = React.useState(null); // { it, name }: "Create a new performer?"
@@ -4430,6 +4456,7 @@ const plainClick = (e) => {
                 h("span", { className: "bta-rm-more" }, [
                   inBatch ? (BATCH_SORTS.find(([k]) => k === batchSort) || BATCH_SORTS[0])[1] : "",
                   tabKey === "tags" && !inBatch ? (TAG_ORDERS.find(([k]) => k === tagOrd) || TAG_ORDERS[0])[1] : "",
+                  tabKey === "tags_semantics" && !inBatch ? (SEMANTIC_ORDERS.find(([k]) => k === semanticOrd) || SEMANTIC_ORDERS[0])[1] : "",
                   favOnly ? "Favourites" : "",
                   only ? "Filtered" : ""].filter(Boolean).map((t) => " · " + t).join("")))) },
             (close) => [
@@ -4442,6 +4469,9 @@ const plainClick = (e) => {
               tabKey === "tags" && !inBatch && h("div", { key: "sh", className: "dropdown-header bta-rm-head" }, "Sort"),
               ...(tabKey === "tags" && !inBatch ? TAG_ORDERS.map(([k, label]) => menuRow("s" + k, label, tagOrd === k,
                 () => { close(); if (tagOrd !== k) pickTagOrd(k, () => startOver(false)); })) : []),
+              tabKey === "tags_semantics" && !inBatch && h("div", { key: "ssh", className: "dropdown-header bta-rm-head" }, "Sort"),
+              ...(tabKey === "tags_semantics" && !inBatch ? SEMANTIC_ORDERS.map(([k, label]) => menuRow("ss" + k, label, semanticOrd === k,
+                () => { close(); if (semanticOrd !== k) pickSemanticOrder(k, () => startOver(false)); })) : []),
               (tab === "faces" || only) && h("div", { key: "fh", className: "dropdown-header bta-rm-head" }, "Filter"),
               tab === "faces" && menuRow("fav", "Favourite performers only", favOnly, () => {
                 close();
