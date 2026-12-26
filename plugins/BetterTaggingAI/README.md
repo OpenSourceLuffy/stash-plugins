@@ -59,6 +59,18 @@ graphics cards: [Models, hardware and other computers](../../docs/better-organiz
 
 Why these: [Models, hardware and other computers](../../docs/better-organizing/models-and-hardware.md).
 
+## Image text and semantic tags
+
+Run **Text Semantics: extract text from images** to read writing from every attached image file. The extracted text
+is saved in the image's Stash custom field named `caption`, and the detected language is stored as `caption_lang`.
+That field name can collide with a caption field used by another plugin or workflow; enable **Text Semantics: overwrite
+existing captions** only when replacing its contents is intended. Very tall or wide images are sent as a single image
+and are not tiled. Run **Text Semantics: evaluate image captions for tags** to queue supported suggestions in
+**Review → Tags → Suggested**. The configured AI model judges candidates recalled by Ollama embeddings; install the
+default embedding model with `ollama pull embeddinggemma-2:270m`. The 10-image preview makes no Review or Stash changes.
+**Text Semantics: clear local cache** clears extraction and matching caches; Stash fields stay unless
+**Text Semantics: clear Stash caption fields too** is enabled.
+
 ## Notes
 
 - Stash v0.31 (tested); Python 3 (standard library only); ffmpeg (the one Stash uses).

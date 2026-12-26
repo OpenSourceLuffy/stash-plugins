@@ -314,8 +314,44 @@ tasks:
     description: "Writes what the AI sees for 10 performers to the log. Changes nothing."
     defaultArgs:
       mode: "perf_details_preview"
+  - name: "Text Semantics: extract text from images"
+    description: "Reads visible writing from every image file and stores it in the image caption custom field. Existing captions are kept unless overwrite_captions is on."
+    defaultArgs:
+      mode: "text_semantics_extract"
+  - name: "Text Semantics: evaluate image captions for tags"
+    description: "Finds image tags supported by extracted caption text and queues them under Review → Tags → Suggested."
+    defaultArgs:
+      mode: "text_semantics_evaluate"
+  - name: "Text Semantics: preview suggestions on 10 images"
+    description: "Shows semantic tag suggestions and evidence for up to 10 images without writing Review state or Stash metadata."
+    defaultArgs:
+      mode: "text_semantics_preview"
+  - name: "Text Semantics: clear local cache"
+    description: "Clears extracted-text and semantic matching state. Stash caption fields are kept unless the matching setting is enabled."
+    defaultArgs:
+      mode: "text_semantics_clear"
 
 settings:
+  embedding_model:
+    displayName: "Text Semantics: Ollama embedding model"
+    description: "Required for semantic text matching. Default embeddinggemma-2:270m; install it with ollama pull embeddinggemma-2:270m."
+    type: STRING
+  sound_alike_top_k:
+    displayName: "Text Semantics: candidate tags per caption"
+    description: "Maximum candidate tags recalled by embedding similarity. Default 20."
+    type: NUMBER
+  tag_matching_language:
+    displayName: "Text Semantics: matching language"
+    description: "Translate captions to this language for matching when needed. Default en; empty disables translation."
+    type: STRING
+  overwrite_captions:
+    displayName: "Text Semantics: overwrite existing captions"
+    description: "Off by default. When on, extraction replaces existing caption text only when it finds new text."
+    type: BOOLEAN
+  clear_stash_caption_fields:
+    displayName: "Text Semantics: clear Stash caption fields too"
+    description: "Off by default. The clear-cache task also removes caption, caption_lang and caption_translated from image custom fields."
+    type: BOOLEAN
   # --- Setup ---
   aiOllamaUrl:
     displayName: "Setup: Ollama address"

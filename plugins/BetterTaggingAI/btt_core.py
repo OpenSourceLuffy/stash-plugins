@@ -529,7 +529,8 @@ def settings(stash, plugin_dir=None):
     # AI settings belong to Better Organizing AI; ones still saved under Better
     # Tagging Tools (from before the two were split) count until changed there
     ai_raw = {k: v for k, v in s.items() if k.startswith("ai")}
-    ai_raw.update(plugin_settings(stash, plugin_dir, AI_ID))
+    text_settings = plugin_settings(stash, plugin_dir, AI_ID)
+    ai_raw.update(text_settings)
 
     def num(key, default, lo):
         try:
@@ -558,6 +559,12 @@ def settings(stash, plugin_dir=None):
         "account_platform": bool(s.get("namingAccountPlatform")),
         "spellings": {i.strip().lower(): i.strip() for i in (s.get("titleCaseSpellings") or "").split(",") if i.strip()},
         "ai": ai_settings(ai_raw),
+        "embedding_model": (text_settings.get("embedding_model") or "embeddinggemma-2:270m").strip(),
+        "sound_alike_top_k": num("sound_alike_top_k", 20, 1),
+        "tag_matching_language": (text_settings.get("tag_matching_language") if "tag_matching_language" in text_settings else "en"),
+        "overwrite_captions": bool(text_settings.get("overwrite_captions")),
+        "clear_stash_caption_fields": bool(text_settings.get("clear_stash_caption_fields")),
+        "vision_model": (ai_raw.get("aiModel") or "gemma3:4b").strip(),
         "autotag_new": bool(s.get("autoTagNew")),
         "autotag_details": bool(s.get("autoTagDetails")),
         "autotag_details_tags": bool(s.get("autoTagDetailsTags")),
@@ -13853,6 +13860,25 @@ def run_tag_review(stash, plugin_dir, tag=None, limit=40, skip=(), fresh=False, 
         del near_only[:1]
         picks += pose_only[:1]
         del pose_only[:1]
+    # Caption-based semantic suggestions are persisted separately from the
+    # existing look-alike state and only merged into this on-demand Review view.
+    semantic_evidence = {}
+    if PLUGIN_ID == AI_ID:
+        with contextlib.suppress(Exception):
+            import text_semantics
+            for iid, tid, tier, rationale, lang, model, digest, embedding_model, cosine in text_semantics.suggestions(plugin_dir):
+                key, tid = "image:" + str(iid), str(tid)
+                if (want and tid != want) or tid not in live or tid in excluded or tid in have.get(key, ()) \
+                        or tid in nots.get(key, ()) or f"{key}:{tid}" in skip \
+                        or tid in implied_tags(have.get(key, ())) \
+                        or tid in {str(x) for x in removed_tags("image", iid, have.get(key, ()))}:
+                    continue
+                look_score = next((round(p[0] * 100) for p in picks if p[2] == key and str(p[3]) == tid and (key, tid) in ctx_of), None)
+                semantic_evidence[(key, tid)] = {"sound_alike_tier": tier, "rationale": rationale,
+                    "semantic_language": lang, "semantic_model": model, "semantic_embedding_model": embedding_model,
+                    "semantic_digest": digest, "sound_alike_cosine": cosine, "look_alike_score": look_score}
+                if not any(p[2] == key and str(p[3]) == tid for p in picks):
+                    picks.append((0.0, 0, key, tid, {"semantic": semantic_evidence[(key, tid)]}))
     # (the saved suggestions can be older than a tag you've deleted since)
     picks = [p for p in picks if p[3] in live]
     tag_ancestors(stash)
@@ -13906,7 +13932,7 @@ def run_tag_review(stash, plugin_dir, tag=None, limit=40, skip=(), fresh=False, 
             if mk and mk.get("picture"):
                 link = mk["picture"]  # (the marker that looks like it: better evidence than the cover)
             out.append({
-                "kind": kind, "id": iid, "tag": t, "name": names.get(t, ""), "score": round(sc * 100), "near": n,
+                "kind": kind, "id": iid, "tag": t, "name": names.get(t, ""), "score": round(sc * 100) if sc else None, "near": n,
                 "title": it.get("title") or (files[0] or {}).get("basename") or "",
                 # the page is opened from the phone too: no localhost address
                 "picture": re.sub(r"^https?://[^/]+", "", link), "tags": len(it.get("tags") or []),
@@ -13917,6 +13943,7 @@ def run_tag_review(stash, plugin_dir, tag=None, limit=40, skip=(), fresh=False, 
                     "why": (f"its marker at {_marker_clock(mk['times'][0])} looks like it" if mk["count"] == 1
                             else f"seen in {mk['count']} of its markers")} if mk and not (v and "frames" in v) else {}),
                 **({"aesthetic": facts[iid]["a"]} if kind == "image" and (facts.get(iid) or {}).get("a") is not None else {}),
+                **(semantic_evidence.get((key, str(t))) or {}),
             })
             if len(out) >= limit:
                 break
@@ -17738,6 +17765,31 @@ def run_diagnose(stash, plugin_dir):
                           f"Start Ollama - {helpme['ollama']}." + (f" From Stash in Docker the address is http://{local_host}:11434"
                           + ("; on Linux Docker, run Stash with network_mode: host and use http://127.0.0.1:11434" if host_os(env0) == "linux" else "")
                           + "." if docker else "") + " Set it under Setup: Ollama address."))
+
+    # Text semantics uses Ollama embeddings independently of the vision/judge model.
+    try:
+        emb_name = cfg["embedding_model"]
+        installed = [m.get("name") for m in _get_json(ai["url"] + "/api/tags").get("models", [])]
+        want_emb = emb_name if ":" in emb_name else emb_name + ":latest"
+        if want_emb not in installed:
+            out.append(_check("Text Semantics", "Embedding model", "fail", f"{emb_name} is not installed.",
+                              f"On the computer running Ollama, run: ollama pull {emb_name}"))
+        else:
+            meta = _get_json(ai["url"] + "/api/show", {"name": emb_name})
+            import urllib.request as _urlrequest
+            body = json.dumps({"model": emb_name, "input": ["classification: embedding health check"], "truncate": False}).encode()
+            req = _urlrequest.Request(ai["url"] + "/api/embed", data=body, headers={"Content-Type": "application/json"})
+            with _urlrequest.urlopen(req, timeout=30) as response:
+                embedded = json.loads(response.read().decode()).get("embeddings") or []
+            dim = len(embedded[0]) if embedded and isinstance(embedded[0], list) else 0
+            digest = meta.get("digest") or (meta.get("details") or {}).get("digest") or hashlib.sha256(
+                json.dumps(meta, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()
+            out.append(_check("Text Semantics", "Embedding model", "ok" if dim else "fail",
+                              f"{emb_name} answers; dimension {dim}; digest {str(digest)[:18]}.",
+                              "" if dim else "Check Ollama's embedding model endpoint and pull the model again."))
+    except Exception as e:
+        out.append(_check("Text Semantics", "Embedding model", "fail", str(e),
+                          f"Check Ollama, then run: ollama pull {cfg['embedding_model']}"))
 
     # --- face helper
     try:
