@@ -16,6 +16,7 @@ import sys
 import time
 import threading
 import unicodedata
+from collections import Counter
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -762,6 +763,8 @@ def _semantic_options(stash, cfg, plugin_dir, core):
     out["text_semantics_translate"] = bool(raw.get("text_semantics_translate"))
     out["text_semantics_target_language"] = str(raw.get("text_semantics_target_language") or
                                                    raw.get("tag_matching_language") or "en").strip()
+    out["text_semantics_tag_blacklist"] = [x.strip() for x in
+        str(raw.get("text_semantics_tag_blacklist") or "").split(",") if x.strip()]
     def number(key, default, low, high):
         try:
             value = float(cfg.get(key, raw.get(key, default)))
@@ -813,9 +816,13 @@ def evaluate_captions(stash, cfg, plugin_dir, preview=False, limit=None):
         tag_rows = _tag_names(stash)
         names = {str(tag["id"]): tag for tag in tag_rows if tag.get("name")}
         excluded = {str(x) for x in excluded}
+        blacklist = {name.casefold() for name in cfg.get("text_semantics_tag_blacklist", [])}
+        manual_blacklisted_ids = {tid for tid, tag in names.items()
+                                  if str(tag.get("name") or "").strip().casefold() in blacklist}
+        names = {tid: tag for tid, tag in names.items() if tid not in manual_blacklisted_ids}
+        excluded.update(manual_blacklisted_ids)
         with core.locked_tag_review_not(plugin_dir) as nots_saved:
             nots = {k: {str(x) for x in v} for k, v in nots_saved.items()}
-        base_key, model_digest = _evaluation_model_identity(cfg, names, excluded)
         stage_totals["setup"] = time.perf_counter() - stage
 
         total = stash.call("{ findImages(filter: {per_page: 0}) { count } }")["findImages"]["count"] or 0
@@ -855,6 +862,32 @@ def evaluate_captions(stash, cfg, plugin_dir, preview=False, limit=None):
                 if scanned == 1 or scanned % page_size == 0:
                     _report_progress(scanned, total, "Text semantics")
         stage_totals["corpus_scan"] = time.perf_counter() - stage
+
+        # Large image tag pools with almost no extracted dialogue do not make
+        # useful text prototypes. Recompute this from the current Stash corpus
+        # on every run so OCR or tag changes can bring a tag back automatically.
+        image_counts, caption_counts = Counter(), Counter()
+        for record in records:
+            for tid in record["tags"]:
+                image_counts[tid] += 1
+                if record["caption_original"]:
+                    caption_counts[tid] += 1
+        coverage_threshold = int(cfg.get("text_semantics_caption_coverage_threshold", 25))
+        automatic_blacklisted_ids = set()
+        if coverage_threshold > 0:
+            automatic_blacklisted_ids = {
+                tid for tid, count in image_counts.items()
+                if count > 20 and 100.0 * caption_counts.get(tid, 0) / count < coverage_threshold
+                and tid not in manual_blacklisted_ids and tid not in excluded
+            }
+        if automatic_blacklisted_ids:
+            names = {tid: tag for tid, tag in names.items() if tid not in automatic_blacklisted_ids}
+            excluded.update(automatic_blacklisted_ids)
+            for record in records:
+                record["excluded"].update(automatic_blacklisted_ids)
+        _log("info", "Text semantics caption coverage: %d tag(s) automatically excluded (over 20 tagged images and under %d%% caption coverage); %d manually blacklisted." %
+             (len(automatic_blacklisted_ids), coverage_threshold, len(manual_blacklisted_ids)))
+        base_key, model_digest = _evaluation_model_identity(cfg, names, excluded)
 
         minimum = int(cfg.get("sound_alike_min_caption_chars", 30))
         caption_entries = [(r["id"], r["caption"]) for r in records if _eligible_caption(r["caption"], minimum)]

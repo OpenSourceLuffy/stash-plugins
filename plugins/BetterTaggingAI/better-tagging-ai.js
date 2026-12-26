@@ -1547,7 +1547,7 @@
     ["Top bar", ["hideNavReview", "hideNavSearch"]],
     ["New items", ["aiAuto", "aiNewAll", "aiTitleKinds", "aiNewDetails", "aiNewPhotoStudios", "aiNightly"]],
     ["Tags", ["aiTagKinds", "aiTagCount", "aiMaxTags", "aiSkipTagged", "aiIncludeOrganized", "aiNoAutoTag", "aiLookSuggest", "aiLookAim", "tagSkipTags", "tagChildNoTeach", "tagNoContext", "aiPickSupport", "tagWeightLook", "tagWeightPerformer", "tagWeightGallery", "tagWeightTogether", "tagWeightStudio", "tagContextLookMin", "tagParentOnly", "tagStrict", "tagNeedsPerformer", "tagNeedsGallery", "tagNeedsContext", "tagNeedsContextFrom", "reviewTagOrder", "reviewBatchMax", "tagSynonyms"]],
-    ["Text Semantics", ["embedding_model", "sound_alike_w_max", "sound_alike_shrinkage_k", "sound_alike_min_caption_chars", "sound_alike_medium_threshold", "sound_alike_high_threshold", "max_suggestions_per_image", "visual_text_heavy_caption_chars", "text_semantics_target_language", "text_semantics_translate", "overwrite_captions", "text_semantics_max_dimension", "text_semantics_min_characters", "textSemanticsOcrUrl"]],
+    ["Text Semantics", ["embedding_model", "sound_alike_w_max", "sound_alike_shrinkage_k", "sound_alike_min_caption_chars", "sound_alike_medium_threshold", "sound_alike_high_threshold", "max_suggestions_per_image", "text_semantics_tag_blacklist", "text_semantics_caption_coverage_threshold", "visual_text_heavy_caption_chars", "text_semantics_target_language", "text_semantics_translate", "overwrite_captions", "text_semantics_max_dimension", "text_semantics_min_characters", "textSemanticsOcrUrl"]],
     ["Faces", ["faceAutoAssign", "faceOnlyFavourites", "faceMinItems", "faceSkipTags", "faceAutoMin", "faceSuggestMin", "faceLookSuggest", "faceLookAgree", "faceLookAgreeAdd", "faceLookAddAnyway"]],
     ["Markers & poses", ["aiMarkerTag", "aiMarkerNoStart", "markerTagsStayOnMarker", "poseTags"]],
     ["Scene covers", ["coverReplaceScraped", "coverReplacePicked", "coverReplaceOrganized"]],
@@ -5474,8 +5474,14 @@ const plainClick = (e) => {
   }
   const listAdd = (name) => (v) => { const l = String(v || "").split(",").map((x) => x.trim()).filter(Boolean);
     return l.some((x) => x.toLowerCase() === name.toLowerCase()) ? l.join(", ") : [...l, name].join(", "); };
+  const listAddMany = (names) => (v) => {
+    const l = String(v || "").split(",").map((x) => x.trim()).filter(Boolean);
+    for (const name of names || []) if (name && !l.some((x) => x.toLowerCase() === name.toLowerCase())) l.push(name);
+    return l.join(", ");
+  };
   const listRemove = (name) => (v) => String(v || "").split(",").map((x) => x.trim()).filter((x) => x && x.toLowerCase() !== name.toLowerCase()).join(", ");
   const SETTING_NAMES = { aiTagCount: "AI: how many of your tags it chooses from", excludeTags: "Tags to ignore", tagSkipTags: "Tags: skip items with these tags",
+    text_semantics_tag_blacklist: "Text Semantics: tags to exclude",
     tagNeedsContext: "Tags: only suggest these when a performer, gallery or studio has it",
     markerTagsStayOnMarker: "Markers: don't add a marker's tags to its scene",
     faceSkipTags: "Faces: skip items with these tags",
@@ -5514,6 +5520,7 @@ const plainClick = (e) => {
     "pick-setting:tagNeedsPerformer": "Only for items whose performer has the tag themselves",
     "pick-setting:tagNeedsGallery": "Only for pictures whose gallery has the tag",
     "pick-setting:tagSkipTags": "Its items don't teach or get look-alike tags",
+    "pick-setting:text_semantics_tag_blacklist": "Not used for tag-name embeddings or semantic recommendations",
   };
   const HEALTH_ROWS = 5;  // a finding's list shows this many until "Show all"
   const fixSig = (a) => (a.kind === "fix" ? a.op + (a.which ? ":" + a.which : "") : a.kind + ":" + (a.key || ""));
@@ -5525,6 +5532,7 @@ const plainClick = (e) => {
     "pick-setting:tagParentOnly": "Suggest their child tags instead", "pick-setting:tagStrict": "Only when very sure",
     "face_forget:bad": "Forget their faces from drawings / wrong items",
     "pick-setting:tagNeedsPerformer": "Only with their performer", "pick-setting:tagNeedsGallery": "Only with their gallery",
+    "pick-setting:text_semantics_tag_blacklist": "Exclude from Text Semantics",
   };
 
   // does one fix: {done, undo} (undo: a function, or null when it can't be undone); null when nothing was done
@@ -5534,14 +5542,16 @@ const plainClick = (e) => {
       const r = await ask({ mode: "health_fix", fix: a });
       return { done: r.done, undo: r.undo ? () => ask({ mode: "health_fix", fix: r.undo }) : null };
     }
-    if (a.kind === "setting" || a.kind === "pick-setting" || a.kind === "remove-setting") {
+    if (a.kind === "setting" || a.kind === "pick-setting" || a.kind === "pick-setting-many" || a.kind === "remove-setting") {
       const d = await gql("{ configuration { plugins } }");
       const prev = (((d.configuration.plugins || {})[a.plugin]) || {})[a.key];
       const sname = SETTING_NAMES[a.key] || a.key;
       const fn = a.kind === "setting" ? () => (typeof a.value === "boolean" ? a.value : String(a.value))
-        : a.kind === "pick-setting" ? listAdd(tag.name) : listRemove(a.value);
+        : a.kind === "pick-setting" ? listAdd(tag.name) : a.kind === "pick-setting-many" ? listAddMany(a.values) : listRemove(a.value);
       await changeSetting(a.plugin, a.key, fn);
-      return { done: a.kind === "pick-setting" ? `${tag.name} added to "${sname}"` : a.kind === "remove-setting" ? `${a.value} taken out of "${sname}"`
+      return { done: a.kind === "pick-setting" ? `${tag.name} added to "${sname}"`
+        : a.kind === "pick-setting-many" ? `${(a.values || []).length} tag(s) added to "${sname}"`
+          : a.kind === "remove-setting" ? `${a.value} taken out of "${sname}"`
         : `"${sname}" ${typeof a.value === "boolean" ? "turned " + (a.value ? "on" : "off") : "set to " + a.value}`,
         undo: () => changeSetting(a.plugin, a.key, () => prev) };
     }

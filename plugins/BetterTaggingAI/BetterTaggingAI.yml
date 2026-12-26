@@ -360,6 +360,14 @@ settings:
     displayName: "Text Semantics: maximum sound-alike suggestions per image"
     description: "Maximum number of new sound-alike suggestions for each image. Default 3."
     type: NUMBER
+  text_semantics_tag_blacklist:
+    displayName: "Text Semantics: tags to exclude"
+    description: "Comma-separated tag names excluded from tag-name embeddings and all semantic recommendations. Empty by default."
+    type: STRING
+  text_semantics_caption_coverage_threshold:
+    displayName: "Text Semantics: caption coverage exclusion threshold (%)"
+    description: "At each semantic evaluation, tags on more than 20 images are automatically excluded when fewer than this percentage of their tagged images have extracted text. Healthy Tags offers manual blacklist buttons for tags on 20 or fewer images. Default 25; set to 0 to disable automatic exclusion and these recommendations."
+    type: NUMBER
   text_semantics_target_language:
     displayName: "Text Semantics: target language for translation"
     description: "Language code or name for optional OCR-time caption translation (for example, en or English). Default en. The original caption is always kept."
