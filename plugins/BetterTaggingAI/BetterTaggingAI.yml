@@ -319,7 +319,7 @@ tasks:
     defaultArgs:
       mode: "text_semantics_extract"
   - name: "Text Semantics: evaluate image captions for tags"
-    description: "Finds image tags supported by extracted caption text and queues them under Review → Tags → Suggested."
+    description: "Uses embedding similarity between image captions and shrinkage-weighted tag prototypes, then queues matches under Review → Tags → Suggested."
     defaultArgs:
       mode: "text_semantics_evaluate"
   - name: "Text Semantics: preview suggestions on 10 images"
@@ -327,7 +327,7 @@ tasks:
     defaultArgs:
       mode: "text_semantics_preview"
   - name: "Text Semantics: clear local cache"
-    description: "Clears extracted-text and semantic matching caches, and removes caption, language, translation, and text_extracted custom fields from Stash images."
+    description: "Clears extracted-text and semantic caches, and removes caption, language, translation, and text_extracted custom fields from Stash images. Reusable tag-name embeddings are retained."
     defaultArgs:
       mode: "text_semantics_clear"
 
@@ -336,13 +336,33 @@ settings:
     displayName: "Text Semantics: Ollama embedding model"
     description: "Required for semantic text matching. Default embeddinggemma-2:270m; install it with ollama pull embeddinggemma-2:270m."
     type: STRING
-  sound_alike_top_k:
-    displayName: "Text Semantics: candidate tags per caption"
-    description: "Maximum candidate tags recalled by embedding similarity. Default 20."
+  sound_alike_w_max:
+    displayName: "Text Semantics: maximum caption influence on tag prototype"
+    description: "Maximum weight of captions already tagged with a candidate tag. Default 0.35."
+    type: NUMBER
+  sound_alike_shrinkage_k:
+    displayName: "Text Semantics: tag prototype shrinkage"
+    description: "Pseudo-count controlling how quickly tagged captions influence the tag-name vector. Default 5."
+    type: NUMBER
+  sound_alike_min_caption_chars:
+    displayName: "Text Semantics: minimum caption length for tag matching"
+    description: "Minimum non-whitespace characters used for matching and prototype examples. Default 30."
+    type: NUMBER
+  sound_alike_medium_threshold:
+    displayName: "Text Semantics: Medium cosine threshold"
+    description: "Minimum raw cosine score for a Medium sound-alike suggestion. Default 0.35."
+    type: NUMBER
+  sound_alike_high_threshold:
+    displayName: "Text Semantics: High cosine threshold"
+    description: "Minimum raw cosine score for a High sound-alike suggestion. Default 0.45."
+    type: NUMBER
+  max_suggestions_per_image:
+    displayName: "Text Semantics: maximum sound-alike suggestions per image"
+    description: "Maximum number of new sound-alike suggestions for each image. Default 3."
     type: NUMBER
   tag_matching_language:
     displayName: "Text Semantics: matching language"
-    description: "Translate captions to this language for matching when needed. Default en; empty disables translation."
+    description: "Reserved for optional OCR-time translation in a later Text Semantics phase. No translation is performed by cosine matching. Default en."
     type: STRING
   overwrite_captions:
     displayName: "Text Semantics: overwrite existing captions"

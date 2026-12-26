@@ -1,6 +1,7 @@
+import array
+import contextlib
 import pathlib
 import sys
-import contextlib
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -10,184 +11,203 @@ import text_semantics as ts
 
 
 class FakeStash:
-    def call(self, query, variables=None):
-        return {"findTags": {"tags": [{"id": "1", "name": "tattoo", "aliases": ["ink"]}]}}
+    url = "fake://stash"
 
-
-class FakeImageStash:
-    def __init__(self, custom_fields=None):
-        self.custom_fields = custom_fields or {}
+    def __init__(self, images=None):
+        self.images = images or []
         self.mutations = []
 
     def call(self, query, variables=None):
-        if "count" in query:
-            return {"findImages": {"count": 1}}
-        if "findImages" in query:
-            return {"findImages": {"images": [{"id": "7", "custom_fields": self.custom_fields,
-                "visual_files": [{"path": x, "basename": x} for x in ("a", "b", "c", "d")]}]}}
-        self.mutations.append(variables["input"])
-        return {"imageUpdate": {"id": "7"}}
-
-
-class FakeEvalStash:
-    def __init__(self):
-        self.caption = "same caption"
-
-    def call(self, query, variables=None):
         if "findTags" in query:
-            return {"findTags": {"tags": [{"id": "1", "name": "tattoo", "aliases": ["ink"]}]}}
+            return {"findTags": {"tags": [
+                {"id": "1", "name": "tattoo", "aliases": ["ink"]},
+                {"id": "2", "name": "animal", "aliases": []},
+            ]}}
         if "count" in query:
-            return {"findImages": {"count": 1}}
-        return {"findImages": {"images": [{"id": "7", "title": "test", "tags": [],
-            "custom_fields": {"caption": self.caption, "caption_lang": "en"}, "visual_files": []}]}}
+            return {"findImages": {"count": len(self.images)}}
+        if "findImages" in query:
+            return {"findImages": {"images": self.images}}
+        self.mutations.append(variables["input"])
+        return {"imageUpdate": {"id": "1"}}
+
+
+def _image(iid, caption, tags=()):
+    return {"id": str(iid), "title": "image %s" % iid,
+            "tags": [{"id": str(t), "name": "tag %s" % t} for t in tags],
+            "custom_fields": {"caption": caption, "caption_lang": ""}, "visual_files": []}
 
 
 class TextSemanticsTests(unittest.TestCase):
     def setUp(self):
         ts._MODEL_DIGEST_MEMORY.clear()
         ts._TAG_MEMORY.clear()
-        ts._VECTOR_MEMORY.clear()
         self.temp = tempfile.TemporaryDirectory()
         self.plugin_dir = self.temp.name
-        self.cfg = {"ai": {"url": "http://ollama", "model": "judge:latest"},
-                    "embedding_model": "embed:latest", "sound_alike_top_k": 20,
-                    "tag_matching_language": "en"}
+        self.cfg = {"ai": {"url": "http://ollama", "model": "unused:latest"},
+                    "embedding_model": "embed:latest", "sound_alike_w_max": 0.35,
+                    "sound_alike_shrinkage_k": 5, "sound_alike_min_caption_chars": 30,
+                    "sound_alike_medium_threshold": 0.35, "sound_alike_high_threshold": 0.45,
+                    "max_suggestions_per_image": 3}
 
     def tearDown(self):
         self.temp.cleanup()
 
-    def test_clear_cache_keeps_tag_vectors(self):
+    def test_clear_cache_removes_caption_vectors_but_keeps_tag_vectors(self):
         db = ts._db(self.plugin_dir)
         db.execute("INSERT INTO extraction(item_id,text) VALUES('1','caption')")
-        db.execute("INSERT INTO textless(item_id,fingerprint,model) VALUES('2','f','vision')")
-        db.execute("INSERT INTO translations(hash,target,text) VALUES('h','en','caption')")
-        db.execute("INSERT INTO evaluated(item_id,hash,model,digest) VALUES('1','h','judge','d')")
-        db.execute("INSERT INTO suggestions(item_id,tag_id,tier) VALUES('1','2','good')")
-        db.execute("INSERT INTO vectors(key,digest,dim,prefix,data) VALUES('v','d',1,'p',x'00000000')")
+        db.execute("INSERT INTO textless(item_id,fingerprint,model) VALUES('2','f','rapidocr')")
+        db.execute("INSERT INTO evaluated(item_id,hash,model,digest) VALUES('1','h','old','d')")
+        db.execute("INSERT INTO suggestions(item_id,tag_id,tier) VALUES('1','2','High')")
+        db.execute("INSERT INTO text_embeddings VALUES('tag','tag-hash','tag-hash','embed','d',2,?,x'0000803f00000000')",
+                   (ts._EMBED_PREFIX_VERSION,))
+        db.execute("INSERT INTO text_embeddings VALUES('caption','1','caption-hash','embed','d',2,?,x'0000803f00000000')",
+                   (ts._EMBED_PREFIX_VERSION,))
         db.commit(); db.close()
         counts = ts.clear_cache(self.plugin_dir)
-        self.assertEqual(counts["extraction"], 1)
+        self.assertEqual(counts["caption_embeddings"], 1)
         db = ts._db(self.plugin_dir)
         self.assertEqual(db.execute("SELECT COUNT(*) FROM suggestions").fetchone()[0], 0)
-        self.assertEqual(db.execute("SELECT COUNT(*) FROM vectors").fetchone()[0], 1)
+        self.assertEqual(db.execute("SELECT kind FROM text_embeddings").fetchall(), [("tag",)])
         db.close()
 
-    @patch("text_semantics._embed")
-    @patch("text_semantics._json")
-    def test_match_validates_judged_ids_and_keeps_tier(self, mock_json, mock_embed):
-        mock_json.side_effect = [
-            {"digest": "digest-a"},
-            {"response": '{"matches":[{"id":"1","tier":"good","rationale":"Visible word"},{"id":"999","tier":"strong"},{"id":"1","tier":"weak"}]}'},
-        ]
-        mock_embed.side_effect = [[[1.0, 0.0]], [[0.9, 0.1], [0.8, 0.2]]]
-        got = ts.match_text(FakeStash(), self.cfg, self.plugin_dir, "tattoo text", "en", item_key="image:5")
-        self.assertEqual(len(got), 1)
-        self.assertEqual(got[0]["sound_alike_tier"], "good")
-        self.assertEqual(got[0]["rationale"], "Visible word")
-        self.assertEqual(got[0]["digest"], "digest-a")
-        self.assertGreaterEqual(ts.last_stage_timings()["judge"], 0)
-
-    def test_text_is_nfc_normalized(self):
-        self.assertEqual(ts._text("e\u0301"), "é")
-
-    def test_chunks_overlap(self):
-        chunks = ts._text_chunks("x" * 2700, size=1200, overlap=180)
-        self.assertGreaterEqual(len(chunks), 3)
-        self.assertTrue(chunks[0][-180:] == chunks[1][:180])
-
-    def test_png_dimensions_and_downscale_threshold(self):
-        small = b"\x89PNG\r\n\x1a\n" + b"\0" * 8 + (1200).to_bytes(4, "big") + (800).to_bytes(4, "big")
-        self.assertEqual(ts._image_dimensions(small), (1200, 800))
-        unchanged, did_resize = ts._downscale_image(None, small, 2048)
-        self.assertIs(unchanged, small)
-        self.assertFalse(did_resize)
-
-    @patch("text_semantics.subprocess.run")
-    def test_large_image_downscales_to_configured_long_edge(self, run):
-        import btt_core
-        large = b"\x89PNG\r\n\x1a\n" + b"\0" * 8 + (6000).to_bytes(4, "big") + (4000).to_bytes(4, "big")
-        run.return_value = type("Proc", (), {"returncode": 0, "stdout": b"smaller-png", "stderr": b""})()
-        with patch.object(btt_core, "ffmpeg_path", return_value="ffmpeg"):
-            resized, did_resize = ts._downscale_image(FakeEvalStash(), large, 1600)
-        self.assertEqual(resized, b"smaller-png")
-        self.assertTrue(did_resize)
-        command = run.call_args.args[0]
-        self.assertIn("scale=w='min(1600,iw)':h='min(1600,ih)':force_original_aspect_ratio=decrease", command)
-
-    @patch("text_semantics._downscale_image", side_effect=lambda _stash, data, _max: (data, False))
-    @patch("text_semantics._image_bytes")
-    @patch("text_semantics._json")
-    def test_extraction_reads_each_file_isolates_failures_and_deduplicates_text(self, mock_json, mock_bytes, _mock_downscale):
-        mock_bytes.side_effect = [(b"one", "f1"), (b"one", "f1"), (b"two", "f2"), RuntimeError("bad file")]
-        mock_json.side_effect = [
-            {"response": '{"text":"First word","language":"en"}'},
-            {"response": '{"text":"Deux mots","language":"fr"}'},
-        ]
-        stash = FakeImageStash()
-        got = ts.extract_image_text(stash, {"ai": {"url": "http://ollama", "model": "judge"}, "vision_model": "vision"}, self.plugin_dir)
-        self.assertEqual(got["done"], 1)
-        self.assertEqual(got["failed"], 1)
-        fields = stash.mutations[0]["custom_fields"]["partial"]
-        self.assertEqual(fields["caption"], "First word\n\nDeux mots")
-        self.assertEqual(fields["caption_lang"], "mul")
-
-    @patch("text_semantics._downscale_image", side_effect=lambda _stash, data, _max: (data, False))
-    @patch("text_semantics._image_bytes", return_value=(b"same", "fingerprint"))
-    @patch("text_semantics._json", return_value={"response": '{"text":"","language":"en"}'})
-    def test_textless_cache_uses_file_fingerprint_and_model_and_keeps_existing_caption(self, mock_json, _mock_bytes, _mock_downscale):
-        stash = FakeImageStash({"caption": "keep this"})
-        cfg = {"ai": {"url": "http://ollama", "model": "judge"}, "vision_model": "vision"}
-        ts.extract_image_text(stash, cfg, self.plugin_dir, overwrite=True)
-        ts.extract_image_text(stash, cfg, self.plugin_dir, overwrite=True)
-        self.assertEqual(mock_json.call_count, 1)
-        self.assertEqual(stash.mutations, [])
-        cfg["vision_model"] = "vision-next"
-        ts.extract_image_text(stash, cfg, self.plugin_dir, overwrite=True)
-        self.assertEqual(mock_json.call_count, 2)
-
-    @patch("text_semantics._embed")
-    @patch("text_semantics._json")
-    def test_translation_is_cached_and_embedded_with_original(self, mock_json, mock_embed):
-        mock_json.side_effect = [
-            {"digest": "d"}, {"response": "tattoo"},
-            {"response": '{"matches":[{"id":"1","tier":"strong","rationale":"Text says tattoo"}]}'},
-        ]
-        mock_embed.side_effect = [[[1.0, 0.0]], [[0.8, 0.2], [0.9, 0.1]], [[0.9, 0.1]]]
-        result = ts.match_text(FakeStash(), self.cfg, self.plugin_dir, "日本語の文字", "ja", item_key="image:7")
-        self.assertEqual(result[0]["sound_alike_tier"], "strong")
-        translations = [call.args[2] for call in mock_embed.call_args_list]
-        self.assertIn(["classification: tattoo"], translations)
-        self.assertEqual(mock_json.call_args_list[1].args[0], "http://ollama/api/generate")
+    def test_legacy_tag_vectors_are_migrated_only_for_matching_prefix(self):
         db = ts._db(self.plugin_dir)
-        self.assertEqual(db.execute("SELECT COUNT(*) FROM translations").fetchone()[0], 1)
+        db.execute("CREATE TABLE vectors(key TEXT PRIMARY KEY,digest TEXT,dim INTEGER,prefix TEXT,data BLOB)")
+        db.execute("INSERT INTO vectors VALUES('old','d',2,?,x'0000803f00000000')", (ts._EMBED_PREFIX,))
+        db.commit(); db.close()
+        db = ts._db(self.plugin_dir)
+        self.assertEqual(db.execute("SELECT kind,item_key,model_digest FROM text_embeddings").fetchone(), ("tag", "old", "d"))
+        self.assertIsNone(db.execute("SELECT name FROM sqlite_master WHERE name='vectors'").fetchone())
         db.close()
 
-    @patch("text_semantics.match_text")
-    @patch("text_semantics._model_digest", side_effect=lambda _url, model: model + "-digest")
-    @patch("text_semantics._embed", return_value=[[1.0, 0.0]])
-    def test_evaluated_cache_skips_only_semantic_work_and_invalidates(self, _embed, _digest, match):
+    def test_legacy_gemma_suggestions_are_hidden_until_evaluation_replaces_them(self):
+        db = ts._db(self.plugin_dir)
+        db.execute("INSERT INTO suggestions(item_id,tag_id,tier,rationale) VALUES('1','2','good','legacy')")
+        db.commit(); db.close()
+        self.assertEqual(ts.suggestions(self.plugin_dir), [])
+        db = ts._db(self.plugin_dir)
+        self.assertEqual(db.execute("SELECT count(*) FROM suggestions").fetchone()[0], 1)
+        db.close()
+
+    def test_normalization_and_vector_guards(self):
+        self.assertEqual(ts._text("e\u0301"), "é")
+        self.assertIsNone(ts._unit_vector([0.0, 0.0]))
+        self.assertIsNone(ts._unit_vector([float("nan"), 1]))
+        with self.assertRaises(ValueError):
+            ts._dot([1.0], [1.0, 0.0])
+        self.assertAlmostEqual(ts._dot(ts._unit_vector([3, 4]), ts._unit_vector([3, 4])), 1.0)
+
+    def test_cjk_length_gate_counts_non_whitespace_characters(self):
+        self.assertTrue(ts._eligible_caption("日本語" * 10, 30))
+        self.assertFalse(ts._eligible_caption("短い文章です", 30))
+        self.assertFalse(ts._eligible_caption("a" * 29 + " ", 30))
+
+    def test_shrinkage_zero_k_and_large_counts(self):
+        names = {"1": {"id": "1", "name": "tag", "aliases": []}}
+        anchor = ts._unit_vector([1, 0])
+        orthogonal = ts._unit_vector([0, 1])
+        tag_vectors = {"tag-hash": anchor}
+        names["1"]["name"] = "tag"
+        tag_vectors[ts.hashlib.sha256(b"tag").hexdigest()] = anchor
+
+        cold = ts._build_prototypes(names, tag_vectors, [])["1"]
+        self.assertEqual(cold["n"], 0)
+        self.assertEqual(cold["alpha"], 0)
+        self.assertAlmostEqual(ts._dot(cold["aliases"][0]["prototype"], anchor), 1.0)
+
+        k_records = [{"vectors": [orthogonal], "tags": {"1"}} for _ in range(5)]
+        at_k = ts._build_prototypes(names, tag_vectors, k_records)["1"]
+        self.assertAlmostEqual(at_k["alpha"], 0.175)
+        expected = ts._unit_vector([0.825, 0.175])
+        self.assertAlmostEqual(ts._dot(at_k["aliases"][0]["prototype"], expected), 1.0, places=5)
+
+        many = ts._build_prototypes(names, tag_vectors,
+            [{"vectors": [orthogonal], "tags": {"1"}} for _ in range(1000)])["1"]
+        self.assertAlmostEqual(many["alpha"], 0.35 * 1000 / 1005)
+
+    def test_alias_max_pool_thresholds_exclusions_and_cap(self):
+        names = {}
+        tag_vectors = {}
+        for index in range(5):
+            tid = str(index + 1)
+            alias = "tag" + tid
+            names[tid] = {"id": tid, "name": alias, "aliases": []}
+            tag_vectors[ts.hashlib.sha256(alias.encode()).hexdigest()] = ts._unit_vector([1, 0])
+        prototypes = ts._build_prototypes(names, tag_vectors, [])
+        record = {"caption": "x" * 30, "vectors": [ts._unit_vector([1, 0])], "tags": set()}
+        got = ts._score_record(record, prototypes, {"5"}, self.cfg)
+        self.assertEqual([item["id"] for item in got], ["1", "2", "3"])
+        self.assertTrue(all(item["sound_alike_tier"] == "High" for item in got))
+        self.assertTrue(all(item["cosine"] == 1.0 for item in got))
+
+        alias_name = "needle"
+        tag = {"1": {"id": "1", "name": "broad", "aliases": [alias_name]}}
+        anchors = {ts.hashlib.sha256(b"broad").hexdigest(): ts._unit_vector([0, 1]),
+                   ts.hashlib.sha256(alias_name.encode()).hexdigest(): ts._unit_vector([1, 0])}
+        alias_match = ts._score_record(record, ts._build_prototypes(tag, anchors, []), set(), self.cfg)[0]
+        self.assertEqual(alias_match["matched_alias"], alias_name)
+
+    @patch("text_semantics._model_digest", return_value="embed-digest")
+    @patch("text_semantics._json")
+    def test_evaluation_uses_only_embed_and_builds_cached_prototypes(self, mock_json, _digest):
+        caption_tagged = "This caption contains tattoo dialogue and enough words for matching."
+        caption_query = "This caption contains tattoo dialogue and enough words for matching too."
+        stash = FakeStash([_image(1, caption_query), _image(2, caption_tagged, ["1"])])
+
+        def embed(url, body=None, **kwargs):
+            self.assertTrue(url.endswith("/api/embed"), url)
+            out = []
+            for value in body["input"]:
+                if value.endswith("health check") or "tattoo" in value or "ink" in value:
+                    out.append([1.0, 0.0])
+                else:
+                    out.append([0.0, 1.0])
+            return {"embeddings": out}
+
+        mock_json.side_effect = embed
         import btt_core
-        stash = FakeEvalStash()
-        cfg = dict(self.cfg)
-        cfg["ai"] = dict(self.cfg["ai"])
-        with patch.object(btt_core, "tag_lookup", return_value=({"1": "tattoo"}, set())), \
+        with patch.object(ts, "_require_rapidocr", return_value=("http://ocr", "v1")), \
+             patch.object(btt_core, "tag_lookup", return_value=({"1": "tattoo", "2": "animal"}, set())), \
              patch.object(btt_core, "locked_tag_review_not", side_effect=lambda _p: contextlib.nullcontext({})), \
              patch.object(btt_core, "removed_tags", return_value=set()), \
-             patch.object(btt_core, "implied_tags", return_value=set()), \
-             patch.object(btt_core, "load_look_index") as look_analysis:
-            match.return_value = [ts.SemanticTagMatch(id="1", name="tattoo", sound_alike_tier="good", rationale="shown",
-                language="en", model="judge:latest", embedding_model="embed:latest", digest="d", cosine=.8)]
-            ts.evaluate_captions(stash, cfg, self.plugin_dir)
-            ts.evaluate_captions(stash, cfg, self.plugin_dir)
-            self.assertEqual(match.call_count, 1)
-            stash.caption = "caption changed"
-            ts.evaluate_captions(stash, cfg, self.plugin_dir)
-            self.assertEqual(match.call_count, 2)
-            cfg["ai"]["model"] = "judge-next:latest"
-            ts.evaluate_captions(stash, cfg, self.plugin_dir)
-            self.assertEqual(match.call_count, 3)
-            look_analysis.assert_not_called()
-        self.assertFalse(pathlib.Path(self.plugin_dir, "ai_done.json").exists())
+             patch.object(btt_core, "implied_tags", return_value=set()):
+            result = ts.evaluate_captions(stash, self.cfg, self.plugin_dir)
+            self.assertEqual(result, 2)
+            db = ts._db(self.plugin_dir)
+            row = db.execute("SELECT tier,rationale,cosine FROM suggestions WHERE item_id='1' AND tag_id='1'").fetchone()
+            self.assertEqual(row[0], "High")
+            self.assertIn("tagged captions", row[1])
+            self.assertGreaterEqual(row[2], 0.45)
+            self.assertEqual(db.execute("SELECT count(*) FROM evaluated").fetchone()[0], 2)
+            db.close()
+            self.assertTrue(mock_json.called)
+            self.assertTrue(all(call.args[0].endswith("/api/embed") for call in mock_json.call_args_list))
+            calls = mock_json.call_count
+            ts.evaluate_captions(stash, self.cfg, self.plugin_dir)
+            self.assertEqual(mock_json.call_count, calls + 1)  # health probe only; both caption vectors and tag vectors are reused
+            stash.images[0]["custom_fields"]["caption"] += " Changed."
+            ts.evaluate_captions(stash, self.cfg, self.plugin_dir)
+            self.assertEqual(mock_json.call_count, calls + 3)  # health probe plus the one changed caption
+
+    @patch("text_semantics._model_digest", return_value="embed-digest")
+    @patch("text_semantics._json")
+    def test_preview_scores_ten_without_review_or_stash_mutations(self, mock_json, _digest):
+        captions = [_image(i, "This caption contains enough visible text for a preview run %s." % i, ["1"] if i == 2 else [])
+                    for i in range(1, 13)]
+        stash = FakeStash(captions)
+        mock_json.side_effect = lambda url, body=None, **kw: {"embeddings": [[1.0, 0.0] for _ in body["input"]]}
+        import btt_core
+        with patch.object(ts, "_require_rapidocr", return_value=("http://ocr", "v1")), \
+             patch.object(btt_core, "tag_lookup", return_value=({"1": "tattoo"}, set())), \
+             patch.object(btt_core, "locked_tag_review_not", side_effect=lambda _p: contextlib.nullcontext({})), \
+             patch.object(btt_core, "removed_tags", return_value=set()), \
+             patch.object(btt_core, "implied_tags", return_value=set()):
+            self.assertEqual(ts.evaluate_captions(stash, self.cfg, self.plugin_dir, preview=True, limit=10), 10)
+        self.assertEqual(stash.mutations, [])
+        db = ts._db(self.plugin_dir)
+        self.assertEqual(db.execute("SELECT count(*) FROM suggestions").fetchone()[0], 0)
+        self.assertEqual(db.execute("SELECT count(*) FROM evaluated").fetchone()[0], 0)
+        db.close()
 
 
 if __name__ == "__main__":
