@@ -14062,10 +14062,11 @@ def run_semantic_review(stash, plugin_dir, tag=None, limit=40, skip=()):
     cfg = settings(stash, plugin_dir)
     live, excluded = tag_lookup(stash, cfg, plugin_dir)
     semantic_blacklist = {x.strip().casefold() for x in cfg.get("text_semantics_tag_blacklist", []) if x.strip()}
-    have = all_item_tags(stash)
+    have, live_updated_at, live_titles = text_semantics.live_image_tags(stash, plugin_dir)
     tag_ancestors(stash)
     try:
-        refresh = text_semantics.refresh_live_corpus(stash, cfg, plugin_dir, have, excluded)
+        refresh = text_semantics.refresh_live_corpus(
+            stash, cfg, plugin_dir, have, excluded, live_updated_at, live_titles)
     except Exception as exc:
         log("warning", f"Text Semantics could not refresh changed tags: {exc}")
         return {"items": [], "total": 0, "groups": [],
@@ -14076,7 +14077,7 @@ def run_semantic_review(stash, plugin_dir, tag=None, limit=40, skip=()):
     skip = set(skip or ())
     want = str(tag) if tag else None
     rows = []
-    for iid, tid, tier, rationale, lang, model, digest, embedding_model, cosine in text_semantics.suggestions(plugin_dir):
+    for iid, tid, tier, rationale, lang, model, digest, embedding_model, cosine, title in text_semantics.suggestions(plugin_dir):
         iid, tid = str(iid), str(tid)
         key = "image:" + iid
         current = have.get(key, ())
@@ -14088,25 +14089,21 @@ def run_semantic_review(stash, plugin_dir, tag=None, limit=40, skip=()):
                      "score": round(float(cosine) * 100), "sound_alike_tier": tier,
                      "sound_alike_cosine": float(cosine), "rationale": rationale,
                      "semantic_language": lang, "semantic_model": model,
-                     "semantic_embedding_model": embedding_model, "semantic_digest": digest})
+                     "semantic_embedding_model": embedding_model, "semantic_digest": digest,
+                     "title": title or ""})
     rows.sort(key=lambda item: (-item["sound_alike_cosine"], int(item["id"]), int(item["tag"])))
     total = len(rows)
     groups = [{"id": tid, "name": live.get(tid, tid), "count": count}
               for tid, count in Counter(item["tag"] for item in rows).most_common()]
     rows = rows[:max(0, int(limit))]
-    image_ids = sorted({item["id"] for item in rows}, key=int)
-    images = {str(item["id"]): item for item in find_by_ids(
-        stash, "findImages", "images", image_ids, TAG_REVIEW_FIELDS["image"])} if image_ids else {}
+    deleted_ids = {iid for iid, updated in live_updated_at.items() if updated == "__deleted__"}
     out = []
     for item in rows:
-        image = images.get(item["id"])
-        if not image or item["tag"] in {str(t["id"]) for t in image.get("tags") or []}:
+        if item["id"] in deleted_ids:
             continue
-        files = image.get("visual_files") or [{}]
-        link = (image.get("paths") or {}).get("image") or ""
-        out.append({**item, "title": image.get("title") or (files[0] or {}).get("basename") or "",
-                    "picture": re.sub(r"^https?://[^/]+", "", link),
-                    "tags": len(image.get("tags") or [])})
+        out.append({**item,
+                    "picture": "/image/%s/thumbnail" % item["id"],
+                    "tags": len(have.get("image:" + item["id"], ()))})
     return {"items": out, "total": total, "groups": groups,
             **({"note": refresh["note"]} if refresh.get("updated") else {})}
 
