@@ -1972,8 +1972,46 @@ const plainClick = (e) => {
     new: { ...REVIEW_MODES.new, base: "new", label: "New", card: true },
     tags: { ...REVIEW_MODES.tags, base: "tags", label: "Suggested" },
     tags_semantics: { ...REVIEW_MODES.tags, base: "tags", label: "Suggested",
+      keyOf: (it) => `${it.kind}:${it.id}:${it.tag}`,
       load: (only, skip) => ask({ mode: "semantic_review", tag: only || null, limit: 40, skip }),
-      batchLoad: (gid) => ask({ mode: "semantic_review", tag: gid, limit: 400 }),
+      batchLoad: (gid, fresh, skip) => ask({ mode: "semantic_review", tag: gid, limit: 400, skip }),
+      yes: async (it) => {
+        await setOnItem(it, "tag_ids", it.tag, "ADD");
+        await ask({ mode: "text_semantics_feedback", image_id: it.id, tag_id: it.tag, action: "yes" });
+      },
+      no: (it) => ask({ mode: "text_semantics_feedback", image_id: it.id, tag_id: it.tag, action: "no" }),
+      undoYes: async (it) => {
+        await setOnItem(it, "tag_ids", it.tag, "REMOVE");
+        await ask({ mode: "text_semantics_feedback", image_id: it.id, tag_id: it.tag, action: "undo_yes" });
+      },
+      undoNo: (it) => ask({ mode: "text_semantics_feedback", image_id: it.id, tag_id: it.tag, action: "undo_no" }),
+      handlesBatch: true,
+      batchAnswer: async (kind, items, selected, keyOf) => {
+        const yes = kind === "yes" ? items.filter((it) => !selected.has(keyOf(it))) : [];
+        const no = kind === "yes" ? items.filter((it) => selected.has(keyOf(it))) : kind === "none" ? items : [];
+        if (yes.length) await setOnKeys(yes.map((it) => `${it.kind}:${it.id}`), "tag_ids", yes[0].tag, "ADD");
+        if (yes.length || no.length) {
+          await ask({ mode: "text_semantics_feedback", decisions: [
+            ...yes.map((it) => ({ image_id: it.id, tag_id: it.tag, action: "yes" })),
+            ...no.map((it) => ({ image_id: it.id, tag_id: it.tag, action: "no" })),
+          ] });
+        }
+        const added = yes.map((it) => ({ image_id: String(it.id), tag_id: String(it.tag) }));
+        const rejected = no.map((it) => ({ image_id: String(it.id), tag_id: String(it.tag) }));
+        return { added, rejected, removed: rejected, kept: added,
+          counts: { yes: added.length, no: rejected.length } };
+      },
+      batchUndo: async (batch) => {
+        if (batch.added.length) {
+          const ids = batch.added.map((it) => `image:${it.image_id}`);
+          await setOnKeys(ids, "tag_ids", batch.added[0].tag_id, "REMOVE");
+        }
+        const decisions = [
+          ...batch.added.map((it) => ({ ...it, action: "undo_yes" })),
+          ...batch.rejected.map((it) => ({ ...it, action: "undo_no" })),
+        ];
+        if (decisions.length) await ask({ mode: "text_semantics_feedback", decisions });
+      },
       meta: (it) => [it.sound_alike_tier ? `${it.sound_alike_tier} | cosine ${Number(it.sound_alike_cosine).toFixed(2)}` : "",
         it.rationale || "", it.semantic_language ? `caption language: ${it.semantic_language}` : ""].filter(Boolean).join(" | "),
       tileMeta: (it) => [it.sound_alike_tier ? `${it.sound_alike_tier} | ${Number(it.sound_alike_cosine).toFixed(2)}` : "", it.rationale || ""].filter(Boolean).join(" | "),
@@ -3432,6 +3470,7 @@ const plainClick = (e) => {
       return out;
     };
     const seen = React.useRef(new Set());
+    const semanticHandled = React.useRef(new Map()); // pair key -> answered / skipped
     const loadingMore = React.useRef(false);
     const start = React.useRef(null);
     const keyOf = M.keyOf;
@@ -3455,7 +3494,8 @@ const plainClick = (e) => {
       const my = loadGen.current;
       setState((st) => ({ ...st, loading: true }));
       try {
-        const r = await M.load(only, [...seen.current], recompute);
+        const skipKeys = tabKey === "tags_semantics" ? [...semanticHandled.current.keys()] : [...seen.current];
+        const r = await M.load(only, skipKeys, recompute);
         if (my !== loadGen.current) return; // (you've moved to another tab since)
         if (r.working != null && !(r.items || []).length) {
           // (a big library's suggestions are being worked out in the background: show how far along, look again soon)
@@ -3491,6 +3531,7 @@ const plainClick = (e) => {
       if (mem && Date.now() - mem.at < REVIEW_MEMORY_MS) {
         queueOf.current = memoryKey(tabKey, only, favOnly);
         seen.current = new Set(mem.seen);
+        semanticHandled.current = new Map(mem.semanticHandled || []);
         setQueue(mem.queue);
         setCounts(mem.counts);
         setUndo(mem.undo);
@@ -3499,6 +3540,7 @@ const plainClick = (e) => {
         return;
       }
       seen.current = new Set();
+      semanticHandled.current = new Map();
       setQueue([]);
       setCounts({ yes: 0, no: 0, skip: 0 });
       setUndo([]);
@@ -3520,7 +3562,8 @@ const plainClick = (e) => {
     React.useEffect(() => {
       // (only once this tab's own cards are in: not the last tab's, or an empty list mid-load)
       if (state.loading || pendingLoad.current || queueOf.current !== memoryKey(tabKey, only, favOnly)) return;
-      reviewMemory.set(memoryKey(tabKey, only, favOnly), { queue, counts, undo, total, seen: [...seen.current], at: Date.now() });
+      reviewMemory.set(memoryKey(tabKey, only, favOnly), { queue, counts, undo, total, seen: [...seen.current],
+        semanticHandled: [...semanticHandled.current.entries()], at: Date.now() });
     }, [queue, counts, undo, total, state.loading]);
 
     // (for a moment after switching tabs the old tab's cards are still here)
@@ -3671,12 +3714,18 @@ const plainClick = (e) => {
       try {
         if (kind === "yes") await M.yes(one);
         else if (kind === "no") await M.no(one);
+        if (tabKey === "tags_semantics") semanticHandled.current.set(k, kind === "skip" ? "skipped" : "answered");
         if (kind === "no" && one.kind === "marker" && tabKey === "tags_markers") setInstead(one);
         else if (instead && one.kind === "marker" && one.id === instead.id) setInstead(null);
         setUndo((u) => [...u.slice(-19), { kind, it: one }]);
         setCounts((c) => ({ ...c, [kind]: c[kind] + 1 }));
         if (kind === "no" && String(tabKey).startsWith("tags") && one.name) noTally.current[one.name] = (noTally.current[one.name] || 0) + 1;
         setQueue((q) => q.filter((x) => keyOf(x) !== k));
+        if (tabKey === "tags_semantics" && kind !== "skip") {
+          seen.current = new Set(semanticHandled.current.keys());
+          setQueue([]);
+          await load(true);
+        }
       } catch (e) {
         setState((st) => ({ ...st, note: "Couldn't save that: " + e.message }));
       } finally {
@@ -3690,6 +3739,11 @@ const plainClick = (e) => {
     // or bring back what was skipped
     function startOver(recompute) {
       seen.current = new Set();
+      if (tabKey === "tags_semantics") {
+        if (recompute) semanticHandled.current.clear();
+        else for (const [key, value] of semanticHandled.current) if (value === "skipped") semanticHandled.current.delete(key);
+        seen.current = new Set(semanticHandled.current.keys());
+      }
       setQueue([]);
       setCounts((c) => ({ ...c, skip: 0 }));
       if (inBatch) {
@@ -3751,6 +3805,12 @@ const plainClick = (e) => {
       try {
         if (last.kind === "batch" && last.batch.own) {
           await M.batchUndo(last.batch.own);
+          if (tabKey === "tags_semantics") {
+            for (const it of [...(last.batch.own.added || []), ...(last.batch.own.rejected || [])]) {
+              semanticHandled.current.delete(`image:${it.image_id}:${it.tag_id}`);
+            }
+            seen.current = new Set(semanticHandled.current.keys());
+          }
           setUndo((u) => u.slice(0, -1));
           setCounts((c) => ({ ...c, no: c.no - last.batch.own.counts.no, yes: c.yes - last.batch.own.counts.yes }));
           setBatchKey((k) => k + 1);
@@ -3791,7 +3851,12 @@ const plainClick = (e) => {
         else if (last.kind === "no") await M.undoNo(it);
         setUndo((u) => u.slice(0, -1));
         setCounts((c) => ({ ...c, [last.kind]: c[last.kind] - 1 }));
-        setQueue((q) => [it._orig || it, ...q]); // (the card as it was shown)
+        if (tabKey === "tags_semantics") {
+          semanticHandled.current.delete(keyOf(it));
+          seen.current = new Set(semanticHandled.current.keys());
+          setQueue([]);
+          await load(true);
+        } else setQueue((q) => [it._orig || it, ...q]); // (the card as it was shown)
       } catch (e) {
         setState((st) => ({ ...st, note: "Couldn't undo: " + e.message }));
       } finally {
@@ -3800,7 +3865,8 @@ const plainClick = (e) => {
     }
 
     // Batch view: the groups, then the chosen group's suggestions (all of them)
-    const batchLoad = (gid, fresh) => (M.batchLoad ? M.batchLoad(gid, fresh) : tab === "faces"
+    const batchLoad = (gid, fresh) => (M.batchLoad ? M.batchLoad(gid, fresh,
+      tab === "tags_semantics" ? [...semanticHandled.current.keys()] : undefined) : tab === "faces"
       ? ask({ mode: "face_review", performer: gid, limit: 400, favourites: (new URLSearchParams(location.search).get("fav") === "1") })
       : tab === "check" ? ask({ mode: "check", group: gid, limit: gid ? 400 : 1, fresh: !!fresh, only: M.checkOnly })
       : ask({ mode: "tag_review", tag: gid, limit: 400, fresh: !!fresh }));
@@ -3886,24 +3952,36 @@ const plainClick = (e) => {
       try {
         if (M.batchAnswer) {  // (a tab with its own batch answer: Last night)
           const r = await M.batchAnswer(kind, items, batchOff, keyOf);
+          if (tabKey === "tags_semantics") {
+            for (const it of items) semanticHandled.current.set(keyOf(it), kind === "skip" ? "skipped" : "answered");
+            seen.current = new Set(semanticHandled.current.keys());
+          }
           if (r && (r.removed.length || r.kept.length)) {
             setUndo((u) => [...u.slice(-19), { kind: "batch", batch: { own: r } }]);
             setCounts((c) => ({ ...c, no: c.no + r.counts.no, yes: c.yes + r.counts.yes }));
           }
         } else if (tab === "check") await checkBatchAnswer(kind);
-        if (yes.length) {
+        if (yes.length && !M.handlesBatch) {
           await setOnKeys(yes.map((it) => `${it.kind}:${it.id}`), field, group, "ADD");
           if (tab === "faces") yes.slice(0, 8).forEach((it) => ask({ mode: "face_confirm", performer: it.performer, emb: it.emb }).catch(() => {}));
         }
-        if (no.length) {
+        if (no.length && !M.handlesBatch) {
           const pairs = no.map((it) => [`${it.kind}:${it.id}`, tab === "faces" ? it.performer : it.tag]);
           await ask({ mode: "review_no_many", kind: tab, pairs, no: true });
         }
         const gname = ((groups || []).find((g0) => String(g0.id) === String(group)) || {}).name;
-        if (yes.length || no.length) {
+        if ((yes.length || no.length) && !M.handlesBatch) {
           setUndo((u) => [...u.slice(-19), { kind: "batch", batch: { field, id: group, name: gname, added: yes.map((it) => `${it.kind}:${it.id}`), rejected: no } }]);
           setCounts((c) => ({ ...c, yes: c.yes + yes.length, no: c.no + no.length }));
           if (tab === "tags" && no.length && gname) noTally.current[gname] = (noTally.current[gname] || 0) + no.length;
+        }
+        if (tab === "tags_semantics" && (yes.length || no.length)) {
+          groupsFor.current = "";
+          setGroups(null);
+          setGroup(null);
+          setBatchKey((k) => k + 1);
+          batchToTop();
+          return;
         }
         // more in this group: the next ones, same group
         if (later.length && kind !== "skip") {

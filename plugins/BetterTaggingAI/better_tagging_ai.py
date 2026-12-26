@@ -83,6 +83,16 @@ def main():
         elif mode == "text_semantics_preview":
             import text_semantics as ts
             ts.evaluate_captions(stash, cfg, plugin_dir, preview=True, limit=10)
+        elif mode == "text_semantics_feedback":
+            import text_semantics as ts
+            decisions = args.get("decisions")
+            if decisions is None:
+                decisions = [{"image_id": args.get("image_id"), "tag_id": args.get("tag_id"),
+                              "action": args.get("action")}]
+            print(json.dumps({"output": ts.record_feedback(plugin_dir, decisions)}))
+        elif mode == "text_semantics_clear_history":
+            import text_semantics as ts
+            print(json.dumps({"output": ts.clear_feedback(stash, plugin_dir)}))
         elif mode == "text_semantics_clear":
             import text_semantics as ts
             counts = ts.clear_cache(plugin_dir)

@@ -9035,6 +9035,16 @@ def removed_tags(kind, item_id, have=()):
     return out
 
 
+def semantic_removed_tags(kind, item_id, have=()):
+    """Semantic suggestions keep machine-removal and Healthy Tags protections,
+    while legacy Review No rows remain exclusive to look-alike learning."""
+    key = f"{kind}:{item_id}"
+    have = {str(t) for t in have}
+    out = {str(t) for t in _removed_file("machine_tags.json").get(key, [])} - have
+    out |= {str(t) for t in ((_removed_file(TAG_WATCH).get("gone") or {}).get(key) or {})}
+    return out
+
+
 def keep_allowed(kind, ids, tag_id):
     """Of these items (none has the tag yet), the ones it may be added to."""
     return [i for i in ids if str(tag_id) not in removed_tags(kind, i)]
@@ -14053,8 +14063,7 @@ def run_semantic_review(stash, plugin_dir, tag=None, limit=40, skip=()):
     live, excluded = tag_lookup(stash, cfg, plugin_dir)
     semantic_blacklist = {x.strip().casefold() for x in cfg.get("text_semantics_tag_blacklist", []) if x.strip()}
     have = all_item_tags(stash)
-    with locked_tag_review_not(plugin_dir) as nots:
-        nots = {k: set(v) for k, v in nots.items()}
+    rejected = text_semantics.rejected_pairs(plugin_dir)
     tag_ancestors(stash)
     skip = set(skip or ())
     want = str(tag) if tag else None
@@ -14064,8 +14073,8 @@ def run_semantic_review(stash, plugin_dir, tag=None, limit=40, skip=()):
         key = "image:" + iid
         current = have.get(key, ())
         if (want and tid != want) or tid not in live or live[tid].strip().casefold() in semantic_blacklist or tid in excluded or tid in current \
-                or tid in nots.get(key, ()) or f"{key}:{tid}" in skip \
-                or tid in implied_tags(current) or tid in {str(x) for x in removed_tags("image", iid, current)}:
+                or (iid, tid) in rejected or f"{key}:{tid}" in skip \
+                or tid in implied_tags(current) or tid in semantic_removed_tags("image", iid, current):
             continue
         rows.append({"kind": "image", "id": iid, "tag": tid, "name": live[tid],
                      "score": round(float(cosine) * 100), "sound_alike_tier": tier,

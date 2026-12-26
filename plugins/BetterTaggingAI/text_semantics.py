@@ -24,7 +24,7 @@ import urllib.request
 _MODEL_DIGEST_MEMORY = {}
 _TAG_MEMORY = {}
 _STAGE_TIMINGS = threading.local()
-_MATCHER_VERSION = 2
+_MATCHER_VERSION = 5
 _EMBED_PREFIX = "task: classification | query: "
 _EMBED_PREFIX_VERSION = "classification-query-v1"
 
@@ -49,11 +49,33 @@ def _db(plugin_dir):
       CREATE TABLE IF NOT EXISTS translations(hash TEXT, target TEXT, text TEXT, model TEXT, PRIMARY KEY(hash,target));
       CREATE TABLE IF NOT EXISTS evaluated(item_id TEXT, hash TEXT, model TEXT, digest TEXT, timings TEXT, PRIMARY KEY(item_id,hash,model,digest));
       CREATE TABLE IF NOT EXISTS suggestions(item_id TEXT, tag_id TEXT, tier TEXT, rationale TEXT, lang TEXT, model TEXT, digest TEXT, embedding_model TEXT, cosine REAL, PRIMARY KEY(item_id,tag_id));
+      CREATE TABLE IF NOT EXISTS semantic_scores(
+        item_id TEXT NOT NULL, tag_id TEXT NOT NULL, tier TEXT NOT NULL,
+        rationale TEXT NOT NULL, lang TEXT NOT NULL, cosine REAL NOT NULL,
+        PRIMARY KEY(item_id,tag_id));
       CREATE TABLE IF NOT EXISTS text_embeddings(
         kind TEXT NOT NULL, item_key TEXT NOT NULL, text_hash TEXT NOT NULL,
         model_name TEXT NOT NULL, model_digest TEXT NOT NULL, dim INTEGER NOT NULL,
         prefix_version TEXT NOT NULL, vec BLOB NOT NULL,
         PRIMARY KEY(kind,item_key));
+      CREATE TABLE IF NOT EXISTS semantic_feedback(
+        image_id TEXT NOT NULL, tag_id TEXT NOT NULL, label TEXT NOT NULL,
+        caption_hash TEXT NOT NULL, model_name TEXT NOT NULL, model_digest TEXT NOT NULL,
+        dim INTEGER NOT NULL, prefix_version TEXT NOT NULL, vec BLOB NOT NULL,
+        updated REAL NOT NULL, PRIMARY KEY(image_id,tag_id));
+      CREATE TABLE IF NOT EXISTS semantic_items(
+        item_id TEXT PRIMARY KEY, caption_hash TEXT NOT NULL, title TEXT NOT NULL,
+        caption_lang TEXT NOT NULL, translated INTEGER NOT NULL, tags TEXT NOT NULL,
+        excluded TEXT NOT NULL, eligible INTEGER NOT NULL DEFAULT 0);
+      CREATE TABLE IF NOT EXISTS semantic_tag_stats(
+        tag_id TEXT PRIMARY KEY, name TEXT NOT NULL, aliases TEXT NOT NULL,
+        pos_count INTEGER NOT NULL, pos_sum BLOB NOT NULL,
+        neg_count INTEGER NOT NULL, neg_sum BLOB NOT NULL);
+      CREATE TABLE IF NOT EXISTS semantic_state(
+        id INTEGER PRIMARY KEY CHECK(id=1), model_name TEXT NOT NULL,
+        model_digest TEXT NOT NULL, dim INTEGER NOT NULL, prefix_version TEXT NOT NULL,
+        center TEXT NOT NULL, center_sig TEXT NOT NULL, vocabulary_sig TEXT NOT NULL,
+        corpus_sig TEXT NOT NULL, config TEXT NOT NULL);
     """)
     # Older versions cached tag-name vectors in `vectors`. Keep rows only when
     # the stored prefix is already the canonical v1 prefix; otherwise the
@@ -75,6 +97,9 @@ def _db(plugin_dir):
     evaluated_cols = {row[1] for row in db.execute("PRAGMA table_info(evaluated)")}
     if "timings" not in evaluated_cols:
         db.execute("ALTER TABLE evaluated ADD COLUMN timings TEXT")
+    semantic_item_cols = {row[1] for row in db.execute("PRAGMA table_info(semantic_items)")}
+    if "eligible" not in semantic_item_cols:
+        db.execute("ALTER TABLE semantic_items ADD COLUMN eligible INTEGER NOT NULL DEFAULT 0")
     db.commit()
     return db
 
@@ -495,13 +520,68 @@ def clear_cache(plugin_dir):
     try:
         db.execute("BEGIN IMMEDIATE")
         counts = {}
-        for table in ("extraction", "textless", "translations", "evaluated", "suggestions"):
+        for table in ("extraction", "textless", "translations", "evaluated", "suggestions", "semantic_scores"):
             counts[table] = db.execute("SELECT COUNT(*) FROM " + table).fetchone()[0]
             db.execute("DELETE FROM " + table)
         counts["caption_embeddings"] = db.execute("SELECT COUNT(*) FROM text_embeddings WHERE kind='caption'").fetchone()[0]
         db.execute("DELETE FROM text_embeddings WHERE kind='caption'")
         db.commit()
         return counts
+    finally:
+        db.close()
+
+
+def clear_feedback(stash, plugin_dir):
+    """Forget semantic Yes/No history and rebuild from the current tagged corpus."""
+    db = _db(plugin_dir)
+    try:
+        db.execute("BEGIN IMMEDIATE")
+        feedback_count = db.execute("SELECT COUNT(*) FROM semantic_feedback").fetchone()[0]
+        db.execute("DELETE FROM semantic_feedback")
+        state = db.execute("SELECT model_name,model_digest,dim,prefix_version,center,config FROM semantic_state WHERE id=1").fetchone()
+        if not state:
+            db.commit()
+            return {"feedback": feedback_count, "suggestions": 0}
+        model_name, model_digest, dim, prefix_version, center_json, config_json = state
+        config = json.loads(config_json or "{}")
+        names = config.get("names") or {}
+        if not names:
+            db.commit()
+            return {"feedback": feedback_count, "suggestions": 0}
+
+        # Refresh tag assignments from Stash; caption vectors remain local and
+        # are reused if the user has not cleared the ordinary cache.
+        have = {}
+        refreshed = False
+        try:
+            import btt_core
+            have = btt_core.all_item_tags(stash)
+            refreshed = True
+        except Exception as exc:
+            _log("warning", "Could not refresh Stash tags while clearing semantic feedback: %s" % exc)
+        if refreshed:
+            for iid, raw in db.execute("SELECT item_id,tags FROM semantic_items").fetchall():
+                tags = have.get("image:" + str(iid), set())
+                tag_ids = {str(x) for x in tags}
+                excluded = set(config.get("excluded") or []) | tag_ids
+                try:
+                    excluded.update(str(x) for x in btt_core.semantic_removed_tags("image", iid, tag_ids))
+                    excluded.update(str(x) for x in btt_core.implied_tags(tag_ids))
+                except Exception:
+                    pass
+                db.execute("UPDATE semantic_items SET tags=?,excluded=? WHERE item_id=?",
+                           (json.dumps(sorted(tag_ids)), json.dumps(sorted(excluded)), iid))
+
+        center = json.loads(center_json or "null")
+        if center is not None:
+            center = [float(x) for x in center]
+        _rebuild_all_profiles(db, names, center, int(dim), model_name, model_digest, prefix_version)
+        rebuilt = _rerank_cached_corpus(db, config, names, center, int(dim), model_name, model_digest, prefix_version)
+        db.commit()
+        return {"feedback": feedback_count, "suggestions": rebuilt}
+    except Exception:
+        db.rollback()
+        raise
     finally:
         db.close()
 
@@ -544,6 +624,153 @@ def _decode_vectors(blob, dim):
     if not dim or len(values) == 0 or len(values) % dim:
         return []
     return [values[start:start + dim] for start in range(0, len(values), dim)]
+
+
+def _encode_sum(values):
+    packed = array.array("d", (float(value) for value in values))
+    if sys.byteorder != "little":
+        packed.byteswap()
+    return packed.tobytes()
+
+
+def _decode_sum(blob, dim):
+    values = array.array("d")
+    values.frombytes(blob or b"")
+    if sys.byteorder != "little":
+        values.byteswap()
+    return values if len(values) == dim else array.array("d", [0.0]) * dim
+
+
+def _record_profile(stats, tid, field, vector):
+    entry = stats.setdefault(str(tid), {"pos_count": 0, "pos_sum": None,
+                                        "neg_count": 0, "neg_sum": None})
+    count_key, sum_key = ("pos_count", "pos_sum") if field == "positive" else ("neg_count", "neg_sum")
+    if entry[sum_key] is None:
+        entry[sum_key] = array.array("d", [0.0]) * len(vector)
+    if len(entry[sum_key]) != len(vector):
+        return
+    for index, value in enumerate(vector):
+        entry[sum_key][index] += float(value)
+    entry[count_key] += 1
+
+
+def _save_profile_stats(db, stats, names, dim):
+    db.execute("DELETE FROM semantic_tag_stats")
+    empty = array.array("d", [0.0]) * dim
+    for tid, tag in names.items():
+        profile = stats.get(str(tid)) or {}
+        pos_sum = profile.get("pos_sum") or empty
+        neg_sum = profile.get("neg_sum") or empty
+        db.execute("INSERT INTO semantic_tag_stats(tag_id,name,aliases,pos_count,pos_sum,neg_count,neg_sum) VALUES(?,?,?,?,?,?,?)",
+                   (str(tid), str(tag.get("name") or ""), json.dumps(tag.get("aliases") or [], ensure_ascii=False),
+                    int(profile.get("pos_count") or 0), _encode_sum(pos_sum),
+                    int(profile.get("neg_count") or 0), _encode_sum(neg_sum)))
+
+
+def _active_feedback_rows(db, model_name, model_digest, dim, prefix_version):
+    return db.execute("SELECT tag_id,vec,dim FROM semantic_feedback WHERE label='no' AND model_name=? AND model_digest=? AND dim=? AND prefix_version=?",
+                      (model_name, model_digest, dim, prefix_version)).fetchall()
+
+
+def _preview_profile_stats(db, records, names, center, dim, model_name, model_digest, prefix_version):
+    stats = {}
+    for record in records:
+        vector = _caption_vector(record.get("vectors") or [], dim)
+        if vector is not None:
+            for tid in set(str(x) for x in record.get("tags") or []):
+                if tid in names:
+                    _record_profile(stats, tid, "positive", vector)
+    for tid, blob, row_dim in _active_feedback_rows(db, model_name, model_digest, dim, prefix_version):
+        if int(row_dim) == dim:
+            vector = _center_vector(_decode_sum(blob, dim), center)
+            if vector is not None:
+                _record_profile(stats, tid, "negative", vector)
+    return stats
+
+
+def _rebuild_all_profiles(db, names, center, dim, model_name, model_digest, prefix_version):
+    """Recompute profile sums from current assignments and raw feedback snapshots."""
+    stats = {}
+    for iid, caption_hash, tags, eligible in db.execute(
+            "SELECT item_id,caption_hash,tags,eligible FROM semantic_items").fetchall():
+        if not eligible:
+            continue
+        cached = db.execute("SELECT text_hash,model_name,model_digest,dim,prefix_version,vec FROM text_embeddings WHERE kind='caption' AND item_key=?",
+                            (str(iid),)).fetchone()
+        if not cached or cached[:5] != (caption_hash, model_name, model_digest, dim, prefix_version):
+            continue
+        vectors = _decode_vectors(cached[5], dim)
+        if center is not None:
+            vectors = [value for vector in vectors if (value := _center_vector(vector, center)) is not None]
+        vector = _caption_vector(vectors, dim)
+        if vector is None:
+            continue
+        for tid in set(str(x) for x in json.loads(tags or "[]")):
+            if tid in names:
+                _record_profile(stats, tid, "positive", vector)
+    for tid, blob, row_dim in _active_feedback_rows(db, model_name, model_digest, dim, prefix_version):
+        vector = _center_vector(_decode_sum(blob, dim), center)
+        if vector is not None:
+            _record_profile(stats, tid, "negative", vector)
+    _save_profile_stats(db, stats, names, dim)
+    return stats
+
+
+def _rebuild_one_profile(db, tid, names, center, dim, model_name, model_digest, prefix_version):
+    """Refresh one tag's positive and negative sums from cached vectors."""
+    tag = str(tid)
+    stats = {}
+    for iid, caption_hash, tags, eligible in db.execute(
+            "SELECT item_id,caption_hash,tags,eligible FROM semantic_items").fetchall():
+        if not eligible or tag not in set(str(x) for x in json.loads(tags or "[]")):
+            continue
+        cached = db.execute("SELECT text_hash,model_name,model_digest,dim,prefix_version,vec FROM text_embeddings WHERE kind='caption' AND item_key=?",
+                            (str(iid),)).fetchone()
+        if not cached or cached[:5] != (caption_hash, model_name, model_digest, dim, prefix_version):
+            continue
+        vectors = _decode_vectors(cached[5], dim)
+        if center is not None:
+            vectors = [value for vector in vectors if (value := _center_vector(vector, center)) is not None]
+        vector = _caption_vector(vectors, dim)
+        if vector is not None:
+            _record_profile(stats, tag, "positive", vector)
+    for blob, row_dim in db.execute(
+            "SELECT vec,dim FROM semantic_feedback WHERE tag_id=? AND label='no' AND model_name=? AND model_digest=? AND dim=? AND prefix_version=?",
+            (tag, model_name, model_digest, dim, prefix_version)).fetchall():
+        if int(row_dim) == dim:
+            vector = _center_vector(_decode_sum(blob, dim), center)
+            if vector is not None:
+                _record_profile(stats, tag, "negative", vector)
+    profile = stats.get(tag) or {}
+    empty = array.array("d", [0.0]) * dim
+    db.execute("INSERT OR REPLACE INTO semantic_tag_stats(tag_id,name,aliases,pos_count,pos_sum,neg_count,neg_sum) VALUES(?,?,?,?,?,?,?)",
+               (tag, str((names.get(tag) or {}).get("name") or ""),
+                json.dumps((names.get(tag) or {}).get("aliases") or [], ensure_ascii=False),
+                int(profile.get("pos_count") or 0), _encode_sum(profile.get("pos_sum") or empty),
+                int(profile.get("neg_count") or 0), _encode_sum(profile.get("neg_sum") or empty)))
+
+
+def _profile_map(db, dim):
+    out = {}
+    for tid, _name, _aliases, pos_count, pos_sum, neg_count, neg_sum in db.execute(
+            "SELECT tag_id,name,aliases,pos_count,pos_sum,neg_count,neg_sum FROM semantic_tag_stats"):
+        out[str(tid)] = {"pos_count": int(pos_count), "pos_sum": _decode_sum(pos_sum, dim),
+                         "neg_count": int(neg_count), "neg_sum": _decode_sum(neg_sum, dim)}
+    return out
+
+
+def _center_vector(vector, center):
+    if center is None:
+        return _unit_vector(vector)
+    if len(vector) != len(center):
+        return None
+    return _unit_vector(value - center[i] for i, value in enumerate(vector))
+
+
+def _caption_vector(vectors, dim):
+    if not vectors:
+        return None
+    return _unit_vector(math.fsum(vector[i] for vector in vectors) / len(vectors) for i in range(dim))
 
 
 def _text_chunks(value, size=1200, overlap=180):
@@ -648,7 +875,7 @@ def _ensure_vector_cache(db, url, kind, entries, model, digest, dim):
     return vectors, len(pending)
 
 
-def _build_prototypes(tag_names, tag_vectors, records, w_max=0.35, shrinkage_k=5.0):
+def _build_prototypes(tag_names, tag_vectors, records, w_max=0.35, shrinkage_k=5.0, profile_stats=None):
     """Build separate shrinkage prototypes for each tag name and alias."""
     first_vector = next(iter(tag_vectors.values()), ())
     if isinstance(first_vector, list) and first_vector and isinstance(first_vector[0], (array.array, list, tuple)):
@@ -656,23 +883,28 @@ def _build_prototypes(tag_names, tag_vectors, records, w_max=0.35, shrinkage_k=5
     dim = len(first_vector)
     sums = {}
     counts = {}
-    for record in records:
-        caption_vectors = record.get("vectors") or []
-        if not caption_vectors:
-            continue
-        # One caption contributes once, even if it had to be split for the model.
-        merged = _unit_vector(math.fsum(vector[i] for vector in caption_vectors) / len(caption_vectors) for i in range(dim))
-        if merged is None:
-            continue
-        for tid in set(record.get("tags") or []):
-            if tid not in tag_names:
+    if profile_stats is None:
+        for record in records:
+            caption_vectors = record.get("vectors") or []
+            if not caption_vectors:
                 continue
-            if tid not in sums:
-                sums[tid] = array.array("d", [0.0]) * dim
-                counts[tid] = 0
-            for i, value in enumerate(merged):
-                sums[tid][i] += value
-            counts[tid] += 1
+            # One caption contributes once, even if it had to be split for the model.
+            merged = _unit_vector(math.fsum(vector[i] for vector in caption_vectors) / len(caption_vectors) for i in range(dim))
+            if merged is None:
+                continue
+            for tid in set(str(x) for x in record.get("tags") or []):
+                if tid not in tag_names:
+                    continue
+                if tid not in sums:
+                    sums[tid] = array.array("d", [0.0]) * dim
+                    counts[tid] = 0
+                for i, value in enumerate(merged):
+                    sums[tid][i] += value
+                counts[tid] += 1
+    else:
+        for tid, profile in profile_stats.items():
+            sums[str(tid)] = profile.get("pos_sum") or array.array("d", [0.0]) * dim
+            counts[str(tid)] = int(profile.get("pos_count") or 0)
 
     prototypes = {}
     for tid, tag in tag_names.items():
@@ -699,16 +931,75 @@ def _build_prototypes(tag_names, tag_vectors, records, w_max=0.35, shrinkage_k=5
             if prototype is not None:
                 aliases.append({"alias": alias, "index": index, "anchor": anchor, "centroid": centroid,
                                 "prototype": prototype})
+        profile = (profile_stats or {}).get(tid) or {}
+        negative_count = int(profile.get("neg_count") or 0)
+        negative_centroid = _unit_vector(value / negative_count for value in profile.get("neg_sum", ())) if negative_count else None
         if aliases:
-            prototypes[tid] = {"name": tag.get("name", ""), "n": n, "alpha": alpha, "centroid": centroid, "aliases": aliases}
+            prototypes[tid] = {"name": tag.get("name", ""), "n": n, "alpha": alpha, "centroid": centroid,
+                               "aliases": aliases, "negative_count": negative_count,
+                               "negative_centroid": negative_centroid}
     return prototypes
 
 
-def _score_record(record, prototypes, excluded_ids, cfg):
+def _mean_center_embeddings(tag_vectors, records, return_center=False):
+    """Remove the shared direction of the candidate tag/alias embeddings.
+
+    The same center is subtracted from tag anchors and caption vectors before
+    prototypes are built, so both sides remain in the same centered space.
+    Cached vectors stay raw. With fewer than two anchors, no useful background
+    direction can be estimated, so keep the original vectors.
+    """
+    def vector_list(value):
+        if isinstance(value, (array.array, list, tuple)):
+            if value and isinstance(value[0], (array.array, list, tuple)):
+                return value
+            return [value]
+        return []
+
+    anchors = []
+    for value in tag_vectors.values():
+        vectors = vector_list(value)
+        if vectors:
+            anchors.append(vectors[0])
+    if len(anchors) < 2:
+        return (tag_vectors, 0, None) if return_center else (tag_vectors, 0)
+
+    dim = len(anchors[0])
+    if not dim or any(len(vector) != dim for vector in anchors):
+        raise RuntimeError("Tag embeddings have inconsistent dimensions for mean-centering")
+    center = [math.fsum(vector[i] for vector in anchors) / len(anchors) for i in range(dim)]
+
+    def centered(vector):
+        if len(vector) != dim:
+            return None
+        return _unit_vector(value - center[i] for i, value in enumerate(vector))
+
+    centered_tags = {}
+    for key, value in tag_vectors.items():
+        vectors = vector_list(value)
+        adjusted = [centered(vector) for vector in vectors]
+        # _build_prototypes uses the first vector for each alias. If that one
+        # has no direction left after centering, leave the alias out.
+        if adjusted and adjusted[0] is not None:
+            centered_tags[key] = adjusted
+    if not centered_tags:
+        return (tag_vectors, 0, None) if return_center else (tag_vectors, 0)
+
+    for record in records:
+        adjusted = []
+        for vector in record.get("vectors") or []:
+            value = centered(vector)
+            if value is not None:
+                adjusted.append(value)
+        record["vectors"] = adjusted
+    return (centered_tags, len(anchors), center) if return_center else (centered_tags, len(anchors))
+
+
+def _score_record(record, prototypes, excluded_ids, cfg, include_below_threshold=False, include_all=False):
     minimum = int(cfg.get("sound_alike_min_caption_chars", 30))
     text = record.get("caption") or ""
     vectors = record.get("vectors") or []
-    if not _eligible_caption(text, minimum) or not vectors:
+    if not record.get("eligible", _eligible_caption(text, minimum)) or not vectors:
         return []
     medium = float(cfg.get("sound_alike_medium_threshold", 0.35))
     high = float(cfg.get("sound_alike_high_threshold", 0.45))
@@ -719,24 +1010,34 @@ def _score_record(record, prototypes, excluded_ids, cfg):
             continue
         best = None
         for item in info["aliases"]:
-            score = max(_dot(query, item["prototype"]) for query in vectors)
+            positive_score = max(_dot(query, item["prototype"]) for query in vectors)
+            negative_score = max((_dot(query, info["negative_centroid"]) for query in vectors), default=0.0) \
+                if info.get("negative_centroid") is not None else 0.0
+            penalty = (0.5 * (info.get("negative_count", 0) / (info.get("negative_count", 0) + 3.0)) * max(0.0, negative_score)
+                       if info.get("negative_count", 0) else 0.0)
+            score = positive_score - penalty
             if best is None or score > best["cosine"]:
                 anchor_score = max(_dot(query, item["anchor"]) for query in vectors)
                 centroid_score = max((_dot(query, item["centroid"]) for query in vectors), default=0.0) if item["centroid"] is not None else 0.0
-                best = {"alias": item["alias"], "cosine": score, "anchor_cosine": anchor_score,
+                best = {"alias": item["alias"], "cosine": score, "positive_cosine": positive_score,
+                        "negative_cosine": negative_score, "anchor_cosine": anchor_score,
                         "centroid_cosine": centroid_score}
         if best is None or best["cosine"] < medium:
-            continue
-        tier = "High" if best["cosine"] >= high else "Medium"
+            if best is None or not (include_below_threshold or include_all):
+                continue
+            tier = "Below Medium"
+        else:
+            tier = "High" if best["cosine"] >= high else "Medium"
         basis = "tag name" if info["n"] == 0 else "tag name + %d tagged captions" % info["n"]
         if best["alias"] != info["name"]:
             basis = "alias %s + %d tagged captions" % (best["alias"], info["n"]) if info["n"] else "alias " + best["alias"]
         ranked.append({"id": tid, "name": info["name"], "sound_alike_tier": tier,
                        "rationale": basis, "cosine": best["cosine"], "matched_alias": best["alias"],
+                       "positive_cosine": best["positive_cosine"], "negative_cosine": best["negative_cosine"],
                        "anchor_cosine": best["anchor_cosine"], "centroid_cosine": best["centroid_cosine"],
                        "tagged_captions": info["n"], "alpha": info["alpha"]})
     ranked.sort(key=lambda item: (-item["cosine"], item["id"]))
-    return ranked[:cap]
+    return ranked if include_all else ranked[:cap]
 
 
 def _evaluation_model_identity(cfg, names, excluded):
@@ -754,6 +1055,224 @@ def _evaluation_model_identity(cfg, names, excluded):
         "translation_model": str(cfg["ai"].get("model") or "gemma3:4b") if cfg.get("text_semantics_translate") else ""}
     base_key = hashlib.sha256(json.dumps(identity, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode("utf-8")).hexdigest()
     return base_key, _model_digest(cfg["ai"]["url"], model)
+
+
+def _saved_semantic_config(cfg, names, excluded):
+    keys = ("sound_alike_w_max", "sound_alike_shrinkage_k", "sound_alike_min_caption_chars",
+            "sound_alike_medium_threshold", "sound_alike_high_threshold", "max_suggestions_per_image",
+            "text_semantics_translate", "text_semantics_target_language")
+    return {"cfg": {key: cfg.get(key) for key in keys},
+            "names": {str(tid): {"id": str(tid), "name": str(tag.get("name") or ""),
+                                 "aliases": list(tag.get("aliases") or [])}
+                      for tid, tag in names.items()},
+            "excluded": sorted(str(x) for x in excluded)}
+
+
+def _refresh_suggestions_for_items(db, item_ids, model_name, model_digest, cfg):
+    cap = max(1, int(cfg.get("max_suggestions_per_image", 3)))
+    for iid in set(str(x) for x in item_ids):
+        db.execute("DELETE FROM suggestions WHERE item_id=?", (iid,))
+        for tid, tier, rationale, lang, cosine in db.execute(
+                "SELECT tag_id,tier,rationale,lang,cosine FROM semantic_scores "
+                "WHERE item_id=? AND tier IN ('High','Medium') ORDER BY cosine DESC,tag_id LIMIT ?",
+                (iid, cap)).fetchall():
+            db.execute("INSERT INTO suggestions(item_id,tag_id,tier,rationale,lang,model,digest,embedding_model,cosine) VALUES(?,?,?,?,?,?,?,?,?)",
+                       (iid, tid, tier, rationale, lang, "cosine-prototype-v3", model_digest, model_name, cosine))
+
+
+def _rerank_cached_corpus(db, saved, names, center, dim, model_name, model_digest, prefix_version):
+    """Rebuild all per-tag cached scores from local vectors; never embeds."""
+    cfg = dict(saved.get("cfg") or {})
+    minimum = int(cfg.get("sound_alike_min_caption_chars", 30))
+    aliases = {}
+    for tid, tag in names.items():
+        for alias in [tag.get("name", "")] + list(tag.get("aliases") or []):
+            alias = _text(alias)
+            if alias:
+                aliases[hashlib.sha256(alias.encode("utf-8")).hexdigest()] = alias
+    tag_vectors = {}
+    for key in aliases:
+        row = db.execute("SELECT model_name,model_digest,dim,prefix_version,vec FROM text_embeddings WHERE kind='tag' AND item_key=?",
+                         (key,)).fetchone()
+        if row and row[:4] == (model_name, model_digest, dim, prefix_version):
+            raw = _decode_vectors(row[4], dim)
+            if raw:
+                vector = _center_vector(raw[0], center)
+                if vector is not None:
+                    tag_vectors[key] = [vector]
+    profiles = _profile_map(db, dim)
+    prototypes = _build_prototypes(names, tag_vectors, [], cfg.get("sound_alike_w_max", 0.35),
+                                   cfg.get("sound_alike_shrinkage_k", 5.0), profiles)
+    rejected = {}
+    for iid, tid in db.execute("SELECT image_id,tag_id FROM semantic_feedback WHERE label='no'"):
+        rejected.setdefault(str(iid), set()).add(str(tid))
+    records = []
+    for iid, caption_hash, title, lang, translated, tags_json, excluded_json, eligible in db.execute(
+            "SELECT item_id,caption_hash,title,caption_lang,translated,tags,excluded,eligible FROM semantic_items").fetchall():
+        cache = db.execute("SELECT text_hash,model_name,model_digest,dim,prefix_version,vec FROM text_embeddings WHERE kind='caption' AND item_key=?",
+                           (str(iid),)).fetchone()
+        if not cache or cache[:5] != (caption_hash, model_name, model_digest, dim, prefix_version):
+            continue
+        vectors = _decode_vectors(cache[5], dim)
+        if center is not None:
+            vectors = [value for vector in vectors if (value := _center_vector(vector, center)) is not None]
+        vectors = [v for v in vectors if v is not None]
+        records.append({"id": str(iid), "caption": ("x" * minimum) if eligible else "",
+                        "eligible": bool(eligible), "caption_lang": lang or "", "caption_translated": bool(translated),
+                        "title": title or "", "tags": set(str(x) for x in json.loads(tags_json or "[]")),
+                        "excluded": set(str(x) for x in json.loads(excluded_json or "[]")) | rejected.get(str(iid), set()),
+                        "vectors": vectors})
+    db.execute("DELETE FROM suggestions")
+    db.execute("DELETE FROM semantic_scores")
+    db.execute("DELETE FROM evaluated")
+    item_ids = []
+    for record in records:
+        matches = _score_record(record, prototypes, record["excluded"], cfg,
+                                include_below_threshold=True, include_all=True)
+        for match in matches:
+            db.execute("INSERT OR REPLACE INTO semantic_scores(item_id,tag_id,tier,rationale,lang,cosine) VALUES(?,?,?,?,?,?)",
+                       (record["id"], match["id"], match["sound_alike_tier"], match["rationale"],
+                        record["caption_lang"], match["cosine"]))
+        item_ids.append(record["id"])
+    _refresh_suggestions_for_items(db, item_ids, model_name, model_digest, cfg)
+    return db.execute("SELECT COUNT(*) FROM suggestions").fetchone()[0]
+
+
+def _update_tag_scores(db, tid, saved, names, center, dim, model_name, model_digest, prefix_version):
+    """Rescore one tag across cached captions and refill only those images' ranks."""
+    cfg = dict(saved.get("cfg") or {})
+    profiles = _profile_map(db, dim)
+    alias_vectors = {}
+    tag = names.get(str(tid)) or {}
+    for alias in [tag.get("name", "")] + list(tag.get("aliases") or []):
+        alias = _text(alias)
+        if not alias:
+            continue
+        key = hashlib.sha256(alias.encode("utf-8")).hexdigest()
+        row = db.execute("SELECT model_name,model_digest,dim,prefix_version,vec FROM text_embeddings WHERE kind='tag' AND item_key=?",
+                         (key,)).fetchone()
+        if row and row[:4] == (model_name, model_digest, dim, prefix_version):
+            raw = _decode_vectors(row[4], dim)
+            if raw:
+                vector = _center_vector(raw[0], center)
+                if vector is not None:
+                    alias_vectors[key] = [vector]
+    prototypes = _build_prototypes({str(tid): tag} if tag else {}, alias_vectors, [],
+                                   cfg.get("sound_alike_w_max", 0.35),
+                                   cfg.get("sound_alike_shrinkage_k", 5.0), profiles)
+    prototype = prototypes.get(str(tid))
+    rejected = set()
+    for iid, rejected_tid in db.execute("SELECT image_id,tag_id FROM semantic_feedback WHERE label='no' AND tag_id=?", (str(tid),)):
+        rejected.add((str(iid), str(rejected_tid)))
+    item_ids = []
+    for iid, caption_hash, title, lang, translated, tags_json, excluded_json, eligible in db.execute(
+            "SELECT item_id,caption_hash,title,caption_lang,translated,tags,excluded,eligible FROM semantic_items").fetchall():
+        iid = str(iid)
+        cache = db.execute("SELECT text_hash,model_name,model_digest,dim,prefix_version,vec FROM text_embeddings WHERE kind='caption' AND item_key=?",
+                           (iid,)).fetchone()
+        if not cache or cache[:5] != (caption_hash, model_name, model_digest, dim, prefix_version):
+            db.execute("DELETE FROM semantic_scores WHERE item_id=? AND tag_id=?", (iid, str(tid)))
+            item_ids.append(iid)
+            continue
+        vectors = _decode_vectors(cache[5], dim)
+        if center is not None:
+            vectors = [value for vector in vectors if (value := _center_vector(vector, center)) is not None]
+        record = {"id": iid, "caption": ("x" * int(cfg.get("sound_alike_min_caption_chars", 30))) if eligible else "",
+                  "eligible": bool(eligible), "caption_lang": lang or "", "caption_translated": bool(translated),
+                  "title": title or "", "tags": set(str(x) for x in json.loads(tags_json or "[]")),
+                  "excluded": set(str(x) for x in json.loads(excluded_json or "[]")), "vectors": vectors}
+        if not prototype or str(tid) in record["excluded"] or (iid, str(tid)) in rejected:
+            db.execute("DELETE FROM semantic_scores WHERE item_id=? AND tag_id=?", (iid, str(tid)))
+        else:
+            matches = _score_record(record, {str(tid): prototype}, record["excluded"], cfg,
+                                    include_below_threshold=True, include_all=True)
+            if matches:
+                match = matches[0]
+                db.execute("INSERT OR REPLACE INTO semantic_scores(item_id,tag_id,tier,rationale,lang,cosine) VALUES(?,?,?,?,?,?)",
+                           (iid, str(tid), match["sound_alike_tier"], match["rationale"], lang or "", match["cosine"]))
+            else:
+                db.execute("DELETE FROM semantic_scores WHERE item_id=? AND tag_id=?", (iid, str(tid)))
+        item_ids.append(iid)
+    return set(item_ids)
+
+
+def record_feedback(plugin_dir, decisions):
+    """Apply semantic Yes/No/Undo decisions and rerank once for the whole batch."""
+    db = _db(plugin_dir)
+    try:
+        db.execute("BEGIN IMMEDIATE")
+        state = db.execute("SELECT model_name,model_digest,dim,prefix_version,center,config FROM semantic_state WHERE id=1").fetchone()
+        if not state:
+            raise RuntimeError("Run Text Semantics evaluation before recording feedback.")
+        model_name, model_digest, dim, prefix_version, center_json, saved_json = state
+        saved = json.loads(saved_json or "{}")
+        names = saved.get("names") or {}
+        if not names:
+            raise RuntimeError("Text Semantics tag profiles are unavailable; run evaluation again.")
+        center = json.loads(center_json or "null")
+        if center is not None:
+            center = [float(x) for x in center]
+        changed = set()
+        for decision in decisions or []:
+            iid, tid, action = str(decision.get("image_id")), str(decision.get("tag_id")), str(decision.get("action"))
+            if action not in ("yes", "no", "undo_yes", "undo_no"):
+                raise ValueError("Unknown semantic feedback action: %s" % action)
+            if tid not in names:
+                raise RuntimeError("Tag %s is not part of the current Text Semantics profiles; run evaluation again." % tid)
+            if action == "no":
+                item = db.execute("SELECT caption_hash,eligible FROM semantic_items WHERE item_id=?", (iid,)).fetchone()
+                cache = db.execute("SELECT text_hash,model_name,model_digest,dim,prefix_version,vec FROM text_embeddings WHERE kind='caption' AND item_key=?",
+                                   (iid,)).fetchone()
+                if not item or not item[1] or not cache or cache[:5] != (item[0], model_name, model_digest, dim, prefix_version):
+                    raise RuntimeError("The caption vector for image %s is no longer cached; run Text Semantics evaluation again." % iid)
+                vector = _caption_vector(_decode_vectors(cache[5], dim), dim)
+                if vector is None:
+                    raise RuntimeError("The cached caption vector for image %s is invalid." % iid)
+                db.execute("INSERT OR REPLACE INTO semantic_feedback(image_id,tag_id,label,caption_hash,model_name,model_digest,dim,prefix_version,vec,updated) VALUES(?,?,?,?,?,?,?,?,?,?)",
+                           (iid, tid, "no", item[0], model_name, model_digest, dim, prefix_version,
+                            _encode_sum(vector), time.time()))
+            elif action == "undo_no":
+                db.execute("DELETE FROM semantic_feedback WHERE image_id=? AND tag_id=? AND label='no'", (iid, tid))
+            elif action in ("yes", "undo_yes"):
+                row = db.execute("SELECT caption_hash,eligible,tags,excluded FROM semantic_items WHERE item_id=?", (iid,)).fetchone()
+                if not row:
+                    raise RuntimeError("Image %s is not part of the cached Text Semantics corpus; run evaluation again." % iid)
+                tags = set(str(x) for x in json.loads(row[2] or "[]"))
+                excluded = set(str(x) for x in json.loads(row[3] or "[]"))
+                if action == "yes":
+                    tags.add(tid)
+                    excluded.add(tid)
+                    cache = db.execute("SELECT text_hash,model_name,model_digest,dim,prefix_version,vec FROM text_embeddings WHERE kind='caption' AND item_key=?",
+                                       (iid,)).fetchone()
+                    if not row[1] or not cache or cache[:5] != (row[0], model_name, model_digest, dim, prefix_version):
+                        raise RuntimeError("The caption vector for image %s is no longer cached; run Text Semantics evaluation again." % iid)
+                    vector = _caption_vector(_decode_vectors(cache[5], dim), dim)
+                    if vector is None:
+                        raise RuntimeError("The cached caption vector for image %s is invalid." % iid)
+                    db.execute("INSERT OR REPLACE INTO semantic_feedback(image_id,tag_id,label,caption_hash,model_name,model_digest,dim,prefix_version,vec,updated) VALUES(?,?,?,?,?,?,?,?,?,?)",
+                               (iid, tid, "yes", row[0], model_name, model_digest, dim, prefix_version,
+                                _encode_sum(vector), time.time()))
+                else:
+                    tags.discard(tid)
+                    db.execute("DELETE FROM semantic_feedback WHERE image_id=? AND tag_id=? AND label='yes'", (iid, tid))
+                    if tid not in set(saved.get("excluded") or []):
+                        excluded.discard(tid)
+                db.execute("UPDATE semantic_items SET tags=?,excluded=? WHERE item_id=?",
+                           (json.dumps(sorted(tags)), json.dumps(sorted(excluded)), iid))
+            changed.add(tid)
+        affected_items = set()
+        for tid in changed:
+            _rebuild_one_profile(db, tid, names, center, int(dim), model_name, model_digest, prefix_version)
+            affected_items.update(_update_tag_scores(db, tid, saved, names, center, int(dim), model_name, model_digest, prefix_version))
+        _refresh_suggestions_for_items(db, affected_items, model_name, model_digest, saved.get("cfg") or {})
+        suggestions_count = len(affected_items)
+        db.commit()
+        return {"updated_tags": len(changed), "suggestions": suggestions_count}
+    except Exception:
+        db.rollback()
+        raise
+    finally:
+        db.close()
 
 
 def _semantic_options(stash, cfg, plugin_dir, core):
@@ -821,13 +1340,14 @@ def evaluate_captions(stash, cfg, plugin_dir, preview=False, limit=None):
                                   if str(tag.get("name") or "").strip().casefold() in blacklist}
         names = {tid: tag for tid, tag in names.items() if tid not in manual_blacklisted_ids}
         excluded.update(manual_blacklisted_ids)
-        with core.locked_tag_review_not(plugin_dir) as nots_saved:
-            nots = {k: {str(x) for x in v} for k, v in nots_saved.items()}
         stage_totals["setup"] = time.perf_counter() - stage
 
         total = stash.call("{ findImages(filter: {per_page: 0}) { count } }")["findImages"]["count"] or 0
         _log("info", "Text semantics will scan %d images in pages of 25 to build caption prototypes." % total)
         stage = time.perf_counter()
+        semantic_nots = {}
+        for iid, tid in db.execute("SELECT image_id,tag_id FROM semantic_feedback WHERE label='no'"):
+            semantic_nots.setdefault(str(iid), set()).add(str(tid))
         records = []
         page_size = 25
         for page in range(1, (total + page_size - 1) // page_size + 1):
@@ -851,10 +1371,9 @@ def evaluate_captions(stash, cfg, plugin_dir, preview=False, limit=None):
                 tags = {str(tag.get("id")) for tag in image.get("tags") or [] if tag.get("id") is not None}
                 iid = str(image["id"])
                 existing = set(tags)
-                blocked = nots.get("image:" + iid, set())
-                removed = {str(x) for x in core.removed_tags("image", iid, existing)}
+                removed = {str(x) for x in core.semantic_removed_tags("image", iid, existing)}
                 implied = {str(x) for x in core.implied_tags(existing)}
-                excluded_for_item = existing | set(blocked) | removed | implied | excluded
+                excluded_for_item = existing | removed | implied | excluded
                 records.append({"id": iid, "title": image.get("title") or (image.get("visual_files") or [{}])[0].get("basename") or "untitled",
                     "caption": caption, "caption_original": original_caption,
                     "caption_translated": used_translation, "caption_lang": fields.get("caption_lang") or "", "tags": tags,
@@ -911,11 +1430,38 @@ def evaluate_captions(stash, cfg, plugin_dir, preview=False, limit=None):
             if _eligible_caption(record["caption"], minimum):
                 record["vectors"] = caption_vectors.get(record["id"], [])
 
+        alias_vectors, centered_alias_count, center = _mean_center_embeddings(alias_vectors, records, return_center=True)
+        if centered_alias_count:
+            _log("info", "Text semantics mean-centering: removed the shared direction estimated from %d tag/alias embeddings." % centered_alias_count)
+        else:
+            _log("info", "Text semantics mean-centering skipped: fewer than two distinct usable tag/alias embeddings.")
+
         stage = time.perf_counter()
-        prototypes = _build_prototypes(names, alias_vectors, records,
-            cfg.get("sound_alike_w_max", 0.35), cfg.get("sound_alike_shrinkage_k", 5.0))
         corpus_identity = [(r["id"], hashlib.sha256(r["caption"].encode("utf-8")).hexdigest(), sorted(r["tags"])) for r in records]
         corpus_hash = hashlib.sha256(json.dumps(corpus_identity, separators=(",", ":")).encode("utf-8")).hexdigest()
+        saved_semantic = _saved_semantic_config(cfg, names, excluded)
+        if not preview:
+            db.execute("DELETE FROM semantic_items")
+            for record in records:
+                caption_hash = hashlib.sha256(record["caption"].encode("utf-8")).hexdigest()
+                db.execute("INSERT OR REPLACE INTO semantic_items(item_id,caption_hash,title,caption_lang,translated,tags,excluded,eligible) VALUES(?,?,?,?,?,?,?,?)",
+                           (record["id"], caption_hash, record["title"], str(record["caption_lang"] or ""),
+                            int(bool(record["caption_translated"])), json.dumps(sorted(record["tags"])),
+                            json.dumps(sorted(record["excluded"])), int(_eligible_caption(record["caption"], minimum))))
+            center_sig = hashlib.sha256(json.dumps(center, separators=(",", ":")).encode()).hexdigest()
+            vocabulary_sig = hashlib.sha256(json.dumps(saved_semantic["names"], sort_keys=True, ensure_ascii=False,
+                                                        separators=(",", ":")).encode("utf-8")).hexdigest()
+            config_json = json.dumps(saved_semantic, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+            db.execute("INSERT OR REPLACE INTO semantic_state(id,model_name,model_digest,dim,prefix_version,center,center_sig,vocabulary_sig,corpus_sig,config) VALUES(1,?,?,?,?,?,?,?,?,?)",
+                       (model, model_digest, dim, _EMBED_PREFIX_VERSION, json.dumps(center), center_sig,
+                        vocabulary_sig, corpus_hash, config_json))
+            profile_stats = _rebuild_all_profiles(db, saved_semantic["names"], center, dim, model, model_digest, _EMBED_PREFIX_VERSION)
+            prototypes = _build_prototypes(saved_semantic["names"], alias_vectors, [],
+                cfg.get("sound_alike_w_max", 0.35), cfg.get("sound_alike_shrinkage_k", 5.0), profile_stats)
+        else:
+            profile_stats = _preview_profile_stats(db, records, names, center, dim, model, model_digest, _EMBED_PREFIX_VERSION)
+            prototypes = _build_prototypes(names, alias_vectors, [],
+                cfg.get("sound_alike_w_max", 0.35), cfg.get("sound_alike_shrinkage_k", 5.0), profile_stats)
         model_key = hashlib.sha256((base_key + "\0" + corpus_hash).encode("utf-8")).hexdigest()
         stage_totals["prototype_build"] = time.perf_counter() - stage
 
@@ -930,6 +1476,7 @@ def evaluate_captions(stash, cfg, plugin_dir, preview=False, limit=None):
             if not record["caption"]:
                 if not preview:
                     db.execute("DELETE FROM suggestions WHERE item_id=?", (iid,))
+                    db.execute("DELETE FROM semantic_scores WHERE item_id=?", (iid,))
                 continue
             context_key = hashlib.sha256(json.dumps(sorted(record["excluded"]), separators=(",", ":")).encode()).hexdigest()
             item_model_key = hashlib.sha256((model_key + "\0" + context_key).encode("utf-8")).hexdigest()
@@ -938,23 +1485,33 @@ def evaluate_captions(stash, cfg, plugin_dir, preview=False, limit=None):
                 cache_hits += 1
                 processed += 1
                 continue
-            matches = _score_record(record, prototypes, record["excluded"], cfg)
+            scoring_excluded = record["excluded"] | semantic_nots.get(iid, set())
             if preview:
-                eligible = _eligible_caption(record["caption"], minimum) and bool(record["vectors"])
+                matches = _score_record(record, prototypes, scoring_excluded, cfg,
+                                        include_below_threshold=True)
+            else:
+                scored = _score_record(record, prototypes, scoring_excluded, cfg,
+                                        include_below_threshold=True, include_all=True)
+                db.execute("DELETE FROM semantic_scores WHERE item_id=?", (iid,))
+                for match in scored:
+                    db.execute("INSERT OR REPLACE INTO semantic_scores(item_id,tag_id,tier,rationale,lang,cosine) VALUES(?,?,?,?,?,?)",
+                               (iid, match["id"], match["sound_alike_tier"], match["rationale"],
+                                record["caption_lang"], match["cosine"]))
+                matches = [match for match in scored if match["sound_alike_tier"] in ("High", "Medium")]
+                matches = matches[:max(1, int(cfg.get("max_suggestions_per_image", 3)))]
+            if preview:
+                eligible = _eligible_caption(record["caption"], minimum) and bool(caption_vectors.get(iid))
                 caption_input = ("translated to %s" % cfg.get("text_semantics_target_language", "en")
                                  if record.get("caption_translated") else "original caption")
-                _log("info", "Preview image %s (/images/%s, %s): %s (%s); %d sound-alike suggestion(s)." %
-                     (iid, iid, record["title"], "eligible" if eligible else "skipped: caption under threshold", caption_input, len(matches)))
+                above_medium = sum(1 for match in matches if match["sound_alike_tier"] != "Below Medium")
+                _log("info", "Preview image %s (/images/%s, %s): %s (%s); top %d candidate(s), %d at or above Medium." %
+                     (iid, iid, record["title"], "eligible" if eligible else "skipped: caption under threshold", caption_input, len(matches), above_medium))
                 for match in matches:
                     _log("info", "  %s — %s cosine %.5f; anchor %.5f; centroid %.5f; n=%d alpha=%.3f; matched %s; %s" %
                          (match["name"], match["sound_alike_tier"], match["cosine"], match["anchor_cosine"], match["centroid_cosine"],
                           match["tagged_captions"], match["alpha"], match["matched_alias"], match["rationale"]))
             else:
-                db.execute("DELETE FROM suggestions WHERE item_id=?", (iid,))
-                for match in matches:
-                    db.execute("INSERT OR REPLACE INTO suggestions(item_id,tag_id,tier,rationale,lang,model,digest,embedding_model,cosine) VALUES(?,?,?,?,?,?,?,?,?)",
-                        (iid, match["id"], match["sound_alike_tier"], match["rationale"], record["caption_lang"],
-                         "cosine-prototype-v2", model_digest, model, match["cosine"]))
+                _refresh_suggestions_for_items(db, [iid], model, model_digest, cfg)
                 db.execute("DELETE FROM evaluated WHERE item_id=?", (iid,))
                 db.execute("INSERT INTO evaluated(item_id,hash,model,digest,timings) VALUES(?,?,?,?,?)",
                     (iid, caption_hash, item_model_key, model_digest, json.dumps(stage_totals, sort_keys=True)))
@@ -981,6 +1538,15 @@ def suggestions(plugin_dir):
     try:
         # Hide pre-prototype Gemma tiers until a non-preview evaluation replaces them.
         return db.execute("SELECT item_id,tag_id,tier,rationale,lang,model,digest,embedding_model,cosine FROM suggestions WHERE tier IN ('High','Medium')").fetchall()
+    finally:
+        db.close()
+
+
+def rejected_pairs(plugin_dir):
+    db = _db(plugin_dir)
+    try:
+        return {(str(iid), str(tid)) for iid, tid in
+                db.execute("SELECT image_id,tag_id FROM semantic_feedback WHERE label='no'")}
     finally:
         db.close()
 

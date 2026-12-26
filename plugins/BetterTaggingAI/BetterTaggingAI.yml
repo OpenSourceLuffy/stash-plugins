@@ -327,9 +327,13 @@ tasks:
     defaultArgs:
       mode: "text_semantics_preview"
   - name: "Text Semantics: clear local cache"
-    description: "Clears extracted-text and semantic caches, and removes caption, language, translation, and text_extracted custom fields from Stash images. Reusable tag-name embeddings are retained."
+    description: "Clears extracted-text, caption-vector, and semantic suggestion caches, and removes caption, language, translation, and text_extracted custom fields from Stash images. Semantic Yes/No training history and reusable tag-name embeddings are retained."
     defaultArgs:
       mode: "text_semantics_clear"
+  - name: "Text Semantics: clear Yes/No training history"
+    description: "Forgets semantic Review Yes/No examples, rebuilds tag profiles from current Stash tags and any cached caption vectors, and refreshes recommendations when those vectors are available. Does not change Stash tags."
+    defaultArgs:
+      mode: "text_semantics_clear_history"
 
 settings:
   embedding_model:
