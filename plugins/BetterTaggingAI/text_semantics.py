@@ -128,6 +128,9 @@ def _db(plugin_dir):
         tag_id TEXT PRIMARY KEY, name TEXT NOT NULL, aliases TEXT NOT NULL,
         pos_count INTEGER NOT NULL, pos_sum BLOB NOT NULL,
         neg_count INTEGER NOT NULL, neg_sum BLOB NOT NULL);
+      CREATE TABLE IF NOT EXISTS semantic_tag_coverage(
+        tag_id TEXT PRIMARY KEY, name TEXT NOT NULL, item_count INTEGER NOT NULL,
+        extracted_count INTEGER NOT NULL, low_coverage INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS semantic_state(
         id INTEGER PRIMARY KEY CHECK(id=1), model_name TEXT NOT NULL,
         model_digest TEXT NOT NULL, dim INTEGER NOT NULL, prefix_version TEXT NOT NULL,
@@ -202,6 +205,10 @@ def _report_progress(done, total, label, found=None):
 
 def _text(s):
     return unicodedata.normalize("NFC", (s or "").strip())
+
+
+def _field_true(value):
+    return value is True or str(value or "").strip().casefold() in ("true", "1", "yes")
 
 
 def _read_file(path):
@@ -1250,7 +1257,8 @@ def _saved_semantic_config(cfg, names, excluded):
     keys = ("sound_alike_w_max", "sound_alike_shrinkage_k", "sound_alike_min_caption_chars",
             "sound_alike_medium_threshold", "sound_alike_high_threshold", "max_suggestions_per_image",
             "text_semantics_translate", "text_semantics_target_language")
-    return {"cfg": {key: cfg.get(key) for key in keys},
+    return {"whitelist_version": 1,
+            "cfg": {key: cfg.get(key) for key in keys},
             "names": {str(tid): {"id": str(tid), "name": str(tag.get("name") or ""),
                                  "aliases": list(tag.get("aliases") or [])}
                       for tid, tag in names.items()},
@@ -1569,14 +1577,12 @@ def refresh_live_corpus(stash, cfg, plugin_dir, have, globally_excluded, live_up
         all_names = {str(tag["id"]): {"id": str(tag["id"]), "name": str(tag.get("name") or ""),
                                       "aliases": list(tag.get("aliases") or [])}
                      for tag in tag_rows if tag.get("name")}
-        blacklist = {str(name).strip().casefold() for name in live_cfg.get("text_semantics_tag_blacklist", [])
-                     if str(name).strip()}
-        manual_excluded = {tid for tid, tag in all_names.items() if tag["name"].strip().casefold() in blacklist}
+        whitelist = {str(name).strip().casefold() for name in live_cfg.get("text_semantics_tag_whitelist", [])
+                    if str(name).strip()}
+        manual_excluded = {tid for tid, tag in all_names.items() if tag["name"].strip().casefold() not in whitelist}
         live_excluded = {str(x) for x in globally_excluded} | manual_excluded
-        threshold = int(live_cfg.get("text_semantics_caption_coverage_threshold", 25))
 
         old_items = db.execute("SELECT item_id,title,tags,excluded,has_caption,caption_chars,eligible,stash_updated_at FROM semantic_items").fetchall()
-        image_counts, caption_counts = Counter(), Counter()
         item_updates = {}
         changed_tags = set()
         for iid, old_title, old_tags_json, old_excluded_json, has_caption, caption_chars, old_eligible, old_stash_updated_at in old_items:
@@ -1586,10 +1592,6 @@ def refresh_live_corpus(stash, cfg, plugin_dir, have, globally_excluded, live_up
             for tid in old_tags ^ current_tags:
                 if tid in old_names or tid in all_names:
                     changed_tags.add(tid)
-            for tid in current_tags:
-                image_counts[tid] += 1
-                if has_caption:
-                    caption_counts[tid] += 1
             item_updates[str(iid)] = {"tags": current_tags, "old_tags": old_tags,
                                       "title": str((live_titles or {}).get(str(iid), old_title or "")),
                                       "old_title": str(old_title or ""),
@@ -1600,12 +1602,7 @@ def refresh_live_corpus(stash, cfg, plugin_dir, have, globally_excluded, live_up
                                       "stash_updated_at": str((live_updated_at or {}).get(str(iid), old_stash_updated_at or "")),
                                       "eligible": int(caption_chars or 0) >= minimum}
 
-        automatic_excluded = set()
-        if threshold > 0:
-            automatic_excluded = {tid for tid, count in image_counts.items()
-                                  if count > 20 and 100.0 * caption_counts.get(tid, 0) / count < threshold
-                                  and tid not in manual_excluded and tid not in live_excluded}
-        excluded = live_excluded | automatic_excluded
+        excluded = live_excluded
         names = {tid: tag for tid, tag in all_names.items() if tid not in excluded}
         new_config = _saved_semantic_config(live_cfg, names, excluded)
         vocabulary_changed = new_config["names"] != old_names
@@ -1727,8 +1724,10 @@ def _semantic_options(stash, cfg, plugin_dir, core):
     out["text_semantics_translate"] = bool(raw.get("text_semantics_translate"))
     out["text_semantics_target_language"] = str(raw.get("text_semantics_target_language") or
                                                    raw.get("tag_matching_language") or "en").strip()
-    out["text_semantics_tag_blacklist"] = [x.strip() for x in
+    out["legacy_text_semantics_tag_blacklist"] = [x.strip() for x in
         str(raw.get("text_semantics_tag_blacklist") or "").split(",") if x.strip()]
+    out["text_semantics_tag_whitelist"] = [x.strip() for x in
+        str(raw.get("text_semantics_tag_whitelist") or "").split(",") if x.strip()]
     def number(key, default, low, high):
         try:
             value = float(cfg.get(key, raw.get(key, default)))
@@ -1748,6 +1747,52 @@ def _semantic_options(stash, cfg, plugin_dir, core):
         number("sound_alike_high_threshold", 0.45, 0.0, 1.0))
     out["max_suggestions_per_image"] = integer("max_suggestions_per_image", 3)
     return out
+
+
+def _coverage_whitelist(db, tag_names, image_counts, extracted_counts, configured, legacy_blacklist):
+    """Snapshot the fixed low-coverage rule and retain deliberate whitelist removals."""
+    old = {str(tid): str(name or "") for tid, name in
+           db.execute("SELECT tag_id,name FROM semantic_tag_coverage").fetchall()}
+    old_low = {str(tid) for tid, low in
+               db.execute("SELECT tag_id,low_coverage FROM semantic_tag_coverage WHERE low_coverage=1").fetchall()}
+    configured_names = {str(x).strip().casefold() for x in configured if str(x).strip()}
+    legacy_names = {str(x).strip().casefold() for x in legacy_blacklist if str(x).strip()}
+    old_allowed = {tid for tid, name in old.items() if name.strip().casefold() in configured_names}
+    old_ids = set(old)
+    legacy_ids = {tid for tid, tag in tag_names.items()
+                  if tag["name"].strip().casefold() in legacy_names}
+
+    counts = {}
+    low_ids = set()
+    allowed_ids = set()
+    for tid, tag in tag_names.items():
+        total = int(image_counts.get(tid, 0))
+        extracted = int(extracted_counts.get(tid, 0))
+        low = total > 20 and 100.0 * extracted / total < 25.0
+        counts[tid] = (tag["name"], total, extracted, int(low))
+        if low:
+            low_ids.add(tid)
+            continue
+        if not old_ids:
+            if tid not in legacy_ids:
+                allowed_ids.add(tid)
+        elif (tid in old_low or tid not in old_ids or tid in old_allowed
+              or tag["name"].strip().casefold() in configured_names):
+            allowed_ids.add(tid)
+    return counts, low_ids, allowed_ids
+
+
+def _save_semantic_whitelist(stash, plugin_dir, names):
+    """Store the generated whitelist in the editable AI plugin setting."""
+    import btt_core
+    raw = stash.call("{ configuration { plugins } }")["configuration"]["plugins"] or {}
+    current = dict(raw.get(btt_core.AI_ID) or {})
+    current["text_semantics_tag_whitelist"] = ", ".join(sorted(set(names), key=str.casefold))
+    # Clear the removed legacy setting after its values have been migrated.
+    current["text_semantics_tag_blacklist"] = ""
+    stash.call("mutation($id: ID!, $i: Map!) { configurePlugin(plugin_id: $id, input: $i) }",
+               {"id": btt_core.AI_ID, "i": current})
+    btt_core.forget_settings(plugin_dir)
 
 
 def _cached_translation(db, caption, target, model):
@@ -1781,11 +1826,6 @@ def evaluate_captions(stash, cfg, plugin_dir, preview=False, limit=None):
         tag_rows = _tag_names(stash, refresh=True)
         names = {str(tag["id"]): tag for tag in tag_rows if tag.get("name")}
         excluded = {str(x) for x in excluded}
-        blacklist = {name.casefold() for name in cfg.get("text_semantics_tag_blacklist", [])}
-        manual_blacklisted_ids = {tid for tid, tag in names.items()
-                                  if str(tag.get("name") or "").strip().casefold() in blacklist}
-        names = {tid: tag for tid, tag in names.items() if tid not in manual_blacklisted_ids}
-        excluded.update(manual_blacklisted_ids)
         stage_totals["setup"] = time.perf_counter() - stage
 
         total = stash.call("{ findImages(filter: {per_page: 0}) { count } }")["findImages"]["count"] or 0
@@ -1823,36 +1863,32 @@ def evaluate_captions(stash, cfg, plugin_dir, preview=False, limit=None):
                 records.append({"id": iid, "title": image.get("title") or (image.get("visual_files") or [{}])[0].get("basename") or "untitled",
                     "updated_at": str(image.get("updated_at") or "__unknown__"),
                     "caption": caption, "caption_original": original_caption,
+                    "text_extracted": _field_true(fields.get("text_extracted")),
                     "caption_translated": used_translation, "caption_lang": fields.get("caption_lang") or "", "tags": tags,
                     "excluded": excluded_for_item, "vectors": []})
                 if scanned == 1 or scanned % page_size == 0:
                     _report_progress(scanned, total, "Text semantics")
         stage_totals["corpus_scan"] = time.perf_counter() - stage
 
-        # Large image tag pools with almost no extracted dialogue do not make
-        # useful text prototypes. Recompute this from the current Stash corpus
-        # on every run so OCR or tag changes can bring a tag back automatically.
-        image_counts, caption_counts = Counter(), Counter()
+        # Coverage is based on the explicit extraction marker, not merely a
+        # nonblank caption. Tags below the fixed threshold stay in an internal
+        # table and are absent from the editable allowlist.
+        image_counts, extracted_counts = Counter(), Counter()
         for record in records:
             for tid in record["tags"]:
                 image_counts[tid] += 1
-                if record["caption_original"]:
-                    caption_counts[tid] += 1
-        coverage_threshold = int(cfg.get("text_semantics_caption_coverage_threshold", 25))
-        automatic_blacklisted_ids = set()
-        if coverage_threshold > 0:
-            automatic_blacklisted_ids = {
-                tid for tid, count in image_counts.items()
-                if count > 20 and 100.0 * caption_counts.get(tid, 0) / count < coverage_threshold
-                and tid not in manual_blacklisted_ids and tid not in excluded
-            }
-        if automatic_blacklisted_ids:
-            names = {tid: tag for tid, tag in names.items() if tid not in automatic_blacklisted_ids}
-            excluded.update(automatic_blacklisted_ids)
-            for record in records:
-                record["excluded"].update(automatic_blacklisted_ids)
-        _log("info", "Text semantics caption coverage: %d tag(s) automatically excluded (over 20 tagged images and under %d%% caption coverage); %d manually blacklisted." %
-             (len(automatic_blacklisted_ids), coverage_threshold, len(manual_blacklisted_ids)))
+                if record["text_extracted"]:
+                    extracted_counts[tid] += 1
+        coverage, low_coverage_ids, allowed_ids = _coverage_whitelist(
+            db, names, image_counts, extracted_counts,
+            cfg.get("text_semantics_tag_whitelist", []), cfg.get("legacy_text_semantics_tag_blacklist", []))
+        next_whitelist = {names[tid]["name"] for tid in allowed_ids}
+        names = {tid: tag for tid, tag in names.items() if tid in allowed_ids and tid not in excluded}
+        excluded.update(set(coverage) - set(names))
+        for record in records:
+            record["excluded"].update(excluded)
+        _log("info", "Text semantics caption coverage: %d tag(s) have over 20 images and under 25%% marked text_extracted=True; %d tag(s) are on the semantic whitelist." %
+             (len(low_coverage_ids), len(next_whitelist)))
         base_key, model_digest = _evaluation_model_identity(cfg, names, excluded)
 
         minimum = int(cfg.get("sound_alike_min_caption_chars", 30))
@@ -1970,7 +2006,12 @@ def evaluate_captions(stash, cfg, plugin_dir, preview=False, limit=None):
             if index == 1 or index % page_size == 0:
                 _report_progress(index, len(selected), "Text semantics")
         if not preview:
+            db.execute("DELETE FROM semantic_tag_coverage")
+            db.executemany("INSERT INTO semantic_tag_coverage(tag_id,name,item_count,extracted_count,low_coverage) VALUES(?,?,?,?,?)",
+                           [(tid, name, count, extracted, low)
+                            for tid, (name, count, extracted, low) in coverage.items()])
             db.commit()
+            _save_semantic_whitelist(stash, plugin_dir, next_whitelist)
         stage_totals["scoring"] = time.perf_counter() - stage
         _STAGE_TIMINGS.value = dict(stage_totals)
         elapsed = time.monotonic() - started

@@ -538,11 +538,7 @@ def settings(stash, plugin_dir=None):
         except (TypeError, ValueError):
             return default
 
-    try:
-        text_coverage_threshold = min(100, max(0, int(text_settings.get("text_semantics_caption_coverage_threshold", 25))))
-    except (TypeError, ValueError):
-        text_coverage_threshold = 25
-    text_semantic_blacklist = [x.strip() for x in str(text_settings.get("text_semantics_tag_blacklist") or "").split(",") if x.strip()]
+    text_semantic_whitelist = [x.strip() for x in str(text_settings.get("text_semantics_tag_whitelist") or "").split(",") if x.strip()]
 
     exclude = [n.strip().lower() for n in (s.get("excludeTags") or "").split(",") if n.strip()]
     skip_images = bool(s.get("skipImages"))
@@ -570,8 +566,7 @@ def settings(stash, plugin_dir=None):
         "overwrite_captions": bool(text_settings.get("overwrite_captions")),
         "text_semantics_max_dimension": min(8192, num("text_semantics_max_dimension", 512, 256)),
         "text_semantics_min_characters": num("text_semantics_min_characters", 30, 1),
-        "text_semantics_tag_blacklist": text_semantic_blacklist,
-        "text_semantics_caption_coverage_threshold": text_coverage_threshold,
+        "text_semantics_tag_whitelist": text_semantic_whitelist,
         "autotag_new": bool(s.get("autoTagNew")),
         "autotag_details": bool(s.get("autoTagDetails")),
         "autotag_details_tags": bool(s.get("autoTagDetailsTags")),
@@ -4604,24 +4599,6 @@ HEALTH_GALLERY = 0.5    # this share of a tag's items in one gallery: learned fr
 HEALTH_GALLERY_MIN = 30
 
 
-def _text_semantic_tag_coverage(stash):
-    """Return tagged-image totals and totals with a nonempty extracted caption."""
-    total, with_caption = Counter(), Counter()
-    for images in iter_pages(stash, "findImages", "images", "tags { id } custom_fields", {}, 500):
-        for image in images:
-            fields = image.get("custom_fields") or {}
-            if isinstance(fields, list):
-                fields = {x.get("name"): x.get("value") for x in fields if isinstance(x, dict)}
-            marker = fields.get("text_extracted")
-            has_text = marker is True or str(marker or "").strip().lower() in ("true", "1", "yes")
-            has_text = has_text or bool(str(fields.get("caption") or "").strip())
-            for tag_id in {str(tag.get("id")) for tag in image.get("tags") or [] if tag.get("id") is not None}:
-                total[tag_id] += 1
-                if has_text:
-                    with_caption[tag_id] += 1
-    return total, with_caption
-
-
 def _health_base(stash, plugin_dir):
     """What both checks need, read once."""
     cfg = settings(stash, plugin_dir)
@@ -4896,36 +4873,6 @@ def _run_tag_health(stash, plugin_dir):
 
     def add(iid, level, title, detail, tags=None, actions=None):
         issues.append({"id": iid, "level": level, "title": title, "detail": detail, "tags": tags or [], "actions": actions or []})
-
-    caption_threshold = int(cfg.get("text_semantics_caption_coverage_threshold", 25))
-    if caption_threshold > 0:
-        image_totals, image_with_caption = _text_semantic_tag_coverage(stash)
-        blacklisted = {x.strip().casefold() for x in cfg.get("text_semantics_tag_blacklist", []) if x.strip()}
-        low_coverage = []
-        for tid, count in image_totals.items():
-            if count > 20:
-                continue  # larger low-coverage tags are excluded automatically by each semantic run
-            name = names.get(tid)
-            if not name or name.strip().casefold() in blacklisted:
-                continue
-            captioned = image_with_caption.get(tid, 0)
-            coverage = 100.0 * captioned / count if count else 0.0
-            if coverage < caption_threshold:
-                low_coverage.append((coverage, name.casefold(), tid, count, captioned, name))
-        if low_coverage:
-            low_coverage.sort()
-            add("text_semantics_coverage", "info",
-                f"{len(low_coverage)} tag(s) have extracted captions on less than {caption_threshold}% of their images",
-                "These tags have little caption text to learn from and may produce weak semantic matches. Excluding a tag keeps its name and aliases out of semantic embeddings and prevents it being suggested. Coverage is the share of images carrying each tag that have a nonempty extracted caption.",
-                tags=[{**_tag_ref(b, tid, count), "pct": round(100.0 * captioned / count) if count else 0,
-                       "note": f"{captioned} of {count} tagged images have extracted text",
-                       "fixes": [{"kind": "pick-setting", "plugin": AI_ID,
-                                  "key": "text_semantics_tag_blacklist", "label": "Exclude from Text Semantics"}]}
-                      for _coverage, _sort_name, tid, count, captioned, _name in low_coverage],
-                actions=[{"kind": "pick-setting-many", "plugin": AI_ID,
-                          "key": "text_semantics_tag_blacklist",
-                          "values": [name for _coverage, _sort_name, _tid, _count, _captioned, name in low_coverage],
-                          "label": f"Exclude all {len(low_coverage)} from Text Semantics"}])
 
     # 1. not fingerprinted / untagged
     missing = scenes + images - len(b["looks"])
@@ -14055,13 +14002,41 @@ def run_tag_review(stash, plugin_dir, tag=None, limit=40, skip=(), fresh=False, 
     return {"items": out, "total": len(picks), "groups": groups, **({"note": bg_note} if bg_note else {})}
 
 
+def run_semantic_tag_blacklist(stash, plugin_dir, tag_name, tag_id=None, undo=False, was_whitelisted=True):
+    """Remove a semantic tag from the user-editable whitelist, or restore it for Undo."""
+    name = " ".join(str(tag_name or "").split())
+    if tag_id is not None:
+        with contextlib.suppress(Exception):
+            found = stash.call("query($ids: [ID!]) { findTags(ids: $ids, filter: {per_page: -1}) { tags { name } } }",
+                               {"ids": [str(tag_id)]})["findTags"]["tags"]
+            if found and found[0].get("name"):
+                name = str(found[0]["name"]).strip()
+    if not name:
+        raise NotReady("The semantic tag name is missing.")
+    raw = stash.call("{ configuration { plugins } }")["configuration"]["plugins"] or {}
+    current = dict(raw.get(AI_ID) or {})
+    values = [x.strip() for x in str(current.get("text_semantics_tag_whitelist") or "").split(",") if x.strip()]
+    present = any(x.casefold() == name.casefold() for x in values)
+    if undo:
+        if was_whitelisted and not present:
+            values.append(name)
+    else:
+        values = [x for x in values if x.casefold() != name.casefold()]
+    if undo or present:
+        current["text_semantics_tag_whitelist"] = ", ".join(values)
+        stash.call("mutation($id: ID!, $i: Map!) { configurePlugin(plugin_id: $id, input: $i) }",
+                   {"id": AI_ID, "i": current})
+        forget_settings(plugin_dir)
+    return {"name": name, "was_whitelisted": present}
+
+
 def run_semantic_review(stash, plugin_dir, tag=None, limit=40, skip=(), order=None):
     """Review text-semantic suggestions separately from look-alike suggestions."""
     import text_semantics
 
     cfg = settings(stash, plugin_dir)
     live, excluded = tag_lookup(stash, cfg, plugin_dir)
-    semantic_blacklist = {x.strip().casefold() for x in cfg.get("text_semantics_tag_blacklist", []) if x.strip()}
+    semantic_whitelist = {x.strip().casefold() for x in cfg.get("text_semantics_tag_whitelist", []) if x.strip()}
     have, live_updated_at, live_titles = text_semantics.live_image_tags(stash, plugin_dir)
     tag_ancestors(stash)
     try:
@@ -14084,7 +14059,7 @@ def run_semantic_review(stash, plugin_dir, tag=None, limit=40, skip=(), order=No
             continue
         key = "image:" + iid
         current = have.get(key, ())
-        if (want and tid != want) or tid not in live or live[tid].strip().casefold() in semantic_blacklist or tid in excluded or tid in current \
+        if (want and tid != want) or tid not in live or live[tid].strip().casefold() not in semantic_whitelist or tid in excluded or tid in current \
                 or (iid, tid) in rejected or f"{key}:{tid}" in skip \
                 or tid in implied_tags(current) or tid in semantic_removed_tags("image", iid, current):
             continue

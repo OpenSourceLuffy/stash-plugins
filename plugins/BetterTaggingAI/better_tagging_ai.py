@@ -211,6 +211,10 @@ def main():
             print(json.dumps({"output": c.run_semantic_review(stash, plugin_dir, args.get("tag"),
                                                               int(args.get("limit") or 40), args.get("skip") or [],
                                                               order=args.get("order"))}))
+        elif mode == "semantic_tag_blacklist":
+            print(json.dumps({"output": c.run_semantic_tag_blacklist(
+                stash, plugin_dir, args.get("name"), tag_id=args.get("tag_id"), undo=bool(args.get("undo")),
+                was_whitelisted=bool(args.get("was_whitelisted", True)))}))
         elif mode == "video_scan":
             c.run_video_scan(stash, plugin_dir)
         elif mode == "video_markers":

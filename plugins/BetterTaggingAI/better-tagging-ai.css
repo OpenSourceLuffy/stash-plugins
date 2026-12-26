@@ -2481,6 +2481,9 @@ a.bta-fr-q-name:focus-visible b {
 .bta-rm-iconbtn .bta-rm-ico svg { display: block; }
 .bta-rm-sr { position: absolute !important; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
 .bta-rm-vico { display: inline-flex; vertical-align: -4px; margin-right: 8px; opacity: 0.8; }
+.bta-fr-extra-actions { display: flex; justify-content: center; margin-top: 8px; }
+.bta-fr-blacklist { min-height: 36px; }
+.bta-fr-tile-actions .bta-fr-blacklist { grid-column: 1 / -1; width: 100%; }
 
 /* Batch / List: a picture you leave out is greyed with a grey layer over it (Safari on iPhone drops a picture that has
    a filter while its box scrolls, so the filter alone made them vanish); the marks stay above the layer */

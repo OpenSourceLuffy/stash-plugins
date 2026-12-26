@@ -1547,7 +1547,7 @@
     ["Top bar", ["hideNavReview", "hideNavSearch"]],
     ["New items", ["aiAuto", "aiNewAll", "aiTitleKinds", "aiNewDetails", "aiNewPhotoStudios", "aiNightly"]],
     ["Tags", ["aiTagKinds", "aiTagCount", "aiMaxTags", "aiSkipTagged", "aiIncludeOrganized", "aiNoAutoTag", "aiLookSuggest", "aiLookAim", "tagSkipTags", "tagChildNoTeach", "tagNoContext", "aiPickSupport", "tagWeightLook", "tagWeightPerformer", "tagWeightGallery", "tagWeightTogether", "tagWeightStudio", "tagContextLookMin", "tagParentOnly", "tagStrict", "tagNeedsPerformer", "tagNeedsGallery", "tagNeedsContext", "tagNeedsContextFrom", "reviewTagOrder", "reviewSemanticOrder", "reviewBatchMax", "tagSynonyms"]],
-    ["Text Semantics", ["embedding_model", "sound_alike_w_max", "sound_alike_shrinkage_k", "sound_alike_min_caption_chars", "sound_alike_medium_threshold", "sound_alike_high_threshold", "max_suggestions_per_image", "text_semantics_tag_blacklist", "text_semantics_caption_coverage_threshold", "visual_text_heavy_caption_chars", "text_semantics_target_language", "text_semantics_translate", "overwrite_captions", "text_semantics_max_dimension", "text_semantics_min_characters", "textSemanticsOcrUrl"]],
+    ["Text Semantics", ["embedding_model", "sound_alike_w_max", "sound_alike_shrinkage_k", "sound_alike_min_caption_chars", "sound_alike_medium_threshold", "sound_alike_high_threshold", "max_suggestions_per_image", "text_semantics_tag_whitelist", "visual_text_heavy_caption_chars", "text_semantics_target_language", "text_semantics_translate", "overwrite_captions", "text_semantics_max_dimension", "text_semantics_min_characters", "textSemanticsOcrUrl"]],
     ["Faces", ["faceAutoAssign", "faceOnlyFavourites", "faceMinItems", "faceSkipTags", "faceAutoMin", "faceSuggestMin", "faceLookSuggest", "faceLookAgree", "faceLookAgreeAdd", "faceLookAddAnyway"]],
     ["Markers & poses", ["aiMarkerTag", "aiMarkerNoStart", "markerTagsStayOnMarker", "poseTags"]],
     ["Scene covers", ["coverReplaceScraped", "coverReplacePicked", "coverReplaceOrganized"]],
@@ -1982,6 +1982,7 @@ const plainClick = (e) => {
         await ask({ mode: "text_semantics_feedback", image_id: it.id, tag_id: it.tag, action: "yes" });
       },
       no: (it) => ask({ mode: "text_semantics_feedback", image_id: it.id, tag_id: it.tag, action: "no" }),
+      blacklistTag: (it) => ask({ mode: "semantic_tag_blacklist", name: it.name, tag_id: it.tag }),
       undoYes: async (it) => {
         await setOnItem(it, "tag_ids", it.tag, "REMOVE");
         await ask({ mode: "text_semantics_feedback", image_id: it.id, tag_id: it.tag, action: "undo_yes" });
@@ -3761,6 +3762,33 @@ const plainClick = (e) => {
       }
     }
 
+    async function blacklistSemanticTag(it) {
+      const one = it || cur;
+      if (!one || tabKey !== "tags_semantics") return;
+      const k = keyOf(one);
+      if (it ? working.has(k) : busy) return;
+      if (it) setWorking((w) => new Set(w).add(k)); else setBusy(true);
+      try {
+        const result = await M.blacklistTag(one);
+        const dropped = queue.filter((item) => String(item.tag) === String(one.tag));
+        dropped.forEach((item) => semanticHandled.current.set(keyOf(item), "blacklisted"));
+        semanticHandled.current.set(k, "blacklisted");
+        seen.current = new Set(semanticHandled.current.keys());
+        setUndo((u) => [...u.slice(-19), { kind: "semantic_blacklist", it: one,
+          name: result.name, wasWhitelisted: result.was_whitelisted }]);
+        if (inBatch) setBatchKey((n) => n + 1);
+        else setQueue([]);
+        setState((st) => ({ ...st, note: `${one.name} is blacklisted from Text Semantics. Its other suggestions were removed.` }));
+        if (!inBatch) await load(true);
+      } catch (e) {
+        setState((st) => ({ ...st, note: "Couldn't blacklist that tag: " + e.message }));
+      } finally {
+        if (it) setWorking((w) => { const n = new Set(w); n.delete(k); return n; });
+        else setBusy(false);
+        setDrag(null);
+      }
+    }
+
     // at the end: work everything out again (new scans, tags, performers),
     // or bring back what was skipped
     function startOver(recompute) {
@@ -3870,6 +3898,23 @@ const plainClick = (e) => {
           setCounts((c) => ({ ...c, yes: c.yes - 1 }));
           if (last.dropped && last.dropped.length) setQueue((q) => [...last.dropped, ...q]);
           setInstead(last.it);
+          return;
+        }
+        if (last.kind === "semantic_blacklist") {
+          await ask({ mode: "semantic_tag_blacklist", name: last.name, tag_id: last.it.tag, undo: true,
+            was_whitelisted: last.wasWhitelisted });
+          for (const [key, value] of [...semanticHandled.current.entries()]) {
+            if (value === "blacklisted" && key.endsWith(":" + String(last.it.tag))) semanticHandled.current.delete(key);
+          }
+          seen.current = new Set(semanticHandled.current.keys());
+          setUndo((u) => u.slice(0, -1));
+          if (inBatch) {
+            setGroup(String(last.it.tag));
+            setBatchKey((n) => n + 1);
+          } else {
+            setQueue([]);
+            await load(true);
+          }
           return;
         }
         const it = last.it;
@@ -4333,7 +4378,10 @@ const plainClick = (e) => {
                   h("button", { type: "button", className: "btn btn-danger bta-fr-btn bta-fr-btn-no", disabled: busy || !items.length, onClick: () => batchAnswer("none") }, "✕ None"),
                   h("button", { type: "button", className: "btn btn-secondary bta-fr-btn bta-fr-btn-skip", disabled: busy, onClick: () => batchAnswer("skip") }, "Skip"),
                   h("button", { type: "button", className: "btn btn-success bta-fr-btn bta-fr-btn-yes", disabled: busy || !using, onClick: () => batchAnswer("yes") },
-                    `✓ Add to ${using}` + (items.length - using ? ` · ${items.length - using} no` : ""))));
+                    `✓ Add to ${using}` + (items.length - using ? ` · ${items.length - using} no` : ""))),
+            M.blacklistTag && items.length > 0 && h("div", { className: "bta-fr-extra-actions" },
+              h("button", { type: "button", className: "btn btn-outline-danger btn-sm bta-fr-blacklist",
+                disabled: busy, onClick: () => blacklistSemanticTag(items[0]) }, "Blacklist Tag")));
     } else if (view === "list") {
       const more = total;
       bodyEl = h(React.Fragment, null,
@@ -4359,7 +4407,9 @@ const plainClick = (e) => {
                 h("button", { type: "button", className: "bta-fr-tile-btn no", disabled: saving, onClick: () => answer("no", it) },
                   M.listNo || (tab === "faces" ? "✕ Not them" : "✕ No")),
                 h("button", { type: "button", className: "bta-fr-tile-btn yes", disabled: saving, onClick: () => answer("yes", it) },
-                  M.listYes || "✓ Add")));
+                  M.listYes || "✓ Add"),
+              M.blacklistTag && h("button", { type: "button", className: "btn btn-outline-danger btn-sm bta-fr-blacklist",
+                disabled: saving, onClick: () => blacklistSemanticTag(it) }, "Blacklist Tag")));
           })),
         more > 0 && h("button", { type: "button", className: "bta-fr-more", disabled: state.loading,
           onClick: () => load(false) }, state.loading ? "Loading…" : `Show more (${more} left)`),
@@ -4396,6 +4446,9 @@ const plainClick = (e) => {
           h("button", { type: "button", className: "btn btn-danger bta-fr-btn bta-fr-btn-no", disabled: busy, onClick: () => answer("no") }, M.noLabel),
           h("button", { type: "button", className: "btn btn-secondary bta-fr-btn bta-fr-btn-skip", disabled: busy, onClick: () => answer("skip") }, "Skip"),
           h("button", { type: "button", className: "btn btn-success bta-fr-btn bta-fr-btn-yes", disabled: busy, onClick: () => answer("yes") }, M.yesLabel)),
+        M.blacklistTag && h("div", { className: "bta-fr-extra-actions" },
+          h("button", { type: "button", className: "btn btn-outline-danger btn-sm bta-fr-blacklist",
+            disabled: busy, onClick: () => blacklistSemanticTag(cur) }, "Blacklist Tag")),
         h("div", { className: "bta-fr-hint" }, "Swipe right for yes, left for no.",
           h("span", { className: "bta-fr-keys" }, " Keys: → yes, ← no, ↓ skip, Z undo.")));
     }
@@ -5589,7 +5642,7 @@ const plainClick = (e) => {
   };
   const listRemove = (name) => (v) => String(v || "").split(",").map((x) => x.trim()).filter((x) => x && x.toLowerCase() !== name.toLowerCase()).join(", ");
   const SETTING_NAMES = { aiTagCount: "AI: how many of your tags it chooses from", excludeTags: "Tags to ignore", tagSkipTags: "Tags: skip items with these tags",
-    text_semantics_tag_blacklist: "Text Semantics: tags to exclude",
+    text_semantics_tag_whitelist: "Text Semantics: tags allowed for suggestions",
     tagNeedsContext: "Tags: only suggest these when a performer, gallery or studio has it",
     markerTagsStayOnMarker: "Markers: don't add a marker's tags to its scene",
     faceSkipTags: "Faces: skip items with these tags",
@@ -5628,7 +5681,6 @@ const plainClick = (e) => {
     "pick-setting:tagNeedsPerformer": "Only for items whose performer has the tag themselves",
     "pick-setting:tagNeedsGallery": "Only for pictures whose gallery has the tag",
     "pick-setting:tagSkipTags": "Its items don't teach or get look-alike tags",
-    "pick-setting:text_semantics_tag_blacklist": "Not used for tag-name embeddings or semantic recommendations",
   };
   const HEALTH_ROWS = 5;  // a finding's list shows this many until "Show all"
   const fixSig = (a) => (a.kind === "fix" ? a.op + (a.which ? ":" + a.which : "") : a.kind + ":" + (a.key || ""));
@@ -5640,7 +5692,6 @@ const plainClick = (e) => {
     "pick-setting:tagParentOnly": "Suggest their child tags instead", "pick-setting:tagStrict": "Only when very sure",
     "face_forget:bad": "Forget their faces from drawings / wrong items",
     "pick-setting:tagNeedsPerformer": "Only with their performer", "pick-setting:tagNeedsGallery": "Only with their gallery",
-    "pick-setting:text_semantics_tag_blacklist": "Exclude from Text Semantics",
   };
 
   // does one fix: {done, undo} (undo: a function, or null when it can't be undone); null when nothing was done
