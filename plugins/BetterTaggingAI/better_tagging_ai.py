@@ -68,6 +68,37 @@ def main():
             c.run_hook(stash, plugin_dir, hook)
         elif mode == "queued":
             c.run_queued(stash, plugin_dir)
+        elif mode == "text_semantics_extract":
+            import text_semantics as ts
+            # Fail before scanning if this Stash version cannot read and update image custom fields.
+            schema = stash.call('{ imageType: __type(name:"Image") { fields { name } } updateType: __type(name:"ImageUpdateInput") { inputFields { name } } }')
+            image_fields = {x["name"] for x in schema["imageType"]["fields"]}
+            input_fields = {x["name"] for x in schema["updateType"]["inputFields"]}
+            if "custom_fields" not in image_fields or "custom_fields" not in input_fields:
+                raise c.NotReady("this Stash version does not support Image.custom_fields and imageUpdateInput.custom_fields; upgrade Stash before extracting captions")
+            ts.extract_image_text(stash, cfg, plugin_dir, overwrite=cfg.get("overwrite_captions", False))
+        elif mode == "text_semantics_evaluate":
+            import text_semantics as ts
+            ts.evaluate_captions(stash, cfg, plugin_dir)
+        elif mode == "text_semantics_preview":
+            import text_semantics as ts
+            ts.evaluate_captions(stash, cfg, plugin_dir, preview=True, limit=10)
+        elif mode == "text_semantics_clear":
+            import text_semantics as ts
+            counts = ts.clear_cache(plugin_dir)
+            images = stash.call("{ findImages(filter: {per_page: -1}) { images { id custom_fields } } }")["findImages"]["images"]
+            cleared = 0
+            for image in images:
+                fields = image.get("custom_fields") or {}
+                if isinstance(fields, list):
+                    fields = {x.get("name"): x.get("value") for x in fields if isinstance(x, dict)}
+                remove = [k for k in ("caption", "caption_lang", "caption_translated", "text_extracted") if k in fields]
+                if remove:
+                    stash.call("mutation($input: ImageUpdateInput!) { imageUpdate(input: $input) { id } }",
+                        {"input": {"id": image["id"], "custom_fields": {"remove": remove}}})
+                    cleared += 1
+            c.log("info", "Text semantics cache and Stash caption fields cleared from %d image(s): " % cleared +
+                  ", ".join("%s=%d" % x for x in counts.items()))
         elif mode == "ai_untagged":
             c.run_ai(stash, plugin_dir, only_untagged=True)
         elif mode == "ai_all":
@@ -166,6 +197,9 @@ def main():
             print(json.dumps({"output": c.run_tag_review(stash, plugin_dir, args.get("tag"),
                                                          int(args.get("limit") or 40), args.get("skip") or [],
                                                          fresh=bool(args.get("fresh")), order=args.get("order"))}))
+        elif mode == "semantic_review":
+            print(json.dumps({"output": c.run_semantic_review(stash, plugin_dir, args.get("tag"),
+                                                              int(args.get("limit") or 40), args.get("skip") or [])}))
         elif mode == "video_scan":
             c.run_video_scan(stash, plugin_dir)
         elif mode == "video_markers":

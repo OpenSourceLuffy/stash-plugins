@@ -529,13 +529,20 @@ def settings(stash, plugin_dir=None):
     # AI settings belong to Better Organizing AI; ones still saved under Better
     # Tagging Tools (from before the two were split) count until changed there
     ai_raw = {k: v for k, v in s.items() if k.startswith("ai")}
-    ai_raw.update(plugin_settings(stash, plugin_dir, AI_ID))
+    text_settings = plugin_settings(stash, plugin_dir, AI_ID)
+    ai_raw.update(text_settings)
 
     def num(key, default, lo):
         try:
             return max(int(s.get(key) or default), lo)
         except (TypeError, ValueError):
             return default
+
+    try:
+        text_coverage_threshold = min(100, max(0, int(text_settings.get("text_semantics_caption_coverage_threshold", 25))))
+    except (TypeError, ValueError):
+        text_coverage_threshold = 25
+    text_semantic_blacklist = [x.strip() for x in str(text_settings.get("text_semantics_tag_blacklist") or "").split(",") if x.strip()]
 
     exclude = [n.strip().lower() for n in (s.get("excludeTags") or "").split(",") if n.strip()]
     skip_images = bool(s.get("skipImages"))
@@ -558,6 +565,13 @@ def settings(stash, plugin_dir=None):
         "account_platform": bool(s.get("namingAccountPlatform")),
         "spellings": {i.strip().lower(): i.strip() for i in (s.get("titleCaseSpellings") or "").split(",") if i.strip()},
         "ai": ai_settings(ai_raw),
+        "embedding_model": (text_settings.get("embedding_model") or "embeddinggemma-2:270m").strip(),
+        "sound_alike_top_k": num("sound_alike_top_k", 20, 1),
+        "overwrite_captions": bool(text_settings.get("overwrite_captions")),
+        "text_semantics_max_dimension": min(8192, num("text_semantics_max_dimension", 512, 256)),
+        "text_semantics_min_characters": num("text_semantics_min_characters", 30, 1),
+        "text_semantics_tag_blacklist": text_semantic_blacklist,
+        "text_semantics_caption_coverage_threshold": text_coverage_threshold,
         "autotag_new": bool(s.get("autoTagNew")),
         "autotag_details": bool(s.get("autoTagDetails")),
         "autotag_details_tags": bool(s.get("autoTagDetailsTags")),
@@ -4381,6 +4395,7 @@ def run_tag_find(stash, plugin_dir, tag_id, kinds=("scene", "image"), limit=30, 
     kinds = set(kinds or ("scene", "image"))
     item_tags = all_item_tags(stash)
     data = LookCache(plugin_dir).data
+    text_heavy = text_heavy_image_ids(stash, plugin_dir)
     has = {k for k, ts in item_tags.items() if tid in ts}
     if cfg["ai"].get("child_teach", True):  # (a child tag's pictures are this tag's too)
         tag_ancestors(stash)
@@ -4393,7 +4408,7 @@ def run_tag_find(stash, plugin_dir, tag_id, kinds=("scene", "image"), limit=30, 
     reviewed = organized_keys(stash)
     # examples: yours (the add-on's guesses only once the item is organized)
     skipped = tag_skip_keys(stash, cfg)  # ("Tags: skip items with these tags": not examples, not suggested)
-    pos = [k for k in has if (data.get(k) or {}).get("e") and k not in skipped
+    pos = [k for k in has if (data.get(k) or {}).get("e") and k not in skipped and k not in text_heavy
            and (k in reviewed or tid not in (machine.get(k) or []) or tid not in item_tags.get(k, ()))]
     try:
         with open(os.path.join(plugin_dir, "tag_review_not.json")) as f:
@@ -4401,7 +4416,7 @@ def run_tag_find(stash, plugin_dir, tag_id, kinds=("scene", "image"), limit=30, 
     except (OSError, ValueError):
         nos = set()
     gone = {k for k, ts in ((_removed_file(TAG_WATCH) or {}).get("gone") or {}).items() if tid in ts}
-    neg = [k for k in nos | gone if (data.get(k) or {}).get("e")]
+    neg = [k for k in nos | gone if (data.get(k) or {}).get("e") and k not in text_heavy]
     queries, roles = [], []
     if pos:
         vecs = [_ints(data[k]["e"]) for k in pos]
@@ -4589,6 +4604,24 @@ HEALTH_GALLERY = 0.5    # this share of a tag's items in one gallery: learned fr
 HEALTH_GALLERY_MIN = 30
 
 
+def _text_semantic_tag_coverage(stash):
+    """Return tagged-image totals and totals with a nonempty extracted caption."""
+    total, with_caption = Counter(), Counter()
+    for images in iter_pages(stash, "findImages", "images", "tags { id } custom_fields", {}, 500):
+        for image in images:
+            fields = image.get("custom_fields") or {}
+            if isinstance(fields, list):
+                fields = {x.get("name"): x.get("value") for x in fields if isinstance(x, dict)}
+            marker = fields.get("text_extracted")
+            has_text = marker is True or str(marker or "").strip().lower() in ("true", "1", "yes")
+            has_text = has_text or bool(str(fields.get("caption") or "").strip())
+            for tag_id in {str(tag.get("id")) for tag in image.get("tags") or [] if tag.get("id") is not None}:
+                total[tag_id] += 1
+                if has_text:
+                    with_caption[tag_id] += 1
+    return total, with_caption
+
+
 def _health_base(stash, plugin_dir):
     """What both checks need, read once."""
     cfg = settings(stash, plugin_dir)
@@ -4604,7 +4637,8 @@ def _health_base(stash, plugin_dir):
         machine = {}
     reviewed = organized_keys(stash)
     skip = tag_skip_keys(stash, cfg)
-    looks = {k for k, e in LookCache(plugin_dir).data.items() if (e or {}).get("e")}
+    text_heavy = text_heavy_image_ids(stash, plugin_dir)
+    looks = {k for k, e in LookCache(plugin_dir).data.items() if (e or {}).get("e") and k not in text_heavy}
     tag_ancestors(stash)
     # what the look-alikes learn from: fingerprinted, not skipped, your own tags
     # (the add-on's count only on organized items)
@@ -4862,6 +4896,36 @@ def _run_tag_health(stash, plugin_dir):
 
     def add(iid, level, title, detail, tags=None, actions=None):
         issues.append({"id": iid, "level": level, "title": title, "detail": detail, "tags": tags or [], "actions": actions or []})
+
+    caption_threshold = int(cfg.get("text_semantics_caption_coverage_threshold", 25))
+    if caption_threshold > 0:
+        image_totals, image_with_caption = _text_semantic_tag_coverage(stash)
+        blacklisted = {x.strip().casefold() for x in cfg.get("text_semantics_tag_blacklist", []) if x.strip()}
+        low_coverage = []
+        for tid, count in image_totals.items():
+            if count > 20:
+                continue  # larger low-coverage tags are excluded automatically by each semantic run
+            name = names.get(tid)
+            if not name or name.strip().casefold() in blacklisted:
+                continue
+            captioned = image_with_caption.get(tid, 0)
+            coverage = 100.0 * captioned / count if count else 0.0
+            if coverage < caption_threshold:
+                low_coverage.append((coverage, name.casefold(), tid, count, captioned, name))
+        if low_coverage:
+            low_coverage.sort()
+            add("text_semantics_coverage", "info",
+                f"{len(low_coverage)} tag(s) have extracted captions on less than {caption_threshold}% of their images",
+                "These tags have little caption text to learn from and may produce weak semantic matches. Excluding a tag keeps its name and aliases out of semantic embeddings and prevents it being suggested. Coverage is the share of images carrying each tag that have a nonempty extracted caption.",
+                tags=[{**_tag_ref(b, tid, count), "pct": round(100.0 * captioned / count) if count else 0,
+                       "note": f"{captioned} of {count} tagged images have extracted text",
+                       "fixes": [{"kind": "pick-setting", "plugin": AI_ID,
+                                  "key": "text_semantics_tag_blacklist", "label": "Exclude from Text Semantics"}]}
+                      for _coverage, _sort_name, tid, count, captioned, _name in low_coverage],
+                actions=[{"kind": "pick-setting-many", "plugin": AI_ID,
+                          "key": "text_semantics_tag_blacklist",
+                          "values": [name for _coverage, _sort_name, _tid, _count, _captioned, name in low_coverage],
+                          "label": f"Exclude all {len(low_coverage)} from Text Semantics"}])
 
     # 1. not fingerprinted / untagged
     missing = scenes + images - len(b["looks"])
@@ -5829,7 +5893,9 @@ class TypicalPictures:
         def unit(v):
             n = math.sqrt(sum(x * x for x in v)) or 1.0
             return [x / n for x in v]
-        raw = {k: unit(_ints(e["e"])) for k, e in LookCache(plugin_dir).data.items() if e.get("e")}
+        text_heavy = text_heavy_image_ids(stash, plugin_dir)
+        raw = {k: unit(_ints(e["e"])) for k, e in LookCache(plugin_dir).data.items()
+               if e.get("e") and k not in text_heavy}
         # Take away the library's average look (photos and scenes apart):
         # otherwise the most "average" pictures win for every tag they're
         # on, rather than the ones that show what's special about the tag
@@ -7278,6 +7344,7 @@ def ai_settings(s):
         "title_kinds": item_kinds(s.get("aiTitleKinds")),
         "autotag_first": not s.get("aiNoAutoTag"),
         "face_url": (s.get("faceHelperUrl") or f"http://{_default_host()}:11535").rstrip("/"),
+        "text_ocr_url": (s.get("textSemanticsOcrUrl") or f"http://{_default_host()}:11536").rstrip("/"),
         "face_auto": bool(s.get("faceAutoAssign")),
         # cosine likeness of two face fingerprints (SFace): about 0.36 and up
         # is usually the same person
@@ -9318,6 +9385,47 @@ def need_context_ok(stash, cfg, kind, item_id, tag_ids):
     return [t for t in tag_ids if ok(t)]
 
 
+_TEXT_HEAVY_IMAGE_CACHE = {}
+
+
+def text_heavy_caption_limit(stash, plugin_dir):
+    """Caption length above which an image is left out of visual tag learning."""
+    raw = plugin_settings(stash, plugin_dir, AI_ID)
+    value = raw.get("visual_text_heavy_caption_chars")
+    try:
+        return max(0, int(140 if value is None or str(value).strip() == "" else value))
+    except (TypeError, ValueError):
+        return 140
+
+
+def text_heavy_image_ids(stash, plugin_dir):
+    """Image keys whose original caption is longer than the visual-learning gate."""
+    threshold = text_heavy_caption_limit(stash, plugin_dir)
+    if threshold <= 0:
+        return set()
+    cache_key = (getattr(stash, "url", id(stash)), threshold)
+    cached = _TEXT_HEAVY_IMAGE_CACHE.get(cache_key)
+    if cached and time.monotonic() - cached[0] < 60:
+        return set(cached[1])
+    found = set()
+    for image in iter_items(stash, "image", fields="custom_fields"):
+        fields = image.get("custom_fields") or {}
+        if isinstance(fields, list):
+            fields = {x.get("name"): x.get("value") for x in fields if isinstance(x, dict)}
+        caption = fields.get("caption") or ""
+        if sum(1 for char in str(caption) if not char.isspace()) > threshold:
+            found.add("image:" + str(image["id"]))
+    _TEXT_HEAVY_IMAGE_CACHE.clear()
+    _TEXT_HEAVY_IMAGE_CACHE[cache_key] = (time.monotonic(), found)
+    return set(found)
+
+
+def look_review_sig(stash, plugin_dir):
+    """Inputs that change visual Review suggestions, including the text-heavy gate."""
+    return scans_sig(plugin_dir, "look_items.json") + [["visual_text_heavy_caption_chars",
+                                                         text_heavy_caption_limit(stash, plugin_dir)]]
+
+
 class LookIndex:
     """Everything needed to guess tags from look-alikes, loaded once per run."""
 
@@ -9345,8 +9453,13 @@ class LookIndex:
         child_teach = cfg["ai"].get("child_teach", True)
         tag_ancestors(stash)  # (implied_tags below, and look_picks)
         self.rows = []  # (key, fingerprint, tags you gave it)
+        text_heavy = text_heavy_image_ids(stash, plugin_dir)
+        self.text_heavy_excluded = 0
         for key, ent in self.cache.data.items():
             if key in self.skip:
+                continue
+            if key in text_heavy:
+                self.text_heavy_excluded += int(bool(tags.get(key) and ent.get("e")))
                 continue
             t = tags.get(key)
             if t and ent.get("e"):
@@ -9355,6 +9468,10 @@ class LookIndex:
                     t = (t | implied_tags(t)) - set(excluded)
                 if t:
                     self.rows.append((key, _ints(ent["e"]), frozenset(t)))
+        if self.text_heavy_excluded:
+            log("info", f"Left {self.text_heavy_excluded} text-heavy image(s) out of visual look-alike learning "
+                f"(caption length over {text_heavy_caption_limit(stash, plugin_dir)} non-whitespace characters). "
+                "They remain eligible for text-semantic matching and can still receive visual suggestions.")
         self.item_tags = tags
         self.why = {}
         self.ctx = None
@@ -13593,7 +13710,7 @@ def tag_review_job_main(plugin_dir):
     try:
         cfg = settings(stash, plugin_dir)
         _, excluded = tag_lookup(stash, cfg, plugin_dir)
-        sig = scans_sig(plugin_dir, "look_items.json")
+        sig = look_review_sig(stash, plugin_dir)
         found, names, n = _tag_review_compute(stash, cfg, plugin_dir, excluded, progress_cb)
         _tag_review_save(plugin_dir, found, names, n, sig, time.time() - started, cfg["ai"]["tag_skip_tags"])
         note(progress=1.0, pid=0, error=None, done=time.time())
@@ -13618,7 +13735,7 @@ def _tag_review_candidates(stash, cfg, plugin_dir, excluded, fresh=False):
         saved = None
     if saved is not None and saved.get("skip", []) != sorted(cfg["ai"]["tag_skip_tags"]):
         saved = None  # ("Tags: skip items with these tags" changed: they're worked out again)
-    sig = scans_sig(plugin_dir, "look_items.json")
+    sig = look_review_sig(stash, plugin_dir)
     if saved and not fresh:
         if time.time() - saved.get("at", 0) < TAG_REVIEW_CACHE_SECONDS or (saved.get("big") and saved.get("sig") == sig):
             return saved["found"], saved["names"]
@@ -13660,7 +13777,7 @@ RARE_MIN_LIKE = 0.75   # likeness to the tag's pictures needed to be suggested
 def _rare_candidates(stash, cfg, plugin_dir, excluded, fresh=False):
     """[[key, tag id, likeness, examples]] for tags with RARE_MAX or fewer examples (kept 15 minutes)."""
     path = os.path.join(plugin_dir, "tag_rare_cache.json")
-    sig = scans_sig(plugin_dir, "look_items.json")
+    sig = look_review_sig(stash, plugin_dir)
     saved = None
     with contextlib.suppress(OSError, ValueError):
         with open(path) as f:
@@ -13906,7 +14023,7 @@ def run_tag_review(stash, plugin_dir, tag=None, limit=40, skip=(), fresh=False, 
             if mk and mk.get("picture"):
                 link = mk["picture"]  # (the marker that looks like it: better evidence than the cover)
             out.append({
-                "kind": kind, "id": iid, "tag": t, "name": names.get(t, ""), "score": round(sc * 100), "near": n,
+                "kind": kind, "id": iid, "tag": t, "name": names.get(t, ""), "score": round(sc * 100) if sc else None, "near": n,
                 "title": it.get("title") or (files[0] or {}).get("basename") or "",
                 # the page is opened from the phone too: no localhost address
                 "picture": re.sub(r"^https?://[^/]+", "", link), "tags": len(it.get("tags") or []),
@@ -13926,6 +14043,54 @@ def run_tag_review(stash, plugin_dir, tag=None, limit=40, skip=(), fresh=False, 
     per = Counter(t for _, _, _, t, _ in picks)
     groups = [{"id": t, "name": names.get(t, t), "count": c} for t, c in per.most_common()]
     return {"items": out, "total": len(picks), "groups": groups, **({"note": bg_note} if bg_note else {})}
+
+
+def run_semantic_review(stash, plugin_dir, tag=None, limit=40, skip=()):
+    """Review text-semantic suggestions separately from look-alike suggestions."""
+    import text_semantics
+
+    cfg = settings(stash, plugin_dir)
+    live, excluded = tag_lookup(stash, cfg, plugin_dir)
+    semantic_blacklist = {x.strip().casefold() for x in cfg.get("text_semantics_tag_blacklist", []) if x.strip()}
+    have = all_item_tags(stash)
+    with locked_tag_review_not(plugin_dir) as nots:
+        nots = {k: set(v) for k, v in nots.items()}
+    tag_ancestors(stash)
+    skip = set(skip or ())
+    want = str(tag) if tag else None
+    rows = []
+    for iid, tid, tier, rationale, lang, model, digest, embedding_model, cosine in text_semantics.suggestions(plugin_dir):
+        iid, tid = str(iid), str(tid)
+        key = "image:" + iid
+        current = have.get(key, ())
+        if (want and tid != want) or tid not in live or live[tid].strip().casefold() in semantic_blacklist or tid in excluded or tid in current \
+                or tid in nots.get(key, ()) or f"{key}:{tid}" in skip \
+                or tid in implied_tags(current) or tid in {str(x) for x in removed_tags("image", iid, current)}:
+            continue
+        rows.append({"kind": "image", "id": iid, "tag": tid, "name": live[tid],
+                     "score": round(float(cosine) * 100), "sound_alike_tier": tier,
+                     "sound_alike_cosine": float(cosine), "rationale": rationale,
+                     "semantic_language": lang, "semantic_model": model,
+                     "semantic_embedding_model": embedding_model, "semantic_digest": digest})
+    rows.sort(key=lambda item: (-item["sound_alike_cosine"], int(item["id"]), int(item["tag"])))
+    total = len(rows)
+    groups = [{"id": tid, "name": live.get(tid, tid), "count": count}
+              for tid, count in Counter(item["tag"] for item in rows).most_common()]
+    rows = rows[:max(0, int(limit))]
+    image_ids = sorted({item["id"] for item in rows}, key=int)
+    images = {str(item["id"]): item for item in find_by_ids(
+        stash, "findImages", "images", image_ids, TAG_REVIEW_FIELDS["image"])} if image_ids else {}
+    out = []
+    for item in rows:
+        image = images.get(item["id"])
+        if not image or item["tag"] in {str(t["id"]) for t in image.get("tags") or []}:
+            continue
+        files = image.get("visual_files") or [{}]
+        link = (image.get("paths") or {}).get("image") or ""
+        out.append({**item, "title": image.get("title") or (files[0] or {}).get("basename") or "",
+                    "picture": re.sub(r"^https?://[^/]+", "", link),
+                    "tags": len(image.get("tags") or [])})
+    return {"items": out, "total": total, "groups": groups}
 
 
 # --- new performers: the same unknown face in several items --------------
@@ -17738,6 +17903,48 @@ def run_diagnose(stash, plugin_dir):
                           f"Start Ollama - {helpme['ollama']}." + (f" From Stash in Docker the address is http://{local_host}:11434"
                           + ("; on Linux Docker, run Stash with network_mode: host and use http://127.0.0.1:11434" if host_os(env0) == "linux" else "")
                           + "." if docker else "") + " Set it under Setup: Ollama address."))
+
+    # OCR is an optional, isolated service: its absence only disables extraction.
+    try:
+        ocr = _get_json(ai["text_ocr_url"] + "/health", timeout=4)
+        if ocr.get("rapidocr"):
+            out.append(_check("Text Semantics", "RapidOCR service", "ok",
+                              f"{ai['text_ocr_url']} answers (RapidOCR {ocr.get('version', 'installed')})."))
+        else:
+            out.append(_check("Text Semantics", "RapidOCR service", "fail", "The service is running without RapidOCR.",
+                              "Run text-semantics-ocr/setup.ps1 on Windows or sh text-semantics-ocr/setup.sh on macOS/Linux."))
+    except Exception:
+        out.append(_check("Text Semantics", "RapidOCR service", "info", "Not installed or not running; text extraction is unavailable.",
+                          "Install the separate OCR environment with text-semantics-ocr/setup.ps1 on Windows or sh text-semantics-ocr/setup.sh on macOS/Linux."))
+
+    # Text semantics uses Ollama embeddings independently of OCR.
+    embedding_step = "checking Ollama's installed models"
+    try:
+        emb_name = cfg["embedding_model"]
+        installed = [m.get("name") for m in _get_json(ai["url"] + "/api/tags", timeout=30).get("models", [])]
+        want_emb = emb_name if ":" in emb_name else emb_name + ":latest"
+        if want_emb not in installed:
+            out.append(_check("Text Semantics", "Embedding model", "fail", f"{emb_name} is not installed.",
+                              f"On the computer running Ollama, run: ollama pull {emb_name}"))
+        else:
+            embedding_step = "loading the model metadata from Ollama"
+            meta = _get_json(ai["url"] + "/api/show", timeout=30, body={"name": emb_name})
+            import urllib.request as _urlrequest
+            embedding_step = "loading the model and requesting a test embedding from Ollama"
+            body = json.dumps({"model": emb_name, "input": ["classification: embedding health check"], "truncate": False,
+                               "keep_alive": "1m"}).encode()
+            req = _urlrequest.Request(ai["url"] + "/api/embed", data=body, headers={"Content-Type": "application/json"})
+            with _urlrequest.urlopen(req, timeout=120) as response:
+                embedded = json.loads(response.read().decode()).get("embeddings") or []
+            dim = len(embedded[0]) if embedded and isinstance(embedded[0], list) else 0
+            digest = meta.get("digest") or (meta.get("details") or {}).get("digest") or hashlib.sha256(
+                json.dumps(meta, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()
+            out.append(_check("Text Semantics", "Embedding model", "ok" if dim else "fail",
+                              f"{emb_name} answers; dimension {dim}; digest {str(digest)[:18]}.",
+                              "" if dim else "Check Ollama's embedding model endpoint and pull the model again."))
+    except Exception as e:
+        out.append(_check("Text Semantics", "Embedding model", "fail", f"While {embedding_step}: {e}",
+                          f"Check that Ollama at {ai['url']} is responding and not busy. If the model is missing, run: ollama pull {cfg['embedding_model']}"))
 
     # --- face helper
     try:

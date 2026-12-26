@@ -314,8 +314,80 @@ tasks:
     description: "Writes what the AI sees for 10 performers to the log. Changes nothing."
     defaultArgs:
       mode: "perf_details_preview"
+  - name: "Text Semantics: extract text from images"
+    description: "Reads visible writing with RapidOCR, detects its language, and stores it in caption and caption_lang. Optional translation runs alongside OCR and writes caption_translated without changing the original caption. Existing captions are kept unless overwrite_captions is on. Install or update the isolated environment with text-semantics-ocr/setup.ps1 (Windows) or text-semantics-ocr/setup.sh (macOS/Linux)."
+    defaultArgs:
+      mode: "text_semantics_extract"
+  - name: "Text Semantics: evaluate image captions for tags"
+    description: "Uses embedding similarity between image captions and shrinkage-weighted tag prototypes, then queues matches under Review -> Tags (Semantics)."
+    defaultArgs:
+      mode: "text_semantics_evaluate"
+  - name: "Text Semantics: preview suggestions on 10 images"
+    description: "Shows semantic tag suggestions and evidence for up to 10 images without writing Review state or Stash metadata."
+    defaultArgs:
+      mode: "text_semantics_preview"
+  - name: "Text Semantics: clear local cache"
+    description: "Clears extracted-text and semantic caches, and removes caption, language, translation, and text_extracted custom fields from Stash images. Reusable tag-name embeddings are retained."
+    defaultArgs:
+      mode: "text_semantics_clear"
 
 settings:
+  embedding_model:
+    displayName: "Text Semantics: Ollama embedding model"
+    description: "Required for semantic text matching. Default embeddinggemma-2:270m; install it with ollama pull embeddinggemma-2:270m."
+    type: STRING
+  sound_alike_w_max:
+    displayName: "Text Semantics: maximum caption influence on tag prototype"
+    description: "Maximum weight of captions already tagged with a candidate tag. Default 0.35."
+    type: NUMBER
+  sound_alike_shrinkage_k:
+    displayName: "Text Semantics: tag prototype shrinkage"
+    description: "Pseudo-count controlling how quickly tagged captions influence the tag-name vector. Default 5."
+    type: NUMBER
+  sound_alike_min_caption_chars:
+    displayName: "Text Semantics: minimum caption length for tag matching"
+    description: "Minimum non-whitespace characters used for matching and prototype examples. Default 30."
+    type: NUMBER
+  sound_alike_medium_threshold:
+    displayName: "Text Semantics: Medium cosine threshold"
+    description: "Minimum raw cosine score for a Medium sound-alike suggestion (0 to 1; decimals allowed). Default 0.35."
+    type: STRING
+  sound_alike_high_threshold:
+    displayName: "Text Semantics: High cosine threshold"
+    description: "Minimum raw cosine score for a High sound-alike suggestion (0 to 1; decimals allowed). Default 0.45."
+    type: STRING
+  max_suggestions_per_image:
+    displayName: "Text Semantics: maximum sound-alike suggestions per image"
+    description: "Maximum number of new sound-alike suggestions for each image. Default 3."
+    type: NUMBER
+  text_semantics_tag_blacklist:
+    displayName: "Text Semantics: tags to exclude"
+    description: "Comma-separated tag names excluded from tag-name embeddings and all semantic recommendations. Empty by default."
+    type: STRING
+  text_semantics_caption_coverage_threshold:
+    displayName: "Text Semantics: caption coverage exclusion threshold (%)"
+    description: "At each semantic evaluation, tags on more than 20 images are automatically excluded when fewer than this percentage of their tagged images have extracted text. Healthy Tags offers manual blacklist buttons for tags on 20 or fewer images. Default 25; set to 0 to disable automatic exclusion and these recommendations."
+    type: NUMBER
+  text_semantics_target_language:
+    displayName: "Text Semantics: target language for translation"
+    description: "Language code or name for optional OCR-time caption translation (for example, en or English). Default en. The original caption is always kept."
+    type: STRING
+  text_semantics_translate:
+    displayName: "Text Semantics: translate extracted captions"
+    description: "When enabled, translate detected captions during text extraction and save them separately as caption_translated. Uses the configured Ollama AI model and runs alongside OCR. Off by default."
+    type: BOOLEAN
+  overwrite_captions:
+    displayName: "Text Semantics: overwrite existing captions"
+    description: "Off by default. When on, extraction replaces existing caption text only when it finds new text."
+    type: BOOLEAN
+  text_semantics_max_dimension:
+    displayName: "Text Semantics: maximum image dimension for OCR (pixels)"
+    description: "Images larger than this on either side are downscaled before OCR, preserving their aspect ratio. Default 512 pixels; values are limited to 256-8192."
+    type: NUMBER
+  text_semantics_min_characters:
+    displayName: "Text Semantics: minimum extracted text length (characters)"
+    description: "OCR results shorter than this are discarded and cached as having no text. Default 30 characters to filter short watermarks and usernames; set lower to keep shorter sentences."
+    type: NUMBER
   # --- Setup ---
   aiOllamaUrl:
     displayName: "Setup: Ollama address"
@@ -328,6 +400,10 @@ settings:
   faceHelperUrl:
     displayName: "Setup: face helper address"
     description: "Where the face helper runs. Empty: found by itself (host.docker.internal:11535 with Stash in Docker, else 127.0.0.1:11535)."
+    type: STRING
+  textSemanticsOcrUrl:
+    displayName: "Setup: Text Semantics OCR service address"
+    description: "Where the isolated RapidOCR service runs. Empty: found by itself (host.docker.internal:11536 with Stash in Docker, else 127.0.0.1:11536)."
     type: STRING
   welcomeOff:
     displayName: "Setup: hide the welcome and tour"
@@ -476,6 +552,10 @@ settings:
     displayName: "Tags: skip items with these tags"
     description: "Tag names, separated by commas (e.g. Comics, Drawn). Scenes and images with one of these tags or a child tag, and the images in galleries that have one, are left out of look-alike tags: they aren't learned from, aren't given look-alike suggestions or Check flags, and don't count towards the most used tags the AI model chooses from. Their own tags stay as they are."
     type: STRING
+  visual_text_heavy_caption_chars:
+    displayName: "Text Semantics: visual learning caption cutoff (characters)"
+    description: "Exclude an image from visual look-alike training when its original caption exceeds this many non-whitespace characters. It can still receive visual suggestions and remains in the Text Semantics pool. Set to 0 for no cutoff."
+    type: NUMBER
   tagSynonyms:
     displayName: "Tags: synonyms"
     description: "Words that mean the same, for Review \u2192 Tags \u2192 Similar. Separate with ; - \"Oral = Blowjob\" (the same), \"Blowjob < Oral\" (under it). Common ones are built in."
