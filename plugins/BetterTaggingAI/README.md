@@ -42,7 +42,26 @@ the right page.
 1. Install the plugin from this repository's source (see the [main README](../../README.md)).
 2. Install [Ollama](https://ollama.com) and run `ollama pull gemma3:4b`.
 3. Install the face helper: `sh face-helper/setup.sh` from this plugin's folder (Windows: `setup.ps1`).
-4. Open **AI setup & troubleshooting** (`/ai-setup`) and follow it.
+4. To use Text Semantics, install its separate RapidOCR environment from this plugin's folder:
+
+   **Windows (PowerShell):**
+
+   ```powershell
+   Set-Location X:\plugins\BetterTaggingAI
+   powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\text-semantics-ocr\setup.ps1
+   ```
+
+   If Stash runs in Docker, add `-ListenAll` to the setup command. The execution-policy bypass applies only to that PowerShell process.
+
+   **macOS/Linux:**
+
+   ```sh
+   cd /path/to/plugins/BetterTaggingAI
+   sh text-semantics-ocr/setup.sh
+   ```
+
+   If Stash runs in Docker, add `--listen-all`. This creates a separate environment for RapidOCR and starts its local service; it does not install packages into face-helper or Stash's Python.
+5. Open **AI setup & troubleshooting** (`/ai-setup`) and follow it.
 
 Step by step: [Getting started](../../docs/better-organizing/getting-started.md). Other computers, Windows and
 graphics cards: [Models, hardware and other computers](../../docs/better-organizing/models-and-hardware.md).
@@ -61,11 +80,19 @@ Why these: [Models, hardware and other computers](../../docs/better-organizing/m
 
 ## Image text and semantic tags
 
-Run **Text Semantics: extract text from images** to read writing from every attached image file. The extracted text
-is saved in the image's Stash custom field named `caption`, and the detected language is stored as `caption_lang`.
+After installing the RapidOCR service above, run **Text Semantics: extract text from images** to read writing from every attached image file. OCR runs locally in its
+own virtual environment; it does not use Gemma or the face-helper. Text Semantics caption judging and preview also require
+this service to be installed and running. Without it, the extension stops before contacting the embedding model or Gemma.
+Extracted text is saved in the image's Stash custom field named `caption`. RapidOCR does not detect language, so
+`caption_lang` is left empty. If Stash runs in Docker, install with `-ListenAll` (Windows) or `--listen-all` (macOS/Linux)
+so the container can reach the service; set **Setup: Text Semantics OCR service address** if it uses a different host or port.
+The extraction task also maintains the image custom field `text_extracted`, set to `true` only when `caption` contains
+non-whitespace text. In Stash, open **Images → Filter → Custom fields**, choose `text_extracted`, and use **is not null**
+to show images with extracted text; use **is null** for images without it. Re-run the extraction task once to populate this
+filter marker for captions extracted before this feature was added. Empty and whitespace-only captions count as no text.
 That field name can collide with a caption field used by another plugin or workflow; enable **Text Semantics: overwrite
 existing captions** only when replacing its contents is intended. Very tall or wide images are sent as a single image
-and are not tiled. By default, images with a side longer than 2048 pixels are downscaled proportionally before OCR;
+and are not tiled. By default, images with a side longer than 512 pixels are downscaled proportionally before OCR;
 change **Text Semantics: maximum image dimension for OCR (pixels)** if small writing needs more detail. Run
 **Text Semantics: evaluate image captions for tags** to queue supported suggestions in
 **Review → Tags → Suggested**. The configured AI model judges candidates recalled by Ollama embeddings; install the
@@ -75,7 +102,7 @@ default embedding model with `ollama pull embeddinggemma-2:270m`. The 10-image p
 
 ## Notes
 
-- Stash v0.31 (tested); Python 3 (standard library only); ffmpeg (the one Stash uses).
+- Stash v0.31 (tested); plugin tasks use Python's standard library; ffmpeg (the one Stash uses). Text Semantics OCR has its own optional RapidOCR environment.
 - The code is in `btt_core.py`, shared with Better Organizing Tools, so each plugin works on its own.
 - What it keeps and what leaves your computer (nothing): [Your data](../../docs/better-organizing/your-data.md).
 - Something not working? [Troubleshooting](../../docs/better-organizing/troubleshooting.md).

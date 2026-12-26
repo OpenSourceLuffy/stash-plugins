@@ -315,7 +315,7 @@ tasks:
     defaultArgs:
       mode: "perf_details_preview"
   - name: "Text Semantics: extract text from images"
-    description: "Reads visible writing from every image file and stores it in the image caption custom field. Existing captions are kept unless overwrite_captions is on."
+    description: "Reads visible writing with RapidOCR from every image file and stores it in the image caption custom field. Install the optional isolated OCR service with text-semantics-ocr/setup.ps1 (Windows) or text-semantics-ocr/setup.sh (macOS/Linux). Existing captions are kept unless overwrite_captions is on."
     defaultArgs:
       mode: "text_semantics_extract"
   - name: "Text Semantics: evaluate image captions for tags"
@@ -354,7 +354,7 @@ settings:
     type: BOOLEAN
   text_semantics_max_dimension:
     displayName: "Text Semantics: maximum image dimension for OCR (pixels)"
-    description: "Images larger than this on either side are downscaled before OCR, preserving their aspect ratio. Default 2048 pixels; values are limited to 256-8192."
+    description: "Images larger than this on either side are downscaled before OCR, preserving their aspect ratio. Default 512 pixels; values are limited to 256-8192."
     type: NUMBER
   # --- Setup ---
   aiOllamaUrl:
@@ -368,6 +368,10 @@ settings:
   faceHelperUrl:
     displayName: "Setup: face helper address"
     description: "Where the face helper runs. Empty: found by itself (host.docker.internal:11535 with Stash in Docker, else 127.0.0.1:11535)."
+    type: STRING
+  textSemanticsOcrUrl:
+    displayName: "Setup: Text Semantics OCR service address"
+    description: "Where the isolated RapidOCR service runs. Empty: found by itself (host.docker.internal:11536 with Stash in Docker, else 127.0.0.1:11536)."
     type: STRING
   welcomeOff:
     displayName: "Setup: hide the welcome and tour"

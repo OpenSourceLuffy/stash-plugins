@@ -564,8 +564,7 @@ def settings(stash, plugin_dir=None):
         "tag_matching_language": (text_settings.get("tag_matching_language") if "tag_matching_language" in text_settings else "en"),
         "overwrite_captions": bool(text_settings.get("overwrite_captions")),
         "clear_stash_caption_fields": bool(text_settings.get("clear_stash_caption_fields")),
-        "text_semantics_max_dimension": min(8192, num("text_semantics_max_dimension", 2048, 256)),
-        "vision_model": (ai_raw.get("aiModel") or "gemma3:4b").strip(),
+        "text_semantics_max_dimension": min(8192, num("text_semantics_max_dimension", 512, 256)),
         "autotag_new": bool(s.get("autoTagNew")),
         "autotag_details": bool(s.get("autoTagDetails")),
         "autotag_details_tags": bool(s.get("autoTagDetailsTags")),
@@ -7286,6 +7285,7 @@ def ai_settings(s):
         "title_kinds": item_kinds(s.get("aiTitleKinds")),
         "autotag_first": not s.get("aiNoAutoTag"),
         "face_url": (s.get("faceHelperUrl") or f"http://{_default_host()}:11535").rstrip("/"),
+        "text_ocr_url": (s.get("textSemanticsOcrUrl") or f"http://{_default_host()}:11536").rstrip("/"),
         "face_auto": bool(s.get("faceAutoAssign")),
         # cosine likeness of two face fingerprints (SFace): about 0.36 and up
         # is usually the same person
@@ -17767,20 +17767,37 @@ def run_diagnose(stash, plugin_dir):
                           + ("; on Linux Docker, run Stash with network_mode: host and use http://127.0.0.1:11434" if host_os(env0) == "linux" else "")
                           + "." if docker else "") + " Set it under Setup: Ollama address."))
 
-    # Text semantics uses Ollama embeddings independently of the vision/judge model.
+    # OCR is an optional, isolated service: its absence only disables extraction.
+    try:
+        ocr = _get_json(ai["text_ocr_url"] + "/health", timeout=4)
+        if ocr.get("rapidocr"):
+            out.append(_check("Text Semantics", "RapidOCR service", "ok",
+                              f"{ai['text_ocr_url']} answers (RapidOCR {ocr.get('version', 'installed')})."))
+        else:
+            out.append(_check("Text Semantics", "RapidOCR service", "fail", "The service is running without RapidOCR.",
+                              "Run text-semantics-ocr/setup.ps1 on Windows or sh text-semantics-ocr/setup.sh on macOS/Linux."))
+    except Exception:
+        out.append(_check("Text Semantics", "RapidOCR service", "info", "Not installed or not running; text extraction is unavailable.",
+                          "Install the separate OCR environment with text-semantics-ocr/setup.ps1 on Windows or sh text-semantics-ocr/setup.sh on macOS/Linux."))
+
+    # Text semantics uses Ollama embeddings independently of OCR.
+    embedding_step = "checking Ollama's installed models"
     try:
         emb_name = cfg["embedding_model"]
-        installed = [m.get("name") for m in _get_json(ai["url"] + "/api/tags").get("models", [])]
+        installed = [m.get("name") for m in _get_json(ai["url"] + "/api/tags", timeout=30).get("models", [])]
         want_emb = emb_name if ":" in emb_name else emb_name + ":latest"
         if want_emb not in installed:
             out.append(_check("Text Semantics", "Embedding model", "fail", f"{emb_name} is not installed.",
                               f"On the computer running Ollama, run: ollama pull {emb_name}"))
         else:
-            meta = _get_json(ai["url"] + "/api/show", {"name": emb_name})
+            embedding_step = "loading the model metadata from Ollama"
+            meta = _get_json(ai["url"] + "/api/show", timeout=30, body={"name": emb_name})
             import urllib.request as _urlrequest
-            body = json.dumps({"model": emb_name, "input": ["classification: embedding health check"], "truncate": False}).encode()
+            embedding_step = "loading the model and requesting a test embedding from Ollama"
+            body = json.dumps({"model": emb_name, "input": ["classification: embedding health check"], "truncate": False,
+                               "keep_alive": "1m"}).encode()
             req = _urlrequest.Request(ai["url"] + "/api/embed", data=body, headers={"Content-Type": "application/json"})
-            with _urlrequest.urlopen(req, timeout=30) as response:
+            with _urlrequest.urlopen(req, timeout=120) as response:
                 embedded = json.loads(response.read().decode()).get("embeddings") or []
             dim = len(embedded[0]) if embedded and isinstance(embedded[0], list) else 0
             digest = meta.get("digest") or (meta.get("details") or {}).get("digest") or hashlib.sha256(
@@ -17789,8 +17806,8 @@ def run_diagnose(stash, plugin_dir):
                               f"{emb_name} answers; dimension {dim}; digest {str(digest)[:18]}.",
                               "" if dim else "Check Ollama's embedding model endpoint and pull the model again."))
     except Exception as e:
-        out.append(_check("Text Semantics", "Embedding model", "fail", str(e),
-                          f"Check Ollama, then run: ollama pull {cfg['embedding_model']}"))
+        out.append(_check("Text Semantics", "Embedding model", "fail", f"While {embedding_step}: {e}",
+                          f"Check that Ollama at {ai['url']} is responding and not busy. If the model is missing, run: ollama pull {cfg['embedding_model']}"))
 
     # --- face helper
     try:

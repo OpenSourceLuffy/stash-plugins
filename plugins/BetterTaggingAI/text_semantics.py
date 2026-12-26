@@ -64,6 +64,19 @@ def _json(url, body=None, headers=None, timeout=120):
         return json.loads(response.read().decode("utf-8"))
 
 
+def _require_rapidocr(cfg):
+    """Text Semantics is available only while its isolated OCR service is healthy."""
+    url = cfg["ai"].get("text_ocr_url", "http://127.0.0.1:11536").rstrip("/")
+    try:
+        health = _json(url + "/health", timeout=5)
+        if health.get("ok") and health.get("rapidocr"):
+            return url, str(health.get("version") or "installed")
+        reason = "service does not report a working RapidOCR installation"
+    except Exception as exc:
+        reason = str(exc)
+    raise RuntimeError("Text Semantics is disabled because its isolated RapidOCR service is unavailable at %s. Install and start it with text-semantics-ocr/setup.ps1 on Windows or sh text-semantics-ocr/setup.sh on macOS/Linux (%s)." % (url, reason))
+
+
 def _report_progress(done, total, label):
     try:
         import btt_core
@@ -133,7 +146,7 @@ def _image_dimensions(data):
 
 def _downscale_image(stash, data, maximum):
     """Downscale images above the longest-edge limit with Stash's ffmpeg."""
-    maximum = max(256, min(int(maximum or 2048), 8192))
+    maximum = max(256, min(int(maximum or 512), 8192))
     dimensions = _image_dimensions(data)
     if dimensions and max(dimensions) <= maximum:
         return data, False
@@ -150,7 +163,7 @@ def _downscale_image(stash, data, maximum):
         return proc.stdout, True
     except Exception as exc:
         # Downscaling is an optimization. A missing/unsupported ffmpeg path
-        # must not prevent the vision model from trying the original image.
+        # must not prevent RapidOCR from trying the original image.
         _log("warning", "Could not downscale image for OCR; sending the original image (%s)." % exc)
         return data, False
 
@@ -174,10 +187,50 @@ def _image_bytes(stash, path):
     return data, hashlib.sha256(data).hexdigest()
 
 
+def _recognize_batch(url, batch, states, db, model):
+    """Run a bounded OCR request and attach its results to the owning images."""
+    if not batch:
+        return 0
+    try:
+        answer = _json(url + "/ocr", {"images": [base64.b64encode(item[2]).decode("ascii") for item in batch]}, timeout=180)
+        results = answer.get("results") or []
+        if len(results) != len(batch):
+            raise RuntimeError("OCR helper returned %d results for %d images" % (len(results), len(batch)))
+    except Exception as exc:
+        results = [{"text": "", "error": str(exc)} for _ in batch]
+    failed = 0
+    for (iid, file_fingerprint, _data, label), recognized in zip(batch, results):
+        if recognized.get("error"):
+            failed += 1
+            _log("warning", "Image %s file %s: %s" % (iid, label, recognized["error"]))
+            continue
+        value = _text(recognized.get("text"))
+        if value:
+            states[iid][1].append(value)
+        else:
+            db.execute("INSERT OR REPLACE INTO textless(item_id,fingerprint,model) VALUES(?,?,?)", (iid, file_fingerprint, model))
+    return failed
+
+
+def _sync_text_extracted_field(stash, item_id, fields, has_text):
+    """Keep a filterable marker present only when caption contains nonblank text."""
+    marker_present = "text_extracted" in fields
+    marker_true = _text(fields.get("text_extracted")).casefold() in ("true", "1", "yes")
+    if has_text and marker_true:
+        return False
+    if not has_text and not marker_present:
+        return False
+    custom_fields = ({"partial": {"text_extracted": "true"}} if has_text
+                     else {"remove": ["text_extracted"]})
+    stash.call("mutation($input: ImageUpdateInput!) { imageUpdate(input: $input) { id } }",
+               {"input": {"id": str(item_id), "custom_fields": custom_fields}})
+    return True
+
+
 def extract_image_text(stash, cfg, plugin_dir, *, overwrite=False):
     """Extract and persist text from every visual file attached to each image."""
-    url = cfg["ai"]["url"]
-    model = cfg.get("vision_model") or cfg["ai"]["model"]
+    url, version = _require_rapidocr(cfg)
+    model = "rapidocr:" + version
     query = "{ findImages(filter: {per_page: 0}) { count } }"
     total = (stash.call(query)["findImages"]["count"] or 0)
     db = _db(plugin_dir)
@@ -188,6 +241,9 @@ def extract_image_text(stash, cfg, plugin_dir, *, overwrite=False):
         for offset in range(0, total, 500):
             result = stash.call("query($f: FindFilterType) { findImages(filter: $f) { images { id visual_files { ... on BaseFile { path basename } } paths { image } custom_fields } } }",
                                 {"f": {"per_page": 500, "page": offset // 500 + 1}})["findImages"]["images"]
+            states = {}
+            pending = []
+            pending_bytes = 0
             for image in result:
                 processed += 1
                 _report_progress(processed, total, "Text extraction")
@@ -196,12 +252,19 @@ def extract_image_text(stash, cfg, plugin_dir, *, overwrite=False):
                 if isinstance(fields, list):
                     fields = {x.get("name"): x.get("value") for x in fields if isinstance(x, dict)}
                 prior = fields.get("caption") or ""
-                if prior and not overwrite:
+                prior_has_text = bool(_text(prior))
+                if prior_has_text and not overwrite:
+                    try:
+                        _sync_text_extracted_field(stash, image["id"], fields, True)
+                    except Exception as exc:
+                        failed += 1
+                        _log("warning", "Image %s: couldn't update extracted-text filter field: %s" % (image["id"], exc))
                     continue
                 files = image.get("visual_files") or []
                 if not files and (image.get("paths") or {}).get("image"):
                     files = [{"path": image["paths"]["image"]}]
-                seen, texts, languages, fingerprints = set(), [], [], []
+                seen, texts, fingerprints = set(), [], []
+                states[iid] = (image, texts, fingerprints)
                 for visual in files:
                     path = visual.get("path")
                     try:
@@ -212,46 +275,43 @@ def extract_image_text(stash, cfg, plugin_dir, *, overwrite=False):
                         fingerprints.append(fingerprint)
                         if db.execute("SELECT 1 FROM textless WHERE item_id=? AND fingerprint=? AND model=?", (iid, fingerprint, model)).fetchone():
                             continue
-                        vision_data, was_downscaled = _downscale_image(stash, data, cfg.get("text_semantics_max_dimension", 2048))
+                        vision_data, was_downscaled = _downscale_image(stash, data, cfg.get("text_semantics_max_dimension", 512))
                         downscaled += int(was_downscaled)
-                        if was_downscaled:
-                            del data
-                        answer = _json(url + "/api/generate", {"model": model, "stream": False, "format": "json", "keep_alive": "1m",
-                            "prompt": "Read all visible text in this image exactly as written. Identify its language using a short ISO 639-1 code. Return JSON with keys text and language; text is empty if there is no visible writing.",
-                            "images": [base64.b64encode(vision_data).decode("ascii")]}, timeout=180)
-                        raw = answer.get("response") or ""
-                        try:
-                            parsed = json.loads(raw)
-                            value = _text(parsed.get("text"))
-                            language = _text(parsed.get("language"))
-                        except (ValueError, AttributeError):
-                            value, language = _text(raw), ""
-                        if value:
-                            texts.append(value)
-                            if language:
-                                languages.append(language)
-                        else:
-                            db.execute("INSERT OR REPLACE INTO textless(item_id,fingerprint,model) VALUES(?,?,?)", (iid, fingerprint, model))
+                        pending.append((iid, fingerprint, vision_data, visual.get("basename") or path or "(unknown)"))
+                        pending_bytes += len(vision_data)
+                        if len(pending) >= 16 or pending_bytes >= 32 * 1024 * 1024:
+                            failed += _recognize_batch(url, pending, states, db, model)
+                            pending = []
+                            pending_bytes = 0
                     except Exception as exc:
                         failed += 1
                         _log("warning", "Image %s file %s: %s" % (iid, visual.get("basename") or path or "(unknown)", exc))
+            # Batch files across images while keeping memory use bounded.
+            failed += _recognize_batch(url, pending, states, db, model)
+            for iid, (image, texts, fingerprints) in states.items():
                 combined = "\n\n".join(dict.fromkeys(texts))
-                language = languages[0] if languages and len(set(languages)) == 1 else ("mul" if languages else "")
+                language = ""  # RapidOCR recognizes text but does not detect its language.
                 fingerprint = hashlib.sha256("|".join(fingerprints).encode()).hexdigest()
                 if not combined:
                     no_text += 1
                     # Never erase a previously stored caption after an empty rescan.
+                    try:
+                        _sync_text_extracted_field(stash, iid, fields, prior_has_text)
+                    except Exception as exc:
+                        failed += 1
+                        _log("warning", "Image %s: couldn't update extracted-text filter field: %s" % (iid, exc))
                     continue
                 stash.call("mutation($input: ImageUpdateInput!) { imageUpdate(input: $input) { id } }",
-                           {"input": {"id": iid, "custom_fields": {"partial": {"caption": combined, "caption_lang": language}}}})
+                           {"input": {"id": iid, "custom_fields": {"partial": {
+                               "caption": combined, "caption_lang": language, "text_extracted": "true"}}}})
                 db.execute("INSERT OR REPLACE INTO extraction(item_id,text,lang,model,fingerprint) VALUES(?,?,?,?,?)",
                            (iid, combined, language, model, fingerprint))
                 done += 1
             db.commit()
     finally:
         db.close()
-    _log("info", "Text extraction finished: %d caption(s), %d textless image(s), %d file failure(s); downscaled or normalized %d visual file(s) to at most %d px." %
-         (done, no_text, failed, downscaled, cfg.get("text_semantics_max_dimension", 2048)))
+    _log("info", "Text extraction finished: %d caption(s), %d textless image(s), %d file failure(s); downscaled %d visual file(s) to at most %d px." %
+         (done, no_text, failed, downscaled, cfg.get("text_semantics_max_dimension", 512)))
     return {"done": done, "textless": no_text, "failed": failed, "downscaled": downscaled}
 
 
@@ -290,6 +350,7 @@ def _evaluation_model_identity(stash, cfg, names, excluded):
 
 
 def evaluate_captions(stash, cfg, plugin_dir, preview=False, limit=None):
+    _require_rapidocr(cfg)
     db = _db(plugin_dir)
     try:
         _report_progress.last_log = 0
