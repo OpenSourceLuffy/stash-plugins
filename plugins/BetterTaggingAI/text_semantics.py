@@ -9,6 +9,7 @@ import json
 import math
 import os
 import sqlite3
+import subprocess
 import time
 import threading
 import unicodedata
@@ -20,10 +21,17 @@ _MODEL_DIGEST_MEMORY = {}
 _TAG_MEMORY = {}
 _VECTOR_MEMORY = {}
 _VECTOR_MEMORY_MAX = 12000
+_STAGE_TIMINGS = threading.local()
+_MATCHER_VERSION = 1
 
 
 class SemanticTagMatch(dict):
     """A tag suggestion with semantic evidence fields."""
+
+
+def last_stage_timings():
+    """Stage durations for the most recent match_text call in this process."""
+    return dict(getattr(_STAGE_TIMINGS, "value", {}))
 
 
 def _db(plugin_dir):
@@ -35,7 +43,7 @@ def _db(plugin_dir):
       CREATE TABLE IF NOT EXISTS extraction(item_id TEXT PRIMARY KEY, text TEXT, lang TEXT, model TEXT, fingerprint TEXT);
       CREATE TABLE IF NOT EXISTS textless(item_id TEXT, fingerprint TEXT, model TEXT, PRIMARY KEY(item_id,fingerprint,model));
       CREATE TABLE IF NOT EXISTS translations(hash TEXT, target TEXT, text TEXT, PRIMARY KEY(hash,target));
-      CREATE TABLE IF NOT EXISTS evaluated(item_id TEXT, hash TEXT, model TEXT, digest TEXT, PRIMARY KEY(item_id,hash,model,digest));
+      CREATE TABLE IF NOT EXISTS evaluated(item_id TEXT, hash TEXT, model TEXT, digest TEXT, timings TEXT, PRIMARY KEY(item_id,hash,model,digest));
       CREATE TABLE IF NOT EXISTS suggestions(item_id TEXT, tag_id TEXT, tier TEXT, rationale TEXT, lang TEXT, model TEXT, digest TEXT, embedding_model TEXT, cosine REAL, PRIMARY KEY(item_id,tag_id));
       CREATE TABLE IF NOT EXISTS vectors(key TEXT PRIMARY KEY, digest TEXT, dim INTEGER, prefix TEXT, data BLOB);
     """)
@@ -43,6 +51,9 @@ def _db(plugin_dir):
     for name, kind in (("embedding_model", "TEXT"), ("cosine", "REAL")):
         if name not in cols:
             db.execute("ALTER TABLE suggestions ADD COLUMN " + name + " " + kind)
+    evaluated_cols = {row[1] for row in db.execute("PRAGMA table_info(evaluated)")}
+    if "timings" not in evaluated_cols:
+        db.execute("ALTER TABLE evaluated ADD COLUMN timings TEXT")
     return db
 
 
@@ -75,6 +86,75 @@ def _read_file(path):
     return data, hashlib.sha256(data).hexdigest()
 
 
+def _image_dimensions(data):
+    """Read dimensions from common image headers without loading an image library."""
+    if data.startswith(b"\x89PNG\r\n\x1a\n") and len(data) >= 24:
+        return int.from_bytes(data[16:20], "big"), int.from_bytes(data[20:24], "big")
+    if data[:6] in (b"GIF87a", b"GIF89a") and len(data) >= 10:
+        return int.from_bytes(data[6:8], "little"), int.from_bytes(data[8:10], "little")
+    if data.startswith(b"BM") and len(data) >= 26:
+        return abs(int.from_bytes(data[18:22], "little", signed=True)), abs(int.from_bytes(data[22:26], "little", signed=True))
+    if data.startswith(b"RIFF") and data[8:12] == b"WEBP" and len(data) >= 30:
+        kind = data[12:16]
+        if kind == b"VP8X":
+            return 1 + int.from_bytes(data[24:27], "little"), 1 + int.from_bytes(data[27:30], "little")
+        if kind == b"VP8L" and len(data) >= 25 and data[20] == 0x2F:
+            bits = data[21:25]
+            width = 1 + bits[0] + ((bits[1] & 0x3F) << 8)
+            height = 1 + (bits[1] >> 6) + (bits[2] << 2) + ((bits[3] & 0x0F) << 10)
+            return width, height
+        if kind == b"VP8 " and len(data) >= 30:
+            return int.from_bytes(data[26:28], "little") & 0x3FFF, int.from_bytes(data[28:30], "little") & 0x3FFF
+    if data.startswith(b"\xff\xd8"):
+        i = 2
+        sof = {0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7, 0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF}
+        while i + 4 <= len(data):
+            if data[i] != 0xFF:
+                i += 1
+                continue
+            while i < len(data) and data[i] == 0xFF:
+                i += 1
+            if i >= len(data):
+                break
+            marker = data[i]
+            i += 1
+            if marker in (0xD8, 0xD9, 0x01) or 0xD0 <= marker <= 0xD7:
+                continue
+            if i + 2 > len(data):
+                break
+            length = int.from_bytes(data[i:i + 2], "big")
+            if length < 2 or i + length > len(data):
+                break
+            if marker in sof and length >= 7:
+                return int.from_bytes(data[i + 5:i + 7], "big"), int.from_bytes(data[i + 3:i + 5], "big")
+            i += length
+    return None
+
+
+def _downscale_image(stash, data, maximum):
+    """Downscale images above the longest-edge limit with Stash's ffmpeg."""
+    maximum = max(256, min(int(maximum or 2048), 8192))
+    dimensions = _image_dimensions(data)
+    if dimensions and max(dimensions) <= maximum:
+        return data, False
+    try:
+        import btt_core
+        ffmpeg = btt_core.ffmpeg_path(stash)
+        scale = "scale=w='min(%d,iw)':h='min(%d,ih)':force_original_aspect_ratio=decrease" % (maximum, maximum)
+        proc = subprocess.run([ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error", "-threads", "1",
+                               "-i", "pipe:0", "-frames:v", "1", "-an", "-sn", "-vf", scale,
+                               "-f", "image2pipe", "-vcodec", "png", "pipe:1"],
+                              input=data, capture_output=True, timeout=60, check=False)
+        if proc.returncode != 0 or not proc.stdout:
+            raise RuntimeError(proc.stderr.decode(errors="replace").strip() or "ffmpeg returned no resized image")
+        return proc.stdout, True
+    except Exception as exc:
+        # Downscaling is an optimization. A missing/unsupported ffmpeg path
+        # must not prevent the vision model from trying the original image.
+        _log("warning", "Could not downscale image for OCR; sending the original image (%s)." % exc)
+        return data, False
+
+
 def _image_bytes(stash, path):
     if not path:
         raise RuntimeError("image file has no path")
@@ -101,7 +181,7 @@ def extract_image_text(stash, cfg, plugin_dir, *, overwrite=False):
     query = "{ findImages(filter: {per_page: 0}) { count } }"
     total = (stash.call(query)["findImages"]["count"] or 0)
     db = _db(plugin_dir)
-    done = failed = no_text = processed = 0
+    done = failed = no_text = processed = downscaled = 0
     _report_progress.last_log = 0
     _log("info", "Text extraction starting for %d image(s), 500 per page." % total)
     try:
@@ -132,9 +212,13 @@ def extract_image_text(stash, cfg, plugin_dir, *, overwrite=False):
                         fingerprints.append(fingerprint)
                         if db.execute("SELECT 1 FROM textless WHERE item_id=? AND fingerprint=? AND model=?", (iid, fingerprint, model)).fetchone():
                             continue
+                        vision_data, was_downscaled = _downscale_image(stash, data, cfg.get("text_semantics_max_dimension", 2048))
+                        downscaled += int(was_downscaled)
+                        if was_downscaled:
+                            del data
                         answer = _json(url + "/api/generate", {"model": model, "stream": False, "format": "json", "keep_alive": "1m",
                             "prompt": "Read all visible text in this image exactly as written. Identify its language using a short ISO 639-1 code. Return JSON with keys text and language; text is empty if there is no visible writing.",
-                            "images": [base64.b64encode(data).decode("ascii")]}, timeout=180)
+                            "images": [base64.b64encode(vision_data).decode("ascii")]}, timeout=180)
                         raw = answer.get("response") or ""
                         try:
                             parsed = json.loads(raw)
@@ -166,8 +250,9 @@ def extract_image_text(stash, cfg, plugin_dir, *, overwrite=False):
             db.commit()
     finally:
         db.close()
-    _log("info", "Text extraction finished: %d caption(s), %d textless image(s), %d file failure(s)." % (done, no_text, failed))
-    return {"done": done, "textless": no_text, "failed": failed}
+    _log("info", "Text extraction finished: %d caption(s), %d textless image(s), %d file failure(s); downscaled or normalized %d visual file(s) to at most %d px." %
+         (done, no_text, failed, downscaled, cfg.get("text_semantics_max_dimension", 2048)))
+    return {"done": done, "textless": no_text, "failed": failed, "downscaled": downscaled}
 
 
 def clear_cache(plugin_dir):
@@ -184,6 +269,26 @@ def clear_cache(plugin_dir):
         db.close()
 
 
+def _evaluation_model_identity(stash, cfg, names, excluded):
+    ai = cfg["ai"]
+    embedding = cfg.get("embedding_model", "embeddinggemma-2:270m")
+    vocabulary = sorted((str(t.get("id")), t.get("name", ""), sorted(t.get("aliases") or [])) for t in names)
+    vocabulary_hash = hashlib.sha256(json.dumps(vocabulary, ensure_ascii=False, separators=(",", ":")).encode("utf-8")).hexdigest()
+    settings_key = {
+        "judge": ai["model"], "embedding": embedding,
+        "language": cfg.get("tag_matching_language", "en"),
+        "top_k": int(cfg.get("sound_alike_top_k") or 20),
+        "vocabulary": vocabulary_hash,
+        "excluded": sorted(str(t) for t in excluded),
+        "matcher_version": _MATCHER_VERSION,
+    }
+    base_key = hashlib.sha256(json.dumps(settings_key, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()
+    embedding_digest = _model_digest(ai["url"], embedding)
+    judge_digest = _model_digest(ai["url"], ai["model"])
+    combined_digest = hashlib.sha256((embedding_digest + "\0" + judge_digest).encode("utf-8")).hexdigest()
+    return base_key, combined_digest
+
+
 def evaluate_captions(stash, cfg, plugin_dir, preview=False, limit=None):
     db = _db(plugin_dir)
     try:
@@ -198,13 +303,18 @@ def evaluate_captions(stash, cfg, plugin_dir, preview=False, limit=None):
         names, excluded = core.tag_lookup(stash, cfg, plugin_dir)
         with core.locked_tag_review_not(plugin_dir) as nots_saved:
             nots = {k: set(v) for k, v in nots_saved.items()}
+        base_model_key, model_digest = _evaluation_model_identity(stash, cfg, _tag_names(stash), excluded)
         _log("info", "Text semantics will scan %d images in pages of 25." % total)
-        processed = scanned = 0
+        processed = scanned = cache_hits = 0
+        stage_totals = {"setup": 0.0, "caption_embedding": 0.0, "tag_vectors": 0.0, "translation": 0.0, "recall": 0.0, "judge": 0.0}
         page_size = 25
+        started = time.monotonic()
+        last_timing_log = started
         for page in range(1, (total + page_size - 1) // page_size + 1):
             query = ("{ findImages(filter: {per_page: %d, page: %d}) { images { id title tags { id name } "
                      "custom_fields visual_files { ... on BaseFile { basename } } } } }" % (page_size, page))
             images = stash.call(query)["findImages"]["images"]
+            page_captioned = 0
             for image in images:
                 scanned += 1
                 _report_progress(scanned, total, "Text semantics")
@@ -215,15 +325,31 @@ def evaluate_captions(stash, cfg, plugin_dir, preview=False, limit=None):
                 if not caption:
                     continue
                 iid = str(image["id"])
-                if not preview:
-                    db.execute("DELETE FROM suggestions WHERE item_id=?", (iid,))
                 existing = [str(x["id"]) for x in image.get("tags") or []]
                 blocked = nots.get("image:" + iid, set())
                 removed = {str(x) for x in core.removed_tags("image", iid, existing)}
                 implied = {str(x) for x in core.implied_tags(existing)}
+                filtered = existing + list(blocked) + list(removed) + list(implied) + [str(x) for x in excluded]
+                context_key = hashlib.sha256(json.dumps({
+                    "excluded_for_item": sorted(set(filtered)),
+                    "source_language": fields.get("caption_lang") or "",
+                }, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()
+                model_key = hashlib.sha256((base_model_key + "\0" + context_key).encode("utf-8")).hexdigest()
+                caption_hash = hashlib.sha256(caption.encode("utf-8")).hexdigest()
+                if not preview and db.execute("SELECT 1 FROM evaluated WHERE item_id=? AND hash=? AND model=? AND digest=?",
+                                              (iid, caption_hash, model_key, model_digest)).fetchone():
+                    cache_hits += 1
+                    page_captioned += 1
+                    processed += 1
+                    continue
+                if not preview:
+                    db.execute("DELETE FROM suggestions WHERE item_id=?", (iid,))
+                    db.execute("DELETE FROM evaluated WHERE item_id=?", (iid,))
                 matches = match_text(stash, cfg, plugin_dir, caption, fields.get("caption_lang") or "", item_key="image:" + iid,
-                                     existing_tag_ids=existing + list(blocked) + list(removed) + list(implied) + [str(x) for x in excluded])
-                matches = [m for m in matches if m["id"] not in excluded]
+                                     existing_tag_ids=filtered)
+                timings = last_stage_timings()
+                for stage in stage_totals:
+                    stage_totals[stage] += float(timings.get(stage, 0.0))
                 if preview:
                     title = image.get("title") or (image.get("visual_files") or [{}])[0].get("basename") or "untitled"
                     _log("info", "Preview image %s (/images/%s, %s): %d semantic match(es)." % (iid, iid, title, len(matches)))
@@ -234,17 +360,28 @@ def evaluate_captions(stash, cfg, plugin_dir, preview=False, limit=None):
                     for match in matches:
                         db.execute("INSERT OR REPLACE INTO suggestions(item_id,tag_id,tier,rationale,lang,model,digest,embedding_model,cosine) VALUES(?,?,?,?,?,?,?,?,?)",
                                    (iid,match["id"],match["sound_alike_tier"],match["rationale"],match["language"],match["model"],match["digest"],match["embedding_model"],match["cosine"]))
+                    db.execute("INSERT INTO evaluated(item_id,hash,model,digest,timings) VALUES(?,?,?,?,?)",
+                               (iid, caption_hash, model_key, model_digest, json.dumps(timings, sort_keys=True)))
+                page_captioned += 1
                 processed += 1
                 if limit and processed >= limit:
                     break
             if not preview:
                 db.commit()
+            now = time.monotonic()
+            if now - last_timing_log >= 10:
+                _log("info", "Semantic stage times so far (seconds): " + ", ".join("%s %.1f" % (k, v) for k, v in stage_totals.items()) +
+                     "; cached captions %d; evaluated captions %d." % (cache_hits, processed - cache_hits))
+                last_timing_log = now
             if limit and processed >= limit:
                 break
         _report_progress(scanned, total, "Text semantics")
         if not preview:
             db.commit()
-        _log("info", "%s complete: %d captioned image(s) evaluated; %d total image(s) scanned." % ("Preview" if preview else "Text semantics", processed, scanned))
+        elapsed = time.monotonic() - started
+        per_stage = ", ".join("%s %.2fs total/%.2fs each" % (k, v, v / max(processed - cache_hits, 1)) for k, v in stage_totals.items())
+        _log("info", "%s complete: %d captioned image(s) evaluated; %d cache hit(s); %d total image(s) scanned in %.1fs. Stage times: %s" %
+             ("Preview" if preview else "Text semantics", processed - cache_hits, cache_hits, scanned, elapsed, per_stage))
         return processed
     finally:
         db.close()
@@ -328,19 +465,26 @@ def match_text(stash, cfg, plugin_dir, text, source_lang, *, item_key, existing_
     ai = cfg["ai"]
     model = cfg.get("embedding_model", "embeddinggemma-2:270m")
     db = _db(plugin_dir)
+    timings = {name: 0.0 for name in ("setup", "caption_embedding", "tag_vectors", "translation", "recall", "judge")}
+    total_started = time.perf_counter()
     try:
+        stage_started = time.perf_counter()
         digest = _model_digest(ai["url"], model)
         names = _tag_names(stash)
         aliases = [(str(t["id"]), n) for t in names for n in [t.get("name", "")] + (t.get("aliases") or []) if n]
         aliases = [(tid, n) for tid, n in aliases if tid not in set(map(str, existing_tag_ids))]
+        timings["setup"] = time.perf_counter() - stage_started
         if not aliases:
             return []
         # Symmetric classification prefixes are required by embeddinggemma.
+        stage_started = time.perf_counter()
         query_vectors = _embed_chunked(ai["url"], model, text)
+        timings["caption_embedding"] = time.perf_counter() - stage_started
         dim = len(query_vectors[0])
         tag_vectors = {}
         uncached = []
         prefix = "classification: "
+        stage_started = time.perf_counter()
         for tid, alias in aliases:
             key = hashlib.sha256(alias.encode("utf-8")).hexdigest()
             memory_key = (digest, dim, prefix, key)
@@ -383,7 +527,9 @@ def match_text(stash, cfg, plugin_dir, text, source_lang, *, item_key, existing_
             db.commit()
             at += len(batch)
             _log("info", "Image %s: tag embeddings %d/%d cached." % (item_key, at, len(uncached)))
+        timings["tag_vectors"] = time.perf_counter() - stage_started
         # All original and candidate batches are embedded before optional translation and judge calls.
+        stage_started = time.perf_counter()
         target_lang = str(cfg.get("tag_matching_language") or "").strip().lower()
         translated = ""
         source = str(source_lang or "").strip().lower()
@@ -399,7 +545,9 @@ def match_text(stash, cfg, plugin_dir, text, source_lang, *, item_key, existing_
                     db.execute("INSERT OR REPLACE INTO translations(hash,target,text) VALUES(?,?,?)", (source_hash, target_lang, translated)); db.commit()
             if translated:
                 query_vectors.extend(_embed_chunked(ai["url"], model, translated))
+        timings["translation"] = time.perf_counter() - stage_started
         # max-pool aliases by tag, then shortlist by cosine similarity.
+        stage_started = time.perf_counter()
         qnorms = [sum(x*x for x in vector) ** .5 or 1 for vector in query_vectors]
         scores = {}
         for (tid, alias), vector in tag_vectors.items():
@@ -409,6 +557,7 @@ def match_text(stash, cfg, plugin_dir, text, source_lang, *, item_key, existing_
         top = sorted(scores, key=scores.get, reverse=True)[:int(cfg.get("sound_alike_top_k") or 20)]
         indexed = {str(t["id"]): t for t in names}
         candidates = [{"id": tid, "name": indexed[tid]["name"], "cosine": round(scores[tid], 5)} for tid in top if tid in indexed]
+        timings["recall"] = time.perf_counter() - stage_started
         if not candidates:
             return []
         # Caption is delimited and explicitly treated as untrusted data.
@@ -418,7 +567,9 @@ def match_text(stash, cfg, plugin_dir, text, source_lang, *, item_key, existing_
                   "\n</CAPTION>\nTRANSLATED_CAPTION=" + json.dumps(translated, ensure_ascii=False) +
                   "\nCANDIDATE_TAGS=" + json.dumps(candidates, ensure_ascii=False))
         _log("debug", "Image %s: judging %d recalled tag candidate(s) with %s." % (item_key, len(candidates), ai["model"]))
+        stage_started = time.perf_counter()
         reply = _json(ai["url"] + "/api/generate", {"model": ai["model"], "stream": False, "format": "json", "keep_alive": "1m", "prompt": prompt}, timeout=180)
+        timings["judge"] = time.perf_counter() - stage_started
         try:
             parsed = json.loads(reply.get("response") or "{}")
         except (TypeError, ValueError) as exc:
@@ -443,6 +594,8 @@ def match_text(stash, cfg, plugin_dir, text, source_lang, *, item_key, existing_
                 look_alike_score=(existing_lookalike_scores or {}).get(tid)))
         return out
     finally:
+        timings["total"] = time.perf_counter() - total_started
+        _STAGE_TIMINGS.value = timings
         db.close()
 
 

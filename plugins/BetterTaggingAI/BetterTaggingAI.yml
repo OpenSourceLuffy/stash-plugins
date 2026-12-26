@@ -352,6 +352,10 @@ settings:
     displayName: "Text Semantics: clear Stash caption fields too"
     description: "Off by default. The clear-cache task also removes caption, caption_lang and caption_translated from image custom fields."
     type: BOOLEAN
+  text_semantics_max_dimension:
+    displayName: "Text Semantics: maximum image dimension for OCR (pixels)"
+    description: "Images larger than this on either side are downscaled before OCR, preserving their aspect ratio. Default 2048 pixels; values are limited to 256-8192."
+    type: NUMBER
   # --- Setup ---
   aiOllamaUrl:
     displayName: "Setup: Ollama address"

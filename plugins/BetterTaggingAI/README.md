@@ -65,7 +65,9 @@ Run **Text Semantics: extract text from images** to read writing from every atta
 is saved in the image's Stash custom field named `caption`, and the detected language is stored as `caption_lang`.
 That field name can collide with a caption field used by another plugin or workflow; enable **Text Semantics: overwrite
 existing captions** only when replacing its contents is intended. Very tall or wide images are sent as a single image
-and are not tiled. Run **Text Semantics: evaluate image captions for tags** to queue supported suggestions in
+and are not tiled. By default, images with a side longer than 2048 pixels are downscaled proportionally before OCR;
+change **Text Semantics: maximum image dimension for OCR (pixels)** if small writing needs more detail. Run
+**Text Semantics: evaluate image captions for tags** to queue supported suggestions in
 **Review → Tags → Suggested**. The configured AI model judges candidates recalled by Ollama embeddings; install the
 default embedding model with `ollama pull embeddinggemma-2:270m`. The 10-image preview makes no Review or Stash changes.
 **Text Semantics: clear local cache** clears extraction and matching caches; Stash fields stay unless
