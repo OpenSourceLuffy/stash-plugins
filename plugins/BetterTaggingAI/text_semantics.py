@@ -77,7 +77,7 @@ def _require_rapidocr(cfg):
     raise RuntimeError("Text Semantics is disabled because its isolated RapidOCR service is unavailable at %s. Install and start it with text-semantics-ocr/setup.ps1 on Windows or sh text-semantics-ocr/setup.sh on macOS/Linux (%s)." % (url, reason))
 
 
-def _report_progress(done, total, label):
+def _report_progress(done, total, label, found=None):
     try:
         import btt_core
         btt_core.progress(done / total if total else 1.0)
@@ -85,7 +85,8 @@ def _report_progress(done, total, label):
         pass
     now = time.monotonic()
     if done == 1 or now - getattr(_report_progress, "last_log", 0) >= 10:
-        _log("info", "%s: working on image %d of %d." % (label, done, total))
+        detail = "; %d images with text found so far" % found if found is not None else ""
+        _log("info", "%s: working on image %d of %d%s." % (label, done, total, detail))
         _report_progress.last_log = now
 
 
@@ -187,7 +188,7 @@ def _image_bytes(stash, path):
     return data, hashlib.sha256(data).hexdigest()
 
 
-def _recognize_batch(url, batch, states, db, model, min_characters):
+def _recognize_batch(url, batch, states, db, model, min_characters, found_images):
     """Run a bounded OCR request and attach its results to the owning images."""
     if not batch:
         return 0, 0
@@ -210,6 +211,7 @@ def _recognize_batch(url, batch, states, db, model, min_characters):
             value = ""
         if value:
             states[iid][1].append(value)
+            found_images.add(iid)
         else:
             db.execute("INSERT OR REPLACE INTO textless(item_id,fingerprint,model) VALUES(?,?,?)", (iid, file_fingerprint, model))
     return failed, discarded
@@ -239,24 +241,28 @@ def extract_image_text(stash, cfg, plugin_dir, *, overwrite=False):
     total = (stash.call(query)["findImages"]["count"] or 0)
     db = _db(plugin_dir)
     done = failed = no_text = processed = downscaled = short_text = 0
+    found_images = set()
+    page_size = 16
     _report_progress.last_log = 0
-    _log("info", "Text extraction starting for %d image(s), 500 per page." % total)
+    _log("info", "Text extraction starting for %d image(s), %d per page." % (total, page_size))
     try:
-        for offset in range(0, total, 500):
+        for offset in range(0, total, page_size):
             result = stash.call("query($f: FindFilterType) { findImages(filter: $f) { images { id visual_files { ... on BaseFile { path basename } } paths { image } custom_fields } } }",
-                                {"f": {"per_page": 500, "page": offset // 500 + 1}})["findImages"]["images"]
+                                {"f": {"per_page": page_size, "page": offset // page_size + 1}})["findImages"]["images"]
             states = {}
             pending = []
             pending_bytes = 0
             for image in result:
                 processed += 1
-                _report_progress(processed, total, "Text extraction")
                 iid = str(image["id"])
                 fields = image.get("custom_fields") or {}
                 if isinstance(fields, list):
                     fields = {x.get("name"): x.get("value") for x in fields if isinstance(x, dict)}
                 prior = fields.get("caption") or ""
                 prior_has_text = bool(_text(prior))
+                if prior_has_text:
+                    found_images.add(iid)
+                _report_progress(processed, total, "Text extraction", len(found_images))
                 if prior_has_text and not overwrite:
                     try:
                         _sync_text_extracted_field(stash, image["id"], fields, True)
@@ -284,7 +290,7 @@ def extract_image_text(stash, cfg, plugin_dir, *, overwrite=False):
                         pending.append((iid, fingerprint, vision_data, visual.get("basename") or path or "(unknown)"))
                         pending_bytes += len(vision_data)
                         if len(pending) >= 16 or pending_bytes >= 32 * 1024 * 1024:
-                            batch_failed, batch_short = _recognize_batch(url, pending, states, db, model, min_characters)
+                            batch_failed, batch_short = _recognize_batch(url, pending, states, db, model, min_characters, found_images)
                             failed += batch_failed
                             short_text += batch_short
                             pending = []
@@ -293,7 +299,7 @@ def extract_image_text(stash, cfg, plugin_dir, *, overwrite=False):
                         failed += 1
                         _log("warning", "Image %s file %s: %s" % (iid, visual.get("basename") or path or "(unknown)", exc))
             # Batch files across images while keeping memory use bounded.
-            batch_failed, batch_short = _recognize_batch(url, pending, states, db, model, min_characters)
+            batch_failed, batch_short = _recognize_batch(url, pending, states, db, model, min_characters, found_images)
             failed += batch_failed
             short_text += batch_short
             for iid, (image, texts, fingerprints, fields, prior_has_text) in states.items():
@@ -318,8 +324,8 @@ def extract_image_text(stash, cfg, plugin_dir, *, overwrite=False):
             db.commit()
     finally:
         db.close()
-    _log("info", "Text extraction finished: %d caption(s), %d textless image(s), %d file(s) below the %d-character threshold, %d file failure(s); downscaled %d visual file(s) to at most %d px." %
-         (done, no_text, short_text, min_characters, failed, downscaled, cfg.get("text_semantics_max_dimension", 512)))
+    _log("info", "Text extraction finished: %d caption(s) saved; %d image(s) with text found; %d textless image(s), %d file(s) below the %d-character threshold, %d file failure(s); downscaled %d visual file(s) to at most %d px." %
+         (done, len(found_images), no_text, short_text, min_characters, failed, downscaled, cfg.get("text_semantics_max_dimension", 512)))
     return {"done": done, "textless": no_text, "short_text": short_text, "failed": failed, "downscaled": downscaled}
 
 
@@ -412,8 +418,9 @@ def evaluate_captions(stash, cfg, plugin_dir, preview=False, limit=None):
                     processed += 1
                     continue
                 if not preview:
-                    db.execute("DELETE FROM suggestions WHERE item_id=?", (iid,))
-                    db.execute("DELETE FROM evaluated WHERE item_id=?", (iid,))
+                    # Release any writes from earlier images in this page before
+                    # match_text opens a second connection to persist its caches.
+                    db.commit()
                 matches = match_text(stash, cfg, plugin_dir, caption, fields.get("caption_lang") or "", item_key="image:" + iid,
                                      existing_tag_ids=filtered)
                 timings = last_stage_timings()
@@ -426,6 +433,12 @@ def evaluate_captions(stash, cfg, plugin_dir, preview=False, limit=None):
                         _log("info", "  %s - %s: %s" % (match["name"], match["sound_alike_tier"], match["rationale"]))
                         _log("debug", "Text semantics image %s tag %s cosine %.5f" % (iid, match["id"], match["cosine"]))
                 else:
+                    # match_text uses its own SQLite connection to persist tag
+                    # vectors and translations. Do not hold this connection's
+                    # write lock while it runs; replace old review results after
+                    # matching has finished.
+                    db.execute("DELETE FROM suggestions WHERE item_id=?", (iid,))
+                    db.execute("DELETE FROM evaluated WHERE item_id=?", (iid,))
                     for match in matches:
                         db.execute("INSERT OR REPLACE INTO suggestions(item_id,tag_id,tier,rationale,lang,model,digest,embedding_model,cosine) VALUES(?,?,?,?,?,?,?,?,?)",
                                    (iid,match["id"],match["sound_alike_tier"],match["rationale"],match["language"],match["model"],match["digest"],match["embedding_model"],match["cosine"]))

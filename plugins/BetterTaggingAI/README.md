@@ -100,8 +100,8 @@ and changing it invalidates cached no-text results. Run
 **Text Semantics: evaluate image captions for tags** to queue supported suggestions in
 **Review → Tags → Suggested**. The configured AI model judges candidates recalled by Ollama embeddings; install the
 default embedding model with `ollama pull embeddinggemma-2:270m`. The 10-image preview makes no Review or Stash changes.
-**Text Semantics: clear local cache** clears extraction and matching caches; Stash fields stay unless
-**Text Semantics: clear Stash caption fields too** is enabled.
+**Text Semantics: clear local cache** clears extraction and matching caches and removes `caption`, `caption_lang`,
+`caption_translated`, and `text_extracted` from Stash images.
 
 ## Notes
 

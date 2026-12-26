@@ -327,7 +327,7 @@ tasks:
     defaultArgs:
       mode: "text_semantics_preview"
   - name: "Text Semantics: clear local cache"
-    description: "Clears extracted-text and semantic matching caches. Stash caption, language, translation, and text_extracted custom fields are removed only when the matching setting is enabled."
+    description: "Clears extracted-text and semantic matching caches, and removes caption, language, translation, and text_extracted custom fields from Stash images."
     defaultArgs:
       mode: "text_semantics_clear"
 
@@ -347,10 +347,6 @@ settings:
   overwrite_captions:
     displayName: "Text Semantics: overwrite existing captions"
     description: "Off by default. When on, extraction replaces existing caption text only when it finds new text."
-    type: BOOLEAN
-  clear_stash_caption_fields:
-    displayName: "Text Semantics: clear Stash caption fields too"
-    description: "Off by default. The clear-cache task also removes caption, caption_lang, caption_translated and text_extracted from image custom fields, including empty-valued fields."
     type: BOOLEAN
   text_semantics_max_dimension:
     displayName: "Text Semantics: maximum image dimension for OCR (pixels)"
