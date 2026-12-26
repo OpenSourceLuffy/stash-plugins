@@ -88,14 +88,21 @@ def main():
             counts = ts.clear_cache(plugin_dir)
             if cfg.get("clear_stash_caption_fields"):
                 images = stash.call("{ findImages(filter: {per_page: -1}) { images { id custom_fields } } }")["findImages"]["images"]
+                cleared = 0
                 for image in images:
                     fields = image.get("custom_fields") or {}
                     if isinstance(fields, list):
                         fields = {x.get("name"): x.get("value") for x in fields if isinstance(x, dict)}
-                    if any(fields.get(k) for k in ("caption", "caption_lang", "caption_translated")):
+                    remove = [k for k in ("caption", "caption_lang", "caption_translated", "text_extracted") if k in fields]
+                    if remove:
                         stash.call("mutation($input: ImageUpdateInput!) { imageUpdate(input: $input) { id } }",
-                            {"input": {"id": image["id"], "custom_fields": {"remove": ["caption", "caption_lang", "caption_translated"]}}})
-            c.log("info", "Text semantics cache cleared: " + ", ".join("%s=%d" % x for x in counts.items()))
+                            {"input": {"id": image["id"], "custom_fields": {"remove": remove}}})
+                        cleared += 1
+                c.log("info", "Text semantics cache and Stash caption fields cleared from %d image(s): " % cleared +
+                      ", ".join("%s=%d" % x for x in counts.items()))
+            else:
+                c.log("info", "Text semantics local cache cleared; Stash caption fields and the text_extracted marker were kept because 'Text Semantics: clear Stash caption fields too' is off: " +
+                      ", ".join("%s=%d" % x for x in counts.items()))
         elif mode == "ai_untagged":
             c.run_ai(stash, plugin_dir, only_untagged=True)
         elif mode == "ai_all":
