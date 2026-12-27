@@ -340,14 +340,6 @@ settings:
     displayName: "Text Semantics: Ollama embedding model"
     description: "Required for semantic text matching. Default embeddinggemma-2:270m; install it with ollama pull embeddinggemma-2:270m."
     type: STRING
-  sound_alike_w_max:
-    displayName: "Text Semantics: maximum caption influence on tag prototype"
-    description: "Maximum weight of captions already tagged with a candidate tag (0 to 1; decimals allowed). Default 0.35."
-    type: STRING
-  sound_alike_shrinkage_k:
-    displayName: "Text Semantics: tag prototype shrinkage"
-    description: "Pseudo-count controlling how quickly tagged captions influence the tag-name vector (decimals allowed). Default 5."
-    type: STRING
   sound_alike_min_caption_chars:
     displayName: "Text Semantics: minimum caption length for tag matching"
     description: "Minimum non-whitespace characters used for matching and prototype examples. Default 140."

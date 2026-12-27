@@ -1663,7 +1663,7 @@
     ["Top bar", ["hideNavReview", "hideNavSearch"]],
     ["New items", ["aiAuto", "aiNewAll", "aiTitleKinds", "aiNewDetails", "aiNewPhotoStudios", "aiNightly"]],
     ["Tags", ["aiTagKinds", "aiTagCount", "aiMaxTags", "aiSkipTagged", "aiIncludeOrganized", "aiNoAutoTag", "aiLookSuggest", "aiLookAim", "tagSkipTags", "tagChildNoTeach", "tagNoContext", "aiPickSupport", "tagWeightLook", "tagWeightPerformer", "tagWeightGallery", "tagWeightTogether", "tagWeightStudio", "tagContextLookMin", "tagParentOnly", "tagStrict", "tagNeedsPerformer", "tagNeedsGallery", "tagNeedsContext", "tagNeedsContextFrom", "reviewTagOrder", "reviewSemanticOrder", "reviewBatchMax", "tagSynonyms"]],
-    ["Text Semantics", ["embedding_model", "sound_alike_min_caption_chars", "text_semantics_child_no_teach", "sound_alike_medium_threshold", "sound_alike_high_threshold", "max_suggestions_per_image", "sound_alike_w_max", "sound_alike_shrinkage_k", "text_semantics_translate", "text_semantics_target_language", "overwrite_captions", "text_semantics_max_dimension", "text_semantics_min_characters", "textSemanticsOcrUrl", "visual_text_heavy_caption_chars"]],
+    ["Text Semantics", ["embedding_model", "sound_alike_min_caption_chars", "text_semantics_child_no_teach", "sound_alike_medium_threshold", "sound_alike_high_threshold", "max_suggestions_per_image", "text_semantics_translate", "text_semantics_target_language", "overwrite_captions", "text_semantics_max_dimension", "text_semantics_min_characters", "textSemanticsOcrUrl", "visual_text_heavy_caption_chars"]],
     ["Faces", ["faceAutoAssign", "faceOnlyFavourites", "faceMinItems", "faceSkipTags", "faceAutoMin", "faceSuggestMin", "faceLookSuggest", "faceLookAgree", "faceLookAgreeAdd", "faceLookAddAnyway"]],
     ["Markers & poses", ["aiMarkerTag", "aiMarkerNoStart", "markerTagsStayOnMarker", "poseTags"]],
     ["Scene covers", ["coverReplaceScraped", "coverReplacePicked", "coverReplaceOrganized"]],
@@ -1700,18 +1700,30 @@
       box.appendChild(d);
     };
     SETTING_SECTIONS.forEach(([title, keys], i) => {
-      const extra = title === "Text Semantics" ? document.createElement("button") : null;
-      if (extra) {
-        extra.type = "button";
-        extra.className = "bta-semantic-tags-open";
-        extra.textContent = "Manage tag eligibility";
-        extra.addEventListener("click", openSemanticTagManager);
-      }
-      head(title, i * 100, extra, docsUrl("settings-reference.md", docsAnchor(`AI add-on: ${title}`)));
+      head(title, i * 100, null, docsUrl("settings-reference.md", docsAnchor(`AI add-on: ${title}`)));
       keys.forEach((k, j) => {
         const row = rowOf(k);
         if (row) row.style.order = String(i * 100 + j + 1);
       });
+      if (title === "Text Semantics") {
+        const row = document.createElement("div");
+        row.className = "bta-semantic-tags-setting";
+        row.style.order = String(i * 100 + keys.length + 1);
+        const copy = document.createElement("div");
+        copy.className = "bta-semantic-tags-setting-copy";
+        const label = document.createElement("strong");
+        label.textContent = "Text Semantics: tag eligibility";
+        const description = document.createElement("span");
+        description.textContent = "Choose which tags can appear in semantic suggestions.";
+        copy.append(label, description);
+        const button = document.createElement("button");
+        button.type = "button";
+        button.className = "btn btn-secondary bta-semantic-tags-open";
+        button.textContent = "Manage";
+        button.addEventListener("click", openSemanticTagManager);
+        row.append(copy, button);
+        box.appendChild(row);
+      }
     });
     // anything not listed (e.g. a new setting): at the end, still visible
     [...box.children].forEach((c) => { if (!c.style.order) c.style.order = "9000"; });
@@ -2108,6 +2120,7 @@ const plainClick = (e) => {
       },
       listYes: (it) => setOnItem(it, "tag_ids", it.tag, "ADD"),
       no: (it) => ask({ mode: "text_semantics_feedback", image_id: it.id, tag_id: it.tag, action: "no" }),
+      excludeTag: (it) => ask({ mode: "semantic_tag_state", tag_id: it.tag, name: it.name, choice: "exclude" }),
       undoYes: async (it) => {
         await setOnItem(it, "tag_ids", it.tag, "REMOVE");
         await ask({ mode: "text_semantics_feedback", image_id: it.id, tag_id: it.tag, action: "undo_yes" });
@@ -3975,6 +3988,45 @@ const plainClick = (e) => {
       }
     }
 
+    async function excludeSemanticTag(it, batchMode = inBatch) {
+      if (!it || tabKey !== "tags_semantics" || busy) return;
+      setBusy(true);
+      try {
+        if (batchMode && semanticPending.current.length) await flushSemanticPending();
+        const result = await M.excludeTag(it);
+        const dropped = batchMode ? [] : queue.filter((item) => String(item.tag) === String(it.tag));
+        const droppedKeys = dropped.map(keyOf);
+        if (!batchMode) {
+          droppedKeys.forEach((key) => semanticHandled.current.set(key, "excluded"));
+          const remaining = queue.filter((item) => String(item.tag) !== String(it.tag));
+          seen.current = new Set([...semanticHandled.current.keys(), ...remaining.map(keyOf)]);
+          setQueue(remaining);
+        }
+        setUndo((u) => [...u.slice(-19), { kind: "semantic_exclude", it: { ...it },
+          name: (result && result.name) || it.name, tagId: String(it.tag),
+          previousChoice: (result && result.previous_choice) || "automatic",
+          dropped, droppedKeys, batch: batchMode }]);
+        setState((st) => ({ ...st, note: `${it.name} was added to the Text Semantics exclusions. Its other suggestions were removed.` }));
+        if (batchMode) {
+          groupsFor.current = "";
+          setGroups(null);
+          setGroup(null);
+          setBatchKey((n) => n + 1);
+          batchToTop();
+        } else if (!queue.some((item) => String(item.tag) !== String(it.tag))) {
+          await flushSemanticPending();
+          for (const handledKey of semanticHandled.current.keys()) semanticCommitted.current.add(handledKey);
+          seen.current = new Set(semanticHandled.current.keys());
+          await load(true);
+        }
+      } catch (e) {
+        setState((st) => ({ ...st, note: "Couldn't exclude that tag from Text Semantics: " + e.message }));
+      } finally {
+        setBusy(false);
+        setDrag(null);
+      }
+    }
+
     async function retrySemanticListBatch() {
       if (busy) return;
       setBusy(true);
@@ -4097,6 +4149,30 @@ const plainClick = (e) => {
           setCounts((c) => ({ ...c, yes: c.yes - 1 }));
           if (last.dropped && last.dropped.length) setQueue((q) => [...last.dropped, ...q]);
           setInstead(last.it);
+          return;
+        }
+        if (last.kind === "semantic_exclude") {
+          await ask({ mode: "semantic_tag_state", tag_id: last.tagId, name: last.name,
+            choice: last.previousChoice || "automatic" });
+          if (last.batch) {
+            groupsFor.current = "";
+            setGroups(null);
+            setGroup(String(last.tagId));
+            setBatchKey((n) => n + 1);
+          } else {
+            for (const key of last.droppedKeys || []) {
+              if (semanticHandled.current.get(key) === "excluded") semanticHandled.current.delete(key);
+              semanticCommitted.current.delete(key);
+            }
+            const dropped = last.dropped || [];
+            seen.current = new Set([...semanticHandled.current.keys(), ...queue.map((x) => keyOf(x)), ...dropped.map(keyOf)]);
+            setQueue((q) => {
+              const present = new Set(q.map(keyOf));
+              return [...dropped.filter((item) => !present.has(keyOf(item))), ...q];
+            });
+          }
+          setUndo((u) => u.slice(0, -1));
+          setState((st) => ({ ...st, note: `${last.name} was removed from the Text Semantics exclusions.` }));
           return;
         }
         const it = last.it;
@@ -4587,7 +4663,11 @@ const plainClick = (e) => {
                   h("button", { type: "button", className: "btn btn-danger bta-fr-btn bta-fr-btn-no", disabled: busy || !items.length, onClick: () => batchAnswer("none") }, "✕ None"),
                   h("button", { type: "button", className: "btn btn-secondary bta-fr-btn bta-fr-btn-skip", disabled: busy, onClick: () => batchAnswer("skip") }, "Skip"),
                   h("button", { type: "button", className: "btn btn-success bta-fr-btn bta-fr-btn-yes", disabled: busy || !using, onClick: () => batchAnswer("yes") },
-                    `✓ Add to ${using}` + (items.length - using ? ` · ${items.length - using} no` : ""))));
+                    `✓ Add to ${using}` + (items.length - using ? ` · ${items.length - using} no` : ""))),
+            tabKey === "tags_semantics" && h("div", { className: "bta-fr-extra-actions" },
+              h("button", { type: "button", className: "btn btn-outline-danger btn-sm bta-fr-exclude-tag",
+                disabled: busy, onClick: () => excludeSemanticTag({ tag: group, name: g.name }, true) },
+                "Add tag to exclusions list")));
     } else if (view === "list") {
       const more = total;
       bodyEl = h(React.Fragment, null,
@@ -4611,11 +4691,13 @@ const plainClick = (e) => {
                   ? (it.score == null && it.look != null ? `no face · ${it.look}% of look-alikes are them` : `${pct(it.score)} alike`) + (it.times && it.times.length ? ` · ${it.times.map(clock).join(", ")}` : "")
                   : tab === "check" ? (it.what === "p" ? "Face not found" : `${it.score}% of look-alikes`)
                   : `${pct(it.score)} · ${it.near}/20 look-alikes`),
-              h("div", { className: "bta-fr-tile-actions" },
+              h("div", { className: "bta-fr-tile-actions" + (M.excludeTag ? " semantic" : "") },
                 h("button", { type: "button", className: "bta-fr-tile-btn no", disabled: saving || (tabKey === "tags_semantics" && view === "list" && busy), onClick: () => answer("no", it) },
                   M.listNo || (tab === "faces" ? "✕ Not them" : "✕ No")),
                 h("button", { type: "button", className: "bta-fr-tile-btn yes", disabled: saving || (tabKey === "tags_semantics" && view === "list" && busy), onClick: () => answer("yes", it) },
-                  M.listYes || "✓ Add")));
+                  M.listYes || "✓ Add"),
+                M.excludeTag && h("button", { type: "button", className: "btn btn-outline-danger btn-sm bta-fr-exclude-tag",
+                  disabled: saving || busy, onClick: () => excludeSemanticTag(it, false) }, "Add tag to exclusions list")));
           })),
         more > 0 && h("button", { type: "button", className: "bta-fr-more", disabled: state.loading || busy,
           onClick: () => load(false) }, state.loading ? "Loading…" : `Show more (${more} left)`),
@@ -4652,6 +4734,9 @@ const plainClick = (e) => {
           h("button", { type: "button", className: "btn btn-danger bta-fr-btn bta-fr-btn-no", disabled: busy, onClick: () => answer("no") }, M.noLabel),
           h("button", { type: "button", className: "btn btn-secondary bta-fr-btn bta-fr-btn-skip", disabled: busy, onClick: () => answer("skip") }, "Skip"),
           h("button", { type: "button", className: "btn btn-success bta-fr-btn bta-fr-btn-yes", disabled: busy, onClick: () => answer("yes") }, M.yesLabel)),
+        M.excludeTag && h("div", { className: "bta-fr-extra-actions" },
+          h("button", { type: "button", className: "btn btn-outline-danger btn-sm bta-fr-exclude-tag",
+            disabled: busy, onClick: () => excludeSemanticTag(cur, false) }, "Add tag to exclusions list")),
         h("div", { className: "bta-fr-hint" }, "Swipe right for yes, left for no.",
           h("span", { className: "bta-fr-keys" }, " Keys: → yes, ← no, ↓ skip, Z undo.")));
     }
