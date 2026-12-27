@@ -220,10 +220,11 @@ def main():
         elif mode == "semantic_refresh_request":
             print(json.dumps({"output": c.request_semantic_refresh(
                 stash, plugin_dir, force=bool(args.get("force")))}))
-        elif mode == "semantic_tag_blacklist":
-            print(json.dumps({"output": c.run_semantic_tag_blacklist(
-                stash, plugin_dir, args.get("name"), tag_id=args.get("tag_id"), undo=bool(args.get("undo")),
-                was_whitelisted=bool(args.get("was_whitelisted", True)))}))
+        elif mode == "semantic_tag_states":
+            print(json.dumps({"output": c.run_semantic_tag_states(stash, plugin_dir)}))
+        elif mode == "semantic_tag_state":
+            print(json.dumps({"output": c.run_semantic_tag_state(
+                plugin_dir, args.get("tag_id"), args.get("name"), args.get("choice"))}))
         elif mode == "video_scan":
             c.run_video_scan(stash, plugin_dir)
         elif mode == "video_markers":

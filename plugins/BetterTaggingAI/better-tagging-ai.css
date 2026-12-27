@@ -2029,10 +2029,34 @@ body.mui-light .bta-tour-dot { background: rgba(0,0,0,.2); }
 
 /* Settings → Plugins: the add-on's settings in sections */
 .plugin-settings.bta-settings-arranged { display: flex; flex-direction: column; }
-.bta-settings-head { margin: 1.4rem 0 .2rem; padding: 0 0 .3rem 35px; border-bottom: 1px solid rgba(128,128,128,.35);
+.bta-settings-head { display: flex; align-items: center; gap: .55rem; margin: 1.4rem 0 .2rem; padding: 0 0 .3rem 35px; border-bottom: 1px solid rgba(128,128,128,.35);
   font-size: .8rem; font-weight: 700; letter-spacing: .06em; text-transform: uppercase; opacity: .85; }
 .bta-settings-head:first-child, .plugin-settings.bta-settings-arranged > .bta-settings-head[style*="order: 0"] { margin-top: .4rem; }
 .bta-settings-jobs { display: block; margin-top: .5rem; font-size: .95rem; font-weight: 400; letter-spacing: 0; text-transform: none; }
+.bta-semantic-tags-open { margin-left: auto; padding: .25rem .6rem; font-size: .82rem; font-weight: 500; letter-spacing: 0; text-transform: none; }
+.bta-semantic-tags-overlay { position: fixed; inset: 0; z-index: 12000; display: flex; justify-content: center; align-items: center;
+  padding: 2vh 2vw; background: rgba(0, 0, 0, .72); }
+.bta-semantic-tags-panel { position: relative; width: min(900px, 96vw); max-height: 94vh; overflow: hidden; display: flex; flex-direction: column;
+  padding: 1.2rem; border-radius: 10px; background: var(--bs-body-bg, #222); color: var(--bs-body-color, #eee); box-shadow: 0 10px 50px #0009; }
+.bta-semantic-tags-panel h2 { margin: 0 6rem .5rem 0; font-size: 1.25rem; }
+.bta-semantic-tags-close { position: absolute; top: 1rem; right: 1rem; }
+.bta-semantic-tags-intro { margin: 0 0 .8rem; opacity: .85; }
+.bta-semantic-tags-toolbar { display: flex; gap: .5rem; margin-bottom: .5rem; }
+.bta-semantic-tags-toolbar input { flex: 1; min-width: 10rem; }
+.bta-semantic-tags-status { padding: .35rem 0; font-size: .88rem; opacity: .82; }
+.bta-semantic-tags-rows { min-height: 8rem; overflow: auto; border-top: 1px solid rgba(128,128,128,.35); }
+.bta-semantic-tags-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: .8rem; align-items: center; padding: .65rem .2rem;
+  border-bottom: 1px solid rgba(128,128,128,.2); }
+.bta-semantic-tags-detail { min-width: 0; display: flex; flex-direction: column; gap: .12rem; }
+.bta-semantic-tags-detail strong, .bta-semantic-tags-reason { overflow-wrap: anywhere; }
+.bta-semantic-tags-coverage, .bta-semantic-tags-reason { font-size: .82rem; opacity: .78; }
+.bta-semantic-tags-row select { min-width: 8.5rem; }
+@media (max-width: 600px) {
+  .bta-semantic-tags-overlay { padding: 0; align-items: stretch; }
+  .bta-semantic-tags-panel { width: 100%; max-height: 100vh; border-radius: 0; padding: 1rem; }
+  .bta-semantic-tags-row { grid-template-columns: 1fr; }
+  .bta-semantic-tags-row select { width: 100%; }
+}
 
 /* Scene edit: Suggest covers */
 .bta-covers { margin-top: .6rem; }
@@ -2482,8 +2506,6 @@ a.bta-fr-q-name:focus-visible b {
 .bta-rm-sr { position: absolute !important; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
 .bta-rm-vico { display: inline-flex; vertical-align: -4px; margin-right: 8px; opacity: 0.8; }
 .bta-fr-extra-actions { display: flex; justify-content: center; margin-top: 8px; }
-.bta-fr-blacklist { min-height: 36px; }
-.bta-fr-tile-actions .bta-fr-blacklist { grid-column: 1 / -1; width: 100%; }
 
 /* Batch / List: a picture you leave out is greyed with a grey layer over it (Safari on iPhone drops a picture that has
    a filter while its box scrolls, so the filter alone made them vanish); the marks stay above the layer */

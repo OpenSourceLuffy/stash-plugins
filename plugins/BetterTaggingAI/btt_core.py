@@ -538,8 +538,6 @@ def settings(stash, plugin_dir=None):
         except (TypeError, ValueError):
             return default
 
-    text_semantic_whitelist = [x.strip() for x in str(text_settings.get("text_semantics_tag_whitelist") or "").split(",") if x.strip()]
-
     exclude = [n.strip().lower() for n in (s.get("excludeTags") or "").split(",") if n.strip()]
     skip_images = bool(s.get("skipImages"))
     return {
@@ -566,7 +564,6 @@ def settings(stash, plugin_dir=None):
         "overwrite_captions": bool(text_settings.get("overwrite_captions")),
         "text_semantics_max_dimension": min(8192, num("text_semantics_max_dimension", 512, 256)),
         "text_semantics_min_characters": num("text_semantics_min_characters", 30, 1),
-        "text_semantics_tag_whitelist": text_semantic_whitelist,
         "autotag_new": bool(s.get("autoTagNew")),
         "autotag_details": bool(s.get("autoTagDetails")),
         "autotag_details_tags": bool(s.get("autoTagDetailsTags")),
@@ -14002,32 +13999,18 @@ def run_tag_review(stash, plugin_dir, tag=None, limit=40, skip=(), fresh=False, 
     return {"items": out, "total": len(picks), "groups": groups, **({"note": bg_note} if bg_note else {})}
 
 
-def run_semantic_tag_blacklist(stash, plugin_dir, tag_name, tag_id=None, undo=False, was_whitelisted=True):
-    """Remove a semantic tag from the user-editable whitelist, or restore it for Undo."""
+def run_semantic_tag_states(stash, plugin_dir):
+    import text_semantics
+    return text_semantics.semantic_tag_states(stash, plugin_dir)
+
+
+def run_semantic_tag_state(plugin_dir, tag_id, tag_name, choice):
+    import text_semantics
     name = " ".join(str(tag_name or "").split())
-    if tag_id is not None:
-        with contextlib.suppress(Exception):
-            found = stash.call("query($ids: [ID!]) { findTags(ids: $ids, filter: {per_page: -1}) { tags { name } } }",
-                               {"ids": [str(tag_id)]})["findTags"]["tags"]
-            if found and found[0].get("name"):
-                name = str(found[0]["name"]).strip()
-    if not name:
-        raise NotReady("The semantic tag name is missing.")
-    raw = stash.call("{ configuration { plugins } }")["configuration"]["plugins"] or {}
-    current = dict(raw.get(AI_ID) or {})
-    values = [x.strip() for x in str(current.get("text_semantics_tag_whitelist") or "").split(",") if x.strip()]
-    present = any(x.casefold() == name.casefold() for x in values)
-    if undo:
-        if was_whitelisted and not present:
-            values.append(name)
-    else:
-        values = [x for x in values if x.casefold() != name.casefold()]
-    if undo or present:
-        current["text_semantics_tag_whitelist"] = ", ".join(values)
-        stash.call("mutation($id: ID!, $i: Map!) { configurePlugin(plugin_id: $id, input: $i) }",
-                   {"id": AI_ID, "i": current})
-        forget_settings(plugin_dir)
-    return {"name": name, "was_whitelisted": present}
+    if not str(tag_id or "").strip() or not name:
+        raise NotReady("The semantic tag ID and name are required.")
+    previous = text_semantics.set_semantic_tag_state(plugin_dir, tag_id, name, choice)
+    return {"id": str(tag_id), "name": name, "choice": choice, "previous_choice": previous}
 
 
 SEMANTIC_REFRESH_INTERVAL = 60
@@ -14136,7 +14119,6 @@ def run_semantic_review(stash, plugin_dir, tag=None, limit=40, skip=(), order=No
     import text_semantics
 
     cfg = settings(stash, plugin_dir)
-    semantic_whitelist = {x.strip().casefold() for x in cfg.get("text_semantics_tag_whitelist", []) if x.strip()}
     snapshot = text_semantics.review_snapshot(plugin_dir)
     if snapshot:
         # A decision already updated the local profiles, rankings and this
@@ -14164,6 +14146,7 @@ def run_semantic_review(stash, plugin_dir, tag=None, limit=40, skip=(), order=No
         _mark_semantic_refresh_complete(plugin_dir)
         refresh_job = {"running": False, "last_batch": time.time(), "started": 0}
     rejected = text_semantics.rejected_pairs(plugin_dir)
+    enabled_tag_ids = text_semantics.enabled_semantic_tag_ids(plugin_dir, live.keys())
     skip = set(skip or ())
     want = str(tag) if tag else None
     deleted_ids = {iid for iid, updated in live_updated_at.items() if updated == "__deleted__"}
@@ -14174,7 +14157,7 @@ def run_semantic_review(stash, plugin_dir, tag=None, limit=40, skip=(), order=No
             continue
         key = "image:" + iid
         current = have.get(key, ())
-        if (want and tid != want) or tid not in live or live[tid].strip().casefold() not in semantic_whitelist or tid in excluded or tid in current \
+        if (want and tid != want) or tid not in live or tid not in enabled_tag_ids or tid in excluded or tid in current \
                 or (iid, tid) in rejected or f"{key}:{tid}" in skip \
                 or (tid in snapshot["item_excluded"].get(iid, set()) if snapshot else
                     tid in implied_tags(current) or tid in semantic_removed_tags("image", iid, current)):
@@ -17834,7 +17817,18 @@ def run_tag_tidy_apply(stash, plugin_dir, action, data):
             got = find_by_ids(stash, q, f, kinds[kind], "id tags { id }") if kinds[kind] else []
             added[kind] = [x["id"] for x in got if tid not in {t["id"] for t in x.get("tags") or []}]
         _tag_on(stash, added, tid, "ADD")
-        return {"action": action, "tag": tid, "added": added, "made": made}
+        semantic_choice_before = None
+        semantic_name = ""
+        if data.get("source") == "semantic":
+            import text_semantics
+            semantic_name = str(data.get("name") or "").strip()
+            if not semantic_name:
+                semantic_name = (stash.call("query($id: ID!) { findTag(id: $id) { name } }", {"id": str(tid)})
+                                 .get("findTag") or {}).get("name") or ""
+            semantic_choice_before = text_semantics.set_semantic_tag_state(
+                plugin_dir, tid, semantic_name, "include")
+        return {"action": action, "tag": tid, "added": added, "made": made,
+                "semantic_choice_before": semantic_choice_before, "semantic_name": semantic_name}
     if action == "perfmerge":
         return _perf_merge(stash, plugin_dir, data["keep"], data.get("others") or [], data.get("name"))
     if action == "tagsub":
@@ -17883,6 +17877,10 @@ def run_tag_tidy_undo(stash, plugin_dir, undo):
         if undo.get("made") and not any(_tag_items(stash, undo["made"]).values()):
             with contextlib.suppress(Exception):
                 stash.call("mutation($i: TagDestroyInput!) { tagDestroy(input: $i) }", {"i": {"id": str(undo["made"])}})
+        if undo.get("semantic_choice_before") is not None:
+            import text_semantics
+            text_semantics.set_semantic_tag_state(
+                plugin_dir, undo["tag"], undo.get("semantic_name"), undo["semantic_choice_before"])
     elif action == "tagsub":
         stash.call("mutation($i: TagUpdateInput!) { tagUpdate(input: $i) { id } }",
                    {"i": {"id": undo["child"], "parent_ids": undo["before"]}})

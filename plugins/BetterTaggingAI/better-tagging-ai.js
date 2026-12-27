@@ -1543,12 +1543,127 @@
   // are put in sections here by display order alone (CSS order; Stash's own
   // elements aren't moved) under headings; the night time and job lists are
   // set on the jobs page, so they're replaced by a link to it.
+  function openSemanticTagManager() {
+    if (document.querySelector(".bta-semantic-tags-overlay")) return;
+    const overlay = document.createElement("div");
+    overlay.className = "bta-semantic-tags-overlay";
+    overlay.setAttribute("role", "presentation");
+    const panel = document.createElement("section");
+    panel.className = "bta-semantic-tags-panel";
+    panel.setAttribute("role", "dialog");
+    panel.setAttribute("aria-modal", "true");
+    panel.setAttribute("aria-labelledby", "bta-semantic-tags-title");
+    const title = document.createElement("h2");
+    title.id = "bta-semantic-tags-title";
+    title.textContent = "Text Semantics tag eligibility";
+    const close = document.createElement("button");
+    close.type = "button";
+    close.className = "bta-semantic-tags-close";
+    close.textContent = "Close";
+    const intro = document.createElement("p");
+    intro.className = "bta-semantic-tags-intro";
+    intro.textContent = "Automatic follows caption coverage. Include and Exclude are your choices. Automatic excludes tags when fewer than 25% of their tagged images are marked text_extracted=True; tags with no tagged images are excluded until coverage exists.";
+    const toolbar = document.createElement("div");
+    toolbar.className = "bta-semantic-tags-toolbar";
+    const search = document.createElement("input");
+    search.type = "search";
+    search.placeholder = "Find a tag";
+    search.setAttribute("aria-label", "Find a tag");
+    const filter = document.createElement("select");
+    filter.setAttribute("aria-label", "Filter by effective state");
+    for (const [value, label] of [["all", "All tags"], ["included", "Included"], ["excluded", "Excluded"], ["pending", "Waiting for evaluation"]]) {
+      const option = document.createElement("option"); option.value = value; option.textContent = label; filter.appendChild(option);
+    }
+    toolbar.append(search, filter);
+    const status = document.createElement("div");
+    status.className = "bta-semantic-tags-status";
+    status.setAttribute("role", "status");
+    const rows = document.createElement("div");
+    rows.className = "bta-semantic-tags-rows";
+    panel.append(title, close, intro, toolbar, status, rows);
+    overlay.appendChild(panel);
+    document.body.appendChild(overlay);
+    let data = { items: [], ready: false }, closed = false;
+    const closePanel = () => {
+      if (closed) return;
+      closed = true;
+      document.removeEventListener("keydown", onKey);
+      overlay.remove();
+    };
+    const onKey = (event) => { if (event.key === "Escape") closePanel(); };
+    close.addEventListener("click", closePanel);
+    overlay.addEventListener("click", (event) => { if (event.target === overlay) closePanel(); });
+    document.addEventListener("keydown", onKey);
+    const render = () => {
+      rows.replaceChildren();
+      const query = search.value.trim().toLocaleLowerCase();
+      const matches = data.items.filter((item) => {
+        if (query && !item.name.toLocaleLowerCase().includes(query)) return false;
+        if (filter.value === "included" && !item.enabled) return false;
+        if (filter.value === "excluded" && item.enabled) return false;
+        if (filter.value === "pending" && item.evaluated) return false;
+        return true;
+      });
+      const shown = matches.slice(0, 120);
+      status.textContent = !data.ready
+        ? "Run Text Semantics evaluation to calculate automatic caption coverage. Explicit choices take effect once a tag has a semantic profile. " + matches.length + " matching tag(s)."
+        : `Showing ${shown.length} of ${matches.length} matching tag(s).`;
+      for (const item of shown) {
+        const row = document.createElement("div"); row.className = "bta-semantic-tags-row";
+        const detail = document.createElement("div"); detail.className = "bta-semantic-tags-detail";
+        const name = document.createElement("strong"); name.textContent = item.name;
+        const coverage = document.createElement("span"); coverage.className = "bta-semantic-tags-coverage";
+        coverage.textContent = item.evaluated
+          ? `${item.extracted_count} of ${item.image_count} tagged images have extracted text`
+          : "Caption coverage not evaluated";
+        const reason = document.createElement("span"); reason.className = "bta-semantic-tags-reason"; reason.textContent = item.reason;
+        detail.append(name, coverage, reason);
+        const select = document.createElement("select");
+        select.setAttribute("aria-label", `Eligibility for ${item.name}`);
+        for (const [value, label] of [["automatic", "Automatic"], ["include", "Include"], ["exclude", "Exclude"]]) {
+          const option = document.createElement("option"); option.value = value; option.textContent = label; select.appendChild(option);
+        }
+        select.value = item.choice;
+        select.addEventListener("change", async () => {
+          const choice = select.value;
+          select.disabled = true;
+          status.textContent = `Saving ${item.name}…`;
+          try {
+            await ask({ mode: "semantic_tag_state", tag_id: item.id, name: item.name, choice });
+            item.choice = choice;
+            if (choice === "include") item.enabled = true;
+            else if (choice === "exclude") item.enabled = false;
+            else item.enabled = item.evaluated && !item.low_coverage;
+            item.reason = choice === "include" ? "Included by you." : choice === "exclude" ? "Excluded by you."
+              : !item.evaluated ? "Waiting for Text Semantics evaluation to measure caption coverage."
+                : item.low_coverage ? "Excluded automatically: fewer than 25% of tagged images are marked text_extracted=True."
+                  : "Included automatically: meets the caption-coverage rule.";
+            render();
+          } catch (error) {
+            status.textContent = `Could not save ${item.name}: ${error.message}`;
+            select.disabled = false;
+            select.value = item.choice;
+          }
+        });
+        row.append(detail, select); rows.appendChild(row);
+      }
+    };
+    search.addEventListener("input", render);
+    filter.addEventListener("change", render);
+    status.textContent = "Loading tag states…";
+    ask({ mode: "semantic_tag_states" }).then((result) => {
+      data = result || data;
+      render();
+    }).catch((error) => { status.textContent = `Could not load tag states: ${error.message}`; });
+    close.focus();
+  }
+
   const SETTING_SECTIONS = [
     ["Setup", ["aiOllamaUrl", "aiModel", "faceHelperUrl", "welcomeOff"]],
     ["Top bar", ["hideNavReview", "hideNavSearch"]],
     ["New items", ["aiAuto", "aiNewAll", "aiTitleKinds", "aiNewDetails", "aiNewPhotoStudios", "aiNightly"]],
     ["Tags", ["aiTagKinds", "aiTagCount", "aiMaxTags", "aiSkipTagged", "aiIncludeOrganized", "aiNoAutoTag", "aiLookSuggest", "aiLookAim", "tagSkipTags", "tagChildNoTeach", "tagNoContext", "aiPickSupport", "tagWeightLook", "tagWeightPerformer", "tagWeightGallery", "tagWeightTogether", "tagWeightStudio", "tagContextLookMin", "tagParentOnly", "tagStrict", "tagNeedsPerformer", "tagNeedsGallery", "tagNeedsContext", "tagNeedsContextFrom", "reviewTagOrder", "reviewSemanticOrder", "reviewBatchMax", "tagSynonyms"]],
-    ["Text Semantics", ["embedding_model", "sound_alike_min_caption_chars", "sound_alike_medium_threshold", "sound_alike_high_threshold", "max_suggestions_per_image", "sound_alike_w_max", "sound_alike_shrinkage_k", "text_semantics_tag_whitelist", "text_semantics_translate", "text_semantics_target_language", "overwrite_captions", "text_semantics_max_dimension", "text_semantics_min_characters", "textSemanticsOcrUrl", "visual_text_heavy_caption_chars"]],
+    ["Text Semantics", ["embedding_model", "sound_alike_min_caption_chars", "sound_alike_medium_threshold", "sound_alike_high_threshold", "max_suggestions_per_image", "sound_alike_w_max", "sound_alike_shrinkage_k", "text_semantics_translate", "text_semantics_target_language", "overwrite_captions", "text_semantics_max_dimension", "text_semantics_min_characters", "textSemanticsOcrUrl", "visual_text_heavy_caption_chars"]],
     ["Faces", ["faceAutoAssign", "faceOnlyFavourites", "faceMinItems", "faceSkipTags", "faceAutoMin", "faceSuggestMin", "faceLookSuggest", "faceLookAgree", "faceLookAgreeAdd", "faceLookAddAnyway"]],
     ["Markers & poses", ["aiMarkerTag", "aiMarkerNoStart", "markerTagsStayOnMarker", "poseTags"]],
     ["Scene covers", ["coverReplaceScraped", "coverReplacePicked", "coverReplaceOrganized"]],
@@ -1585,7 +1700,14 @@
       box.appendChild(d);
     };
     SETTING_SECTIONS.forEach(([title, keys], i) => {
-      head(title, i * 100, null, docsUrl("settings-reference.md", docsAnchor(`AI add-on: ${title}`)));
+      const extra = title === "Text Semantics" ? document.createElement("button") : null;
+      if (extra) {
+        extra.type = "button";
+        extra.className = "bta-semantic-tags-open";
+        extra.textContent = "Manage tag eligibility";
+        extra.addEventListener("click", openSemanticTagManager);
+      }
+      head(title, i * 100, extra, docsUrl("settings-reference.md", docsAnchor(`AI add-on: ${title}`)));
       keys.forEach((k, j) => {
         const row = rowOf(k);
         if (row) row.style.order = String(i * 100 + j + 1);
@@ -1929,8 +2051,8 @@ const plainClick = (e) => {
       yes: async (it) => {
         const data = it.type === "tagmerge" || it.type === "perfmerge" ? { keep: it._keep, others: it._others, name: it._name }
           : it.type === "tagsub" ? { child: it.child.id, parent: it.parent.id }
-          : it.type === "tagjoin" ? { tag: it._tag.id, keys: it.keys }
-          : { name: it._name, keys: it.keys };
+          : it.type === "tagjoin" ? { tag: it._tag.id, keys: it.keys, source: it.source }
+          : { name: it._name, keys: it.keys, source: it.source };
         it._undo = await ask({ mode: "tag_tidy_apply", action: it.type, data });
       },
       no: (it) => ask({ mode: "tag_tidy_apply", action: "no", data: { sig: it.sig } }),
@@ -1985,7 +2107,6 @@ const plainClick = (e) => {
         await ask({ mode: "text_semantics_feedback", image_id: it.id, tag_id: it.tag, action: "yes" });
       },
       no: (it) => ask({ mode: "text_semantics_feedback", image_id: it.id, tag_id: it.tag, action: "no" }),
-      blacklistTag: (it) => ask({ mode: "semantic_tag_blacklist", name: it.name, tag_id: it.tag }),
       undoYes: async (it) => {
         await setOnItem(it, "tag_ids", it.tag, "REMOVE");
         await ask({ mode: "text_semantics_feedback", image_id: it.id, tag_id: it.tag, action: "undo_yes" });
@@ -3786,33 +3907,6 @@ const plainClick = (e) => {
       }
     }
 
-    async function blacklistSemanticTag(it) {
-      const one = it || cur;
-      if (!one || tabKey !== "tags_semantics") return;
-      const k = keyOf(one);
-      if (it ? working.has(k) : busy) return;
-      if (it) setWorking((w) => new Set(w).add(k)); else setBusy(true);
-      try {
-        const result = await M.blacklistTag(one);
-        const dropped = queue.filter((item) => String(item.tag) === String(one.tag));
-        dropped.forEach((item) => semanticHandled.current.set(keyOf(item), "blacklisted"));
-        semanticHandled.current.set(k, "blacklisted");
-        seen.current = new Set(semanticHandled.current.keys());
-        setUndo((u) => [...u.slice(-19), { kind: "semantic_blacklist", it: one,
-          name: result.name, wasWhitelisted: result.was_whitelisted }]);
-        if (inBatch) setBatchKey((n) => n + 1);
-        else setQueue([]);
-        setState((st) => ({ ...st, note: `${one.name} is blacklisted from Text Semantics. Its other suggestions were removed.` }));
-        if (!inBatch) await load(true);
-      } catch (e) {
-        setState((st) => ({ ...st, note: "Couldn't blacklist that tag: " + e.message }));
-      } finally {
-        if (it) setWorking((w) => { const n = new Set(w); n.delete(k); return n; });
-        else setBusy(false);
-        setDrag(null);
-      }
-    }
-
     // at the end: work everything out again (new scans, tags, performers),
     // or bring back what was skipped
     function startOver(recompute) {
@@ -3922,23 +4016,6 @@ const plainClick = (e) => {
           setCounts((c) => ({ ...c, yes: c.yes - 1 }));
           if (last.dropped && last.dropped.length) setQueue((q) => [...last.dropped, ...q]);
           setInstead(last.it);
-          return;
-        }
-        if (last.kind === "semantic_blacklist") {
-          await ask({ mode: "semantic_tag_blacklist", name: last.name, tag_id: last.it.tag, undo: true,
-            was_whitelisted: last.wasWhitelisted });
-          for (const [key, value] of [...semanticHandled.current.entries()]) {
-            if (value === "blacklisted" && key.endsWith(":" + String(last.it.tag))) semanticHandled.current.delete(key);
-          }
-          seen.current = new Set(semanticHandled.current.keys());
-          setUndo((u) => u.slice(0, -1));
-          if (inBatch) {
-            setGroup(String(last.it.tag));
-            setBatchKey((n) => n + 1);
-          } else {
-            setQueue([]);
-            await load(true);
-          }
           return;
         }
         const it = last.it;
@@ -4405,10 +4482,7 @@ const plainClick = (e) => {
                   h("button", { type: "button", className: "btn btn-danger bta-fr-btn bta-fr-btn-no", disabled: busy || !items.length, onClick: () => batchAnswer("none") }, "✕ None"),
                   h("button", { type: "button", className: "btn btn-secondary bta-fr-btn bta-fr-btn-skip", disabled: busy, onClick: () => batchAnswer("skip") }, "Skip"),
                   h("button", { type: "button", className: "btn btn-success bta-fr-btn bta-fr-btn-yes", disabled: busy || !using, onClick: () => batchAnswer("yes") },
-                    `✓ Add to ${using}` + (items.length - using ? ` · ${items.length - using} no` : ""))),
-            M.blacklistTag && items.length > 0 && h("div", { className: "bta-fr-extra-actions" },
-              h("button", { type: "button", className: "btn btn-outline-danger btn-sm bta-fr-blacklist",
-                disabled: busy, onClick: () => blacklistSemanticTag(items[0]) }, "Blacklist Tag")));
+                    `✓ Add to ${using}` + (items.length - using ? ` · ${items.length - using} no` : ""))));
     } else if (view === "list") {
       const more = total;
       bodyEl = h(React.Fragment, null,
@@ -4434,9 +4508,7 @@ const plainClick = (e) => {
                 h("button", { type: "button", className: "bta-fr-tile-btn no", disabled: saving, onClick: () => answer("no", it) },
                   M.listNo || (tab === "faces" ? "✕ Not them" : "✕ No")),
                 h("button", { type: "button", className: "bta-fr-tile-btn yes", disabled: saving, onClick: () => answer("yes", it) },
-                  M.listYes || "✓ Add"),
-              M.blacklistTag && h("button", { type: "button", className: "btn btn-outline-danger btn-sm bta-fr-blacklist",
-                disabled: saving, onClick: () => blacklistSemanticTag(it) }, "Blacklist Tag")));
+                  M.listYes || "✓ Add")));
           })),
         more > 0 && h("button", { type: "button", className: "bta-fr-more", disabled: state.loading,
           onClick: () => load(false) }, state.loading ? "Loading…" : `Show more (${more} left)`),
@@ -4473,9 +4545,6 @@ const plainClick = (e) => {
           h("button", { type: "button", className: "btn btn-danger bta-fr-btn bta-fr-btn-no", disabled: busy, onClick: () => answer("no") }, M.noLabel),
           h("button", { type: "button", className: "btn btn-secondary bta-fr-btn bta-fr-btn-skip", disabled: busy, onClick: () => answer("skip") }, "Skip"),
           h("button", { type: "button", className: "btn btn-success bta-fr-btn bta-fr-btn-yes", disabled: busy, onClick: () => answer("yes") }, M.yesLabel)),
-        M.blacklistTag && h("div", { className: "bta-fr-extra-actions" },
-          h("button", { type: "button", className: "btn btn-outline-danger btn-sm bta-fr-blacklist",
-            disabled: busy, onClick: () => blacklistSemanticTag(cur) }, "Blacklist Tag")),
         h("div", { className: "bta-fr-hint" }, "Swipe right for yes, left for no.",
           h("span", { className: "bta-fr-keys" }, " Keys: → yes, ← no, ↓ skip, Z undo.")));
     }
@@ -5669,7 +5738,6 @@ const plainClick = (e) => {
   };
   const listRemove = (name) => (v) => String(v || "").split(",").map((x) => x.trim()).filter((x) => x && x.toLowerCase() !== name.toLowerCase()).join(", ");
   const SETTING_NAMES = { aiTagCount: "AI: how many of your tags it chooses from", excludeTags: "Tags to ignore", tagSkipTags: "Tags: skip items with these tags",
-    text_semantics_tag_whitelist: "Text Semantics: tags allowed for suggestions",
     tagNeedsContext: "Tags: only suggest these when a performer, gallery or studio has it",
     markerTagsStayOnMarker: "Markers: don't add a marker's tags to its scene",
     faceSkipTags: "Faces: skip items with these tags",

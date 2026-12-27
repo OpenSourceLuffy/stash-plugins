@@ -132,6 +132,9 @@ def _db(plugin_dir):
       CREATE TABLE IF NOT EXISTS semantic_tag_coverage(
         tag_id TEXT PRIMARY KEY, name TEXT NOT NULL, item_count INTEGER NOT NULL,
         extracted_count INTEGER NOT NULL, low_coverage INTEGER NOT NULL);
+      CREATE TABLE IF NOT EXISTS semantic_tag_overrides(
+        tag_id TEXT PRIMARY KEY, name TEXT NOT NULL, choice TEXT NOT NULL,
+        updated REAL NOT NULL);
       CREATE TABLE IF NOT EXISTS semantic_state(
         id INTEGER PRIMARY KEY CHECK(id=1), model_name TEXT NOT NULL,
         model_digest TEXT NOT NULL, dim INTEGER NOT NULL, prefix_version TEXT NOT NULL,
@@ -1258,7 +1261,7 @@ def _saved_semantic_config(cfg, names, excluded):
     keys = ("sound_alike_w_max", "sound_alike_shrinkage_k", "sound_alike_min_caption_chars",
             "sound_alike_medium_threshold", "sound_alike_high_threshold", "max_suggestions_per_image",
             "text_semantics_translate", "text_semantics_target_language")
-    return {"whitelist_version": 1,
+    return {"tag_state_version": 1,
             "cfg": {key: cfg.get(key) for key in keys},
             "names": {str(tid): {"id": str(tid), "name": str(tag.get("name") or ""),
                                  "aliases": list(tag.get("aliases") or [])}
@@ -1578,10 +1581,7 @@ def refresh_live_corpus(stash, cfg, plugin_dir, have, globally_excluded, live_up
         all_names = {str(tag["id"]): {"id": str(tag["id"]), "name": str(tag.get("name") or ""),
                                       "aliases": list(tag.get("aliases") or [])}
                      for tag in tag_rows if tag.get("name")}
-        whitelist = {str(name).strip().casefold() for name in live_cfg.get("text_semantics_tag_whitelist", [])
-                    if str(name).strip()}
-        manual_excluded = {tid for tid, tag in all_names.items() if tag["name"].strip().casefold() not in whitelist}
-        live_excluded = {str(x) for x in globally_excluded} | manual_excluded
+        live_excluded = {str(x) for x in globally_excluded}
 
         old_items = db.execute("SELECT item_id,title,tags,excluded,has_caption,caption_chars,eligible,stash_updated_at FROM semantic_items").fetchall()
         item_updates = {}
@@ -1609,7 +1609,8 @@ def refresh_live_corpus(stash, cfg, plugin_dir, have, globally_excluded, live_up
         vocabulary_changed = new_config["names"] != old_names
         exclusions_changed = sorted(excluded) != sorted(saved.get("excluded") or [])
         old_cfg = saved.get("cfg") or {}
-        config_changed = new_config["cfg"] != old_cfg
+        config_changed = (new_config["cfg"] != old_cfg or
+                          new_config.get("tag_state_version") != saved.get("tag_state_version"))
         assignments_changed = any(item["tags"] != item["old_tags"] for item in item_updates.values())
         eligibility_changed = any(item["eligible"] != item["old_eligible"] for item in item_updates.values())
         stash_metadata_changed = any(item["stash_updated_at"] != item["old_stash_updated_at"]
@@ -1725,10 +1726,6 @@ def _semantic_options(stash, cfg, plugin_dir, core):
     out["text_semantics_translate"] = bool(raw.get("text_semantics_translate"))
     out["text_semantics_target_language"] = str(raw.get("text_semantics_target_language") or
                                                    raw.get("tag_matching_language") or "en").strip()
-    out["legacy_text_semantics_tag_blacklist"] = [x.strip() for x in
-        str(raw.get("text_semantics_tag_blacklist") or "").split(",") if x.strip()]
-    out["text_semantics_tag_whitelist"] = [x.strip() for x in
-        str(raw.get("text_semantics_tag_whitelist") or "").split(",") if x.strip()]
     def number(key, default, low, high):
         try:
             value = float(cfg.get(key, raw.get(key, default)))
@@ -1750,50 +1747,116 @@ def _semantic_options(stash, cfg, plugin_dir, core):
     return out
 
 
-def _coverage_whitelist(db, tag_names, image_counts, extracted_counts, configured, legacy_blacklist):
-    """Snapshot the fixed low-coverage rule and retain deliberate whitelist removals."""
-    old = {str(tid): str(name or "") for tid, name in
-           db.execute("SELECT tag_id,name FROM semantic_tag_coverage").fetchall()}
-    old_low = {str(tid) for tid, low in
-               db.execute("SELECT tag_id,low_coverage FROM semantic_tag_coverage WHERE low_coverage=1").fetchall()}
-    configured_names = {str(x).strip().casefold() for x in configured if str(x).strip()}
-    legacy_names = {str(x).strip().casefold() for x in legacy_blacklist if str(x).strip()}
-    old_allowed = {tid for tid, name in old.items() if name.strip().casefold() in configured_names}
-    old_ids = set(old)
-    legacy_ids = {tid for tid, tag in tag_names.items()
-                  if tag["name"].strip().casefold() in legacy_names}
-
+def _coverage_snapshot(tag_names, image_counts, extracted_counts):
+    """Snapshot automatic eligibility independently of user choices."""
     counts = {}
     low_ids = set()
-    allowed_ids = set()
     for tid, tag in tag_names.items():
         total = int(image_counts.get(tid, 0))
         extracted = int(extracted_counts.get(tid, 0))
-        low = total > 20 and 100.0 * extracted / total < 25.0
+        low = total == 0 or 100.0 * extracted / total < 25.0
         counts[tid] = (tag["name"], total, extracted, int(low))
         if low:
             low_ids.add(tid)
-            continue
-        if not old_ids:
-            if tid not in legacy_ids:
-                allowed_ids.add(tid)
-        elif (tid in old_low or tid not in old_ids or tid in old_allowed
-              or tag["name"].strip().casefold() in configured_names):
-            allowed_ids.add(tid)
-    return counts, low_ids, allowed_ids
+    return counts, low_ids
 
 
-def _save_semantic_whitelist(stash, plugin_dir, names):
-    """Store the generated whitelist in the editable AI plugin setting."""
-    import btt_core
-    raw = stash.call("{ configuration { plugins } }")["configuration"]["plugins"] or {}
-    current = dict(raw.get(btt_core.AI_ID) or {})
-    current["text_semantics_tag_whitelist"] = ", ".join(sorted(set(names), key=str.casefold))
-    # Clear the removed legacy setting after its values have been migrated.
-    current["text_semantics_tag_blacklist"] = ""
-    stash.call("mutation($id: ID!, $i: Map!) { configurePlugin(plugin_id: $id, input: $i) }",
-               {"id": btt_core.AI_ID, "i": current})
-    btt_core.forget_settings(plugin_dir)
+def enabled_semantic_tag_ids(plugin_dir, candidate_ids=None):
+    """Return enabled tags according to cached automatic status and overrides."""
+    db = _db(plugin_dir)
+    try:
+        wanted = None if candidate_ids is None else {str(x) for x in candidate_ids}
+        out = set()
+        for tid, low, choice in db.execute(
+                "SELECT c.tag_id,c.low_coverage,o.choice FROM semantic_tag_coverage c "
+                "LEFT JOIN semantic_tag_overrides o ON o.tag_id=c.tag_id"):
+            tid = str(tid)
+            if wanted is not None and tid not in wanted:
+                continue
+            if choice == "include" or (choice != "exclude" and not bool(low)):
+                out.add(tid)
+        if wanted is not None:
+            # Semantic New Tag groups explicitly include the tag they create
+            # (or the existing tag selected for the group), even before its
+            # next evaluation has written a coverage row.
+            for tid, in db.execute("SELECT tag_id FROM semantic_tag_overrides WHERE choice='include'"):
+                if str(tid) in wanted:
+                    out.add(str(tid))
+        return out
+    finally:
+        db.close()
+
+
+def set_semantic_tag_state(plugin_dir, tag_id, name, choice):
+    """Set a per-tag Automatic, Included, or Excluded override by stable ID."""
+    tid = str(tag_id)
+    choice = str(choice or "automatic").lower()
+    if choice not in ("automatic", "include", "exclude"):
+        raise ValueError("Tag state must be automatic, include, or exclude.")
+    db = _db(plugin_dir)
+    try:
+        db.execute("BEGIN IMMEDIATE")
+        row = db.execute("SELECT choice FROM semantic_tag_overrides WHERE tag_id=?", (tid,)).fetchone()
+        previous = row[0] if row else "automatic"
+        if choice == "automatic":
+            db.execute("DELETE FROM semantic_tag_overrides WHERE tag_id=?", (tid,))
+        else:
+            db.execute("INSERT OR REPLACE INTO semantic_tag_overrides(tag_id,name,choice,updated) VALUES(?,?,?,?)",
+                       (tid, str(name or "").strip(), choice, time.time()))
+        db.commit()
+        return previous
+    except Exception:
+        db.rollback()
+        raise
+    finally:
+        db.close()
+
+
+def semantic_tag_states(stash, plugin_dir):
+    """List current tags with automatic coverage, effective state, and reason."""
+    tag_rows = _tag_names(stash, refresh=True)
+    db = _db(plugin_dir)
+    try:
+        coverage = {str(tid): (int(total), int(extracted), bool(low))
+                    for tid, total, extracted, low in db.execute(
+                        "SELECT tag_id,item_count,extracted_count,low_coverage FROM semantic_tag_coverage")}
+        overrides = {str(tid): (str(name or ""), str(choice))
+                     for tid, name, choice in db.execute(
+                         "SELECT tag_id,name,choice FROM semantic_tag_overrides")}
+        state_row = db.execute("SELECT config FROM semantic_state WHERE id=1").fetchone()
+        ready = bool(state_row and json.loads(state_row[0] or "{}").get("tag_state_version") == 1)
+        items = []
+        for tag in tag_rows:
+            tid = str(tag.get("id") or "")
+            name = str(tag.get("name") or "").strip()
+            if not tid or not name:
+                continue
+            cov = coverage.get(tid)
+            total, extracted, low = cov or (0, 0, False)
+            choice = overrides.get(tid, ("", "automatic"))[1]
+            enabled = (choice == "include" or
+                       (choice == "automatic" and cov is not None and not low))
+            if choice == "include":
+                reason = "Included by you."
+                if cov and low:
+                    reason += " The automatic rule would exclude it for low caption coverage."
+            elif choice == "exclude":
+                reason = "Excluded by you."
+            elif not ready or cov is None:
+                reason = "Waiting for Text Semantics evaluation to measure caption coverage."
+            elif low:
+                reason = ("Excluded automatically: no tagged images have caption coverage."
+                          if total == 0 else
+                          "Excluded automatically: fewer than 25% of tagged images are marked text_extracted=True.")
+            else:
+                reason = "Included automatically: meets the caption-coverage rule."
+            items.append({"id": tid, "name": name, "choice": choice, "enabled": enabled,
+                          "evaluated": cov is not None, "image_count": total,
+                          "extracted_count": extracted, "low_coverage": bool(low), "reason": reason})
+        items.sort(key=lambda item: item["name"].casefold())
+        return {"ready": ready, "items": items, "total": len(items)}
+    finally:
+        db.close()
 
 
 def _cached_translation(db, caption, target, model):
@@ -1872,24 +1935,19 @@ def evaluate_captions(stash, cfg, plugin_dir, preview=False, limit=None):
         stage_totals["corpus_scan"] = time.perf_counter() - stage
 
         # Coverage is based on the explicit extraction marker, not merely a
-        # nonblank caption. Tags below the fixed threshold stay in an internal
-        # table and are absent from the editable allowlist.
+        # nonblank caption. Automatic status is stored separately from choices.
         image_counts, extracted_counts = Counter(), Counter()
         for record in records:
             for tid in record["tags"]:
                 image_counts[tid] += 1
                 if record["text_extracted"]:
                     extracted_counts[tid] += 1
-        coverage, low_coverage_ids, allowed_ids = _coverage_whitelist(
-            db, names, image_counts, extracted_counts,
-            cfg.get("text_semantics_tag_whitelist", []), cfg.get("legacy_text_semantics_tag_blacklist", []))
-        next_whitelist = {names[tid]["name"] for tid in allowed_ids}
-        names = {tid: tag for tid, tag in names.items() if tid in allowed_ids and tid not in excluded}
-        excluded.update(set(coverage) - set(names))
+        coverage, low_coverage_ids = _coverage_snapshot(names, image_counts, extracted_counts)
+        names = {tid: tag for tid, tag in names.items() if tid not in excluded}
         for record in records:
             record["excluded"].update(excluded)
-        _log("info", "Text semantics caption coverage: %d tag(s) have over 20 images and under 25%% marked text_extracted=True; %d tag(s) are on the semantic whitelist." %
-             (len(low_coverage_ids), len(next_whitelist)))
+        _log("info", "Text semantics caption coverage: %d tag(s) automatically excluded for under 25%% marked text_extracted=True; %d tag(s) have a saved user choice." %
+             (len(low_coverage_ids), db.execute("SELECT COUNT(*) FROM semantic_tag_overrides").fetchone()[0]))
         base_key, model_digest = _evaluation_model_identity(cfg, names, excluded)
 
         minimum = int(cfg.get("sound_alike_min_caption_chars", 140))
@@ -2011,8 +2069,9 @@ def evaluate_captions(stash, cfg, plugin_dir, preview=False, limit=None):
             db.executemany("INSERT INTO semantic_tag_coverage(tag_id,name,item_count,extracted_count,low_coverage) VALUES(?,?,?,?,?)",
                            [(tid, name, count, extracted, low)
                             for tid, (name, count, extracted, low) in coverage.items()])
+            db.execute("DELETE FROM semantic_tag_overrides WHERE tag_id NOT IN (SELECT tag_id FROM semantic_tag_coverage)")
+            db.execute("UPDATE semantic_tag_overrides SET name=(SELECT name FROM semantic_tag_coverage WHERE tag_id=semantic_tag_overrides.tag_id)")
             db.commit()
-            _save_semantic_whitelist(stash, plugin_dir, next_whitelist)
         stage_totals["scoring"] = time.perf_counter() - stage
         _STAGE_TIMINGS.value = dict(stage_totals)
         elapsed = time.monotonic() - started
@@ -2044,6 +2103,8 @@ def review_snapshot(plugin_dir):
         if not row:
             return None
         saved = json.loads(row[0] or "{}")
+        if saved.get("tag_state_version") != 1:
+            return None
         names = {str(tid): str((tag or {}).get("name") or "")
                  for tid, tag in (saved.get("names") or {}).items() if (tag or {}).get("name")}
         if not names:
