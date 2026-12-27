@@ -4,6 +4,15 @@ Newest first. Versions are what Stash shows under Settings → Plugins. The add-
 (`btt_core.py`) with [Better Organizing Tools](../BetterTaggingTools), so some versions only bring
 that plugin's changes.
 
+## 1.13.3 (2026-12-27)
+
+- **Text Semantics' scoring choice is settled:** assigned tags teach positive examples, and only explicit
+  Review No decisions teach negative examples. The explicit-No penalty stays gradually weighted until a tag
+  has enough examples. Unassigned tags remain unlabeled and are shown as possible additions.
+- Shared core cleanup and synchronization with Better Organizing Tools 2.7.2. Caption matching and its
+  existing embedding cache keep their current behavior; the text input layer now records source identity so
+  a later transcript feature can reuse the matching engine without adding transcription or scene controls now.
+
 ## 1.13.2 (2026-12-23)
 
 - **Fixed:** moving the scan records into the add-on's database stopped with "UnicodeEncodeError ... surrogates

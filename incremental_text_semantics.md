@@ -26,3 +26,9 @@ After each semantic Review decision, update the affected tag’s model and refre
 
 - Build on the current mean-centered matcher. When tag aliases change, rebuild profiles from raw cached vectors; when the active embedding identity differs, do not mix feedback vectors across models.
 - Ordinary tagged captions remain positive examples. Explicit Yes is not double-counted; explicit No is the only negative training signal.
+
+## Future text sources (Phase 2)
+
+- The current matcher accepts an internal `TextDocument` with a source, stable source ID, normalized text, and cache identity. Image captions continue to use their existing `caption_raw` kind and image ID so saved vectors remain reusable.
+- A scene transcript should be one document keyed to its scene ID. Do not split it into timestamped segments in the first audio phase. Transcription and scene-facing controls are outside the current implementation.
+- Keep source identity in embedding and feedback records when transcript support is added. Do not combine transcript examples with caption prototypes until that choice is evaluated; reuse of the scoring engine does not require shared prototypes.

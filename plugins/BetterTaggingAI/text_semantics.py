@@ -20,7 +20,7 @@ import sys
 import time
 import threading
 import unicodedata
-from collections import Counter
+from collections import Counter, namedtuple
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -30,6 +30,39 @@ _TAG_MEMORY = {}
 _SCORER_REVISION = 3
 _EMBED_PREFIX = "task: classification | query: "
 _EMBED_PREFIX_VERSION = "classification-query-v2-mean-pc1"
+
+
+class TextDocument(namedtuple("TextDocumentBase", "source source_id text cache_kind cache_key")):
+    """One source-aware text input for embedding and later semantic scoring.
+
+    ``image_caption`` deliberately keeps its historic cache key (the image ID)
+    and cache kind so existing caption vectors remain reusable. Other sources
+    use a namespaced key. A transcript is one document for its scene; timestamp
+    segments are not represented here.
+    """
+    __slots__ = ()
+
+
+def _text_document(source, source_id, text):
+    """Build a validated text input without coupling matching to extraction."""
+    source = str(source or "").strip().lower()
+    source_id = str(source_id or "").strip()
+    if not source or not source_id:
+        raise ValueError("A text document needs a source and source ID.")
+    normalized = _text(text)
+    if source == "image_caption":
+        return TextDocument(source, source_id, normalized, "caption_raw", source_id)
+    return TextDocument(source, source_id, normalized, source, source + ":" + source_id)
+
+
+def _embedding_entry(entry, default_kind=None):
+    """Return source cache kind, stable key, and text for a document or pair."""
+    if isinstance(entry, TextDocument):
+        return entry.cache_kind, entry.cache_key, entry.text
+    if default_kind is None:
+        raise ValueError("Embedding pairs need an explicit cache kind.")
+    item_key, text = entry
+    return default_kind, item_key, text
 
 
 @contextlib.contextmanager
@@ -1032,7 +1065,8 @@ def _transform_caption_vectors(caption_vectors, transform):
 def _save_transformed_caption_cache(db, raw_vectors, entries, model, digest, dim, transform):
     transformed = _transform_caption_vectors(raw_vectors, transform)
     rows = []
-    for iid, text in entries:
+    for entry in entries:
+        _kind, iid, text = _embedding_entry(entry, "caption")
         vectors = transformed.get(str(iid)) or []
         if vectors:
             rows.append(("caption", str(iid), hashlib.sha256(text.encode("utf-8")).hexdigest(),
@@ -1121,22 +1155,23 @@ def _ensure_vector_cache(db, url, kind, entries, model, digest, dim):
     """Load matching cached vectors and embed only missing or changed texts."""
     vectors = {}
     pending = []
-    for item_key, text in entries:
+    for entry in entries:
+        item_kind, item_key, text = _embedding_entry(entry, kind)
         text_hash = hashlib.sha256(text.encode("utf-8")).hexdigest()
         row = db.execute("SELECT text_hash,model_name,model_digest,dim,prefix_version,vec FROM text_embeddings WHERE kind=? AND item_key=?",
-                         (kind, item_key)).fetchone()
+                         (item_kind, item_key)).fetchone()
         if row and row[0] == text_hash and row[1] == model and row[2] == digest and row[3] == dim and row[4] == _EMBED_PREFIX_VERSION:
             decoded = _decode_vectors(row[5], dim)
             if decoded:
                 vectors[item_key] = decoded
                 continue
-        pending.append((item_key, text, text_hash))
+        pending.append((item_kind, item_key, text, text_hash))
     if not pending:
         db.commit()
         return vectors, 0
 
     chunks = []
-    for item_key, text, _text_hash in pending:
+    for _item_kind, item_key, text, _text_hash in pending:
         parts = _text_chunks(text)
         for part in parts or [text]:
             chunks.append((item_key, part))
@@ -1147,12 +1182,12 @@ def _ensure_vector_cache(db, url, kind, entries, model, digest, dim):
             raise RuntimeError("Ollama returned a zero, non-finite, or inconsistent embedding vector")
         grouped.setdefault(item_key, []).append(vector)
     for at in range(0, len(pending), 32):
-        for item_key, text, text_hash in pending[at:at + 32]:
+        for item_kind, item_key, text, text_hash in pending[at:at + 32]:
             value = grouped.get(item_key)
             if not value:
                 raise RuntimeError("Ollama returned no vector for an embedding input")
             db.execute("INSERT OR REPLACE INTO text_embeddings(kind,item_key,text_hash,model_name,model_digest,dim,prefix_version,vec) VALUES(?,?,?,?,?,?,?,?)",
-                       (kind, item_key, text_hash, model, digest, dim, _EMBED_PREFIX_VERSION, _encode_vectors(value)))
+                       (item_kind, item_key, text_hash, model, digest, dim, _EMBED_PREFIX_VERSION, _encode_vectors(value)))
             vectors[item_key] = value
         db.commit()
     return vectors, len(pending)
@@ -1879,9 +1914,10 @@ def evaluate_captions(stash, cfg, plugin_dir, preview=False, limit=None):
         base_key, model_digest = _evaluation_model_identity(cfg, names, excluded, ancestors)
 
         minimum = int(cfg.get("sound_alike_min_caption_chars", 140))
-        caption_entries = [(r["id"], r["caption"]) for r in records if _eligible_caption(r["caption"], minimum)]
+        caption_entries = [_text_document("image_caption", r["id"], r["caption"])
+                           for r in records if _eligible_caption(r["caption"], minimum)]
         stage = time.perf_counter()
-        raw_caption_vectors, caption_new = _ensure_vector_cache(db, cfg["ai"]["url"], "caption_raw", caption_entries, model, model_digest, dim)
+        raw_caption_vectors, caption_new = _ensure_vector_cache(db, cfg["ai"]["url"], None, caption_entries, model, model_digest, dim)
         stage_totals["caption_embedding"] = time.perf_counter() - stage
         _log("info", "Text semantics caption embedding cache: %d caption(s) embedded, %d caption cache hit(s)." %
              (caption_new, len(caption_entries) - caption_new))
