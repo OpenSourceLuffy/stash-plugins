@@ -57,13 +57,15 @@ def main():
     plugin_dir = conn.get("PluginDir") or os.path.dirname(os.path.abspath(__file__))
     c.PLUGIN_ID = c.AI_ID
     c._plugin_dir = c.base_dir(plugin_dir)  # titles made from file names: Better Organizing Tools' record
-    carry_over(plugin_dir)
     mode = args.get("mode")
+    read_only_preview = mode in ("text_semantics_preview", "text_semantics_preview_caption_translation")
+    if not read_only_preview:
+        carry_over(plugin_dir)
     # keep the night runner going when a night option is on (e.g. "Body tags
     # every night" was just turned on, or Stash restarted)
     try:
-        cfg = c.settings(stash, plugin_dir)
-        if c.night_wanted(cfg):
+        cfg = c.settings(stash, None if read_only_preview else plugin_dir)
+        if not read_only_preview and c.night_wanted(cfg):
             c.ensure_night_runner(stash, plugin_dir, cfg)
     except Exception:
         pass
@@ -88,6 +90,9 @@ def main():
         elif mode == "text_semantics_preview":
             import text_semantics as ts
             ts.evaluate_captions(stash, cfg, plugin_dir, preview=True, limit=10)
+        elif mode == "text_semantics_preview_caption_translation":
+            import text_semantics as ts
+            ts.preview_caption_translations(stash, cfg, plugin_dir, limit=10)
         elif mode == "text_semantics_feedback":
             import text_semantics as ts
             decisions = args.get("decisions")

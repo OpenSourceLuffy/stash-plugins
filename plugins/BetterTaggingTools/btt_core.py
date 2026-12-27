@@ -578,14 +578,14 @@ def settings(stash, plugin_dir=None):
     }
 
 
-def tag_lookup(stash, cfg, plugin_dir):
+def tag_lookup(stash, cfg, plugin_dir, *, read_only=False):
     """Tag names by id, and the ids of the tags to ignore."""
     tags = stash.call("{ findTags(filter: {per_page: -1}) { tags { id name } } }")["findTags"]["tags"]
     names = {t["id"]: t["name"] for t in tags}
     excluded = {t["id"] for t in tags if t["name"].lower() in cfg["exclude"]}
     # Gallery-name tags this plugin made would otherwise become everyone's
     # "top tags" (a 200-photo gallery = 200 uses), so they never count
-    excluded |= gallery_only_tag_ids(stash, plugin_dir)
+    excluded |= gallery_only_tag_ids(stash, plugin_dir, persist=not read_only)
     missing = set(cfg["exclude"]) - {names[i].lower() for i in excluded}
     if missing:
         log("warning", f"Tags to ignore not found: {', '.join(sorted(missing))}")
@@ -1309,7 +1309,7 @@ GALLERY_ONLY_SHARE = 0.95  # a gallery-named tag this much on its gallery's phot
 _GALLERY_ONLY = None
 
 
-def gallery_only_tag_ids(stash, plugin_dir):
+def gallery_only_tag_ids(stash, plugin_dir, *, persist=True):
     """Tags that are just a gallery's name: named after a gallery (its title,
     zip or folder - whoever made the tag) and (almost) only on that
     gallery's photos, like a comic's title. Category folders ("BDSM",
@@ -1349,11 +1349,12 @@ def gallery_only_tag_ids(stash, plugin_dir):
         log("debug", f"gallery-name tags: {e}")
         ids = set(gallery_name_tag_ids(plugin_dir))
     _GALLERY_ONLY = ids
-    with contextlib.suppress(Exception):
-        tmp = f"{path}.{os.getpid()}.tmp"  # (two requests at once mustn't share it)
-        with open(tmp, "w") as f:
-            json.dump({"at": time.time(), "ids": sorted(ids, key=int)}, f)
-        _replace(tmp, path)
+    if persist:
+        with contextlib.suppress(Exception):
+            tmp = f"{path}.{os.getpid()}.tmp"  # (two requests at once mustn't share it)
+            with open(tmp, "w") as f:
+                json.dump({"at": time.time(), "ids": sorted(ids, key=int)}, f)
+            _replace(tmp, path)
     return ids
 
 

@@ -4,6 +4,13 @@ Newest first. Versions are what Stash shows under Settings → Plugins. The add-
 (`btt_core.py`) with [Better Organizing Tools](../BetterTaggingTools), so some versions only bring
 that plugin's changes.
 
+## 1.13.5 (2026-12-27)
+
+- Caption matching previews no longer write embeddings, database state, cache files, settings cache, or Stash metadata; previews only report results to task logs.
+- Added a caption translation preview that requires 10 captions with a detected language different from the target.
+- Standardized translation targets and prompts on two-letter ISO 639-1 codes.
+- Shared core changes synchronized with Better Organizing Tools 2.7.3.
+
 ## 1.13.4 (2026-12-27)
 
 - **Healthy tags:** Text Semantics now follows the look-alike findings and comes before the nightly jobs section.
