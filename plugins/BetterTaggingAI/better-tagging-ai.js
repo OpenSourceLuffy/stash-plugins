@@ -6465,9 +6465,7 @@ const plainClick = (e) => {
         h("div", { className: "bta-setup-title" }, "Text Semantics for your library"),
         h("div", { className: "bta-setup-detail" }, data.message || "Refresh the caption matching results to check your setup."),
         h("div", { className: "bta-setup-do" },
-          h(HealthAction, { a: { kind: "task", task: "Text Semantics: extract text from images", label: "Read image text" } }),
-          h(HealthAction, { a: { kind: "task", task: "Text Semantics: evaluate image captions for tags", label: "Refresh suggestions" } }),
-          h("button", { type: "button", className: "btn btn-secondary btn-sm", onClick: () => goTo("/settings") }, "Text Semantics settings"))));
+          h(HealthAction, { a: { kind: "task", task: "Text Semantics: evaluate image captions for tags", label: "Evaluate captions" } }))));
 
     const hasBenchmark = experiment.macro_auc_positive_only != null && experiment.macro_auc_with_no_penalty != null;
     const aucChange = Number(experiment.macro_auc_change_from_no_penalty || 0);
@@ -6475,6 +6473,50 @@ const plainClick = (e) => {
     const benchmark = hasBenchmark
       ? `On ${fmt(experiment.tags_with_positive_and_no_holdout)} Captions tags with both held-out Yes and No examples, the chosen model raised ranking from ${percent(experiment.macro_auc_positive_only)} to ${percent(experiment.macro_auc_with_no_penalty)} (macro AUC${aucChange >= 0 ? ", up " : ", down "}${(Math.abs(aucChange) * 100).toFixed(1)} points). The check used ${fmt(experiment.auc_positive_tag_examples)} assigned examples and ${fmt(experiment.auc_no_tag_examples)} explicit No answers. More feedback will let it check more tags.`
       : experiment.message || "There are not enough tags with both held-out assigned examples and explicit No answers to compare the scoring yet.";
+    const recommendations = [];
+    if (c.automatically_low_coverage_tags > 0) recommendations.push({
+      key: "coverage", title: "Check tags left out for caption coverage",
+      detail: `${fmt(c.automatically_low_coverage_tags)} tags are currently excluded because too few of their items have extracted captions. In the tag eligibility list, include only tags whose captioned examples are useful; extracting text from more matching images can also make a tag eligible automatically.`,
+      action: { kind: "eligibility" },
+      extraAction: { kind: "task", task: "Text Semantics: extract text from images", label: "Extract image text" },
+    });
+    if (c.missing_cached_embeddings > 0) recommendations.push({
+      key: "vectors", title: "Update captions that have no current match vector",
+      detail: `${fmt(c.missing_cached_embeddings)} eligible captions are missing current vectors, so they cannot contribute to matching until the caption evaluation is run again.`,
+      action: { kind: "task", task: "Text Semantics: evaluate image captions for tags", label: "Evaluate captions" },
+    });
+    const weakTests = (experiment.per_tag || []).filter((row) =>
+      Number(row.heldout_positives) >= 10 && Number(row.heldout_no_examples) >= 10
+      && row.with_no_penalty_auc != null && Number(row.with_no_penalty_auc) < 0.6)
+      .sort((a, b) => Number(a.with_no_penalty_auc) - Number(b.with_no_penalty_auc));
+    weakTests.slice(0, 4).forEach((row) => recommendations.push({
+      key: `auc-${row.tag_id}`, title: `Check suggestions for ${row.name}`,
+      detail: `In this held-out check, ${row.name} ranked assigned examples above explicit No examples in ${percent(row.with_no_penalty_auc)} of pairs (${fmt(row.heldout_positives)} Yes and ${fmt(row.heldout_no_examples)} No examples). Review this tag's suggestions and answer Yes or No where you can; the score is a ranking check, not an estimate of overall accuracy.`,
+      action: { kind: "link", href: `/review?mode=tags_semantics&tag=${encodeURIComponent(row.tag_id)}`, label: `Review ${row.name}` },
+    }));
+    const medium = Number(settings.medium_threshold);
+    const coTagGroups = new Map();
+    (experiment.possible_co_tag_cases || []).forEach((row) => {
+      (row.possible_additional_tags || []).forEach((candidate) => {
+        if (!Number.isFinite(medium) || Number(candidate.score) < medium) return;
+        const group = coTagGroups.get(String(candidate.id)) || { id: candidate.id, name: candidate.name, rows: [] };
+        group.rows.push({ ...row, candidate });
+        coTagGroups.set(String(candidate.id), group);
+      });
+    });
+    [...coTagGroups.values()].filter((group) => group.rows.length >= 2)
+      .sort((a, b) => b.rows.length - a.rows.length || a.name.localeCompare(b.name)).slice(0, 3)
+      .forEach((group) => {
+        const examples = group.rows.slice().sort((a, b) => Number(b.candidate.score) - Number(a.candidate.score)).slice(0, 3);
+        recommendations.push({
+          key: `cotag-${group.id}`, title: `Check possible ${group.name} additions`,
+          detail: h(React.Fragment, null,
+            h("span", null, `${group.name} scored at or above Medium in ${fmt(group.rows.length)} sampled images. These tags were unassigned, so this is a review lead, not a known error. Check whether the tag fits before adding it.`),
+            h("div", { className: "bta-semantic-example-links" }, examples.map((row) => h("a", {
+              key: row.image_id, href: `/images/${encodeURIComponent(row.image_id)}`, target: "_blank", rel: "noopener",
+            }, `Open ${row.assigned_tags.map((tag) => tag.name).join(", ") || "image"} · ${row.image_id} (${row.candidate.score})`)))),
+        });
+      });
     return h("section", { className: "bta-setup-check bta-semantic-health" },
       h("div", { style: { minWidth: 0, flex: 1 } },
         h("div", { className: "bta-setup-title" }, "Text Semantics for your library"),
@@ -6490,17 +6532,19 @@ const plainClick = (e) => {
           h("div", null, h("strong", null, `${fmt(c.eligible_captions)} / ${fmt(c.items_with_caption)}`), h("small", null, `extracted captions meet the ${fmt(settings.minimum_caption_characters)} character matching minimum (${captionShare}%)`)),
           h("div", null, h("strong", null, `${fmt(p.tags_with_usable_prototypes)} / ${fmt(p.tags_with_positive_examples)}`), h("small", null, `tag profiles have at least ${fmt(p.minimum_examples_for_similar_tags)} positive examples`)),
           h("div", null, h("strong", null, `${fmt(feedback.yes || 0)} Yes · ${fmt(feedback.no || 0)} No`), h("small", null, "saved answers currently teaching the matcher"))),
-        c.automatically_low_coverage_tags > 0 && h("p", { className: "bta-setup-detail" }, `${fmt(c.automatically_low_coverage_tags)} tags are automatically left out because too few of their items have extracted captions. Extract text for more of those images, or include a tag yourself under Choose eligible tags.`),
-        c.missing_cached_embeddings > 0 && h("p", { className: "bta-setup-detail" }, `${fmt(c.missing_cached_embeddings)} eligible captions need current vectors. Refresh suggestions to update them.`),
         h("h4", null, "Ways to improve your results"),
-        h("p", { className: "bta-setup-detail" }, "Add accurate tagged examples and answer suggestions in Review: keep correct matches with Yes and reject wrong ones with No. More good examples make a tag profile more representative. Tags you have not answered remain unknown; they are not treated as mistakes."),
-        h("div", { className: "bta-setup-do bta-semantic-actions" },
-          h(HealthAction, { a: { kind: "link", href: "/review?mode=tags_semantics", label: "Review caption tag suggestions" } }),
-          h("button", { type: "button", className: "btn btn-secondary btn-sm", onClick: openSemanticTagManager }, "Choose eligible tags"),
-          h(HealthAction, { a: { kind: "task", task: "Text Semantics: extract text from images", label: "Extract image text" } }),
-          h(HealthAction, { a: { kind: "task", task: "Text Semantics: evaluate image captions for tags", label: "Refresh suggestions" } }),
-          h("button", { type: "button", className: "btn btn-secondary btn-sm", onClick: () => goTo("/settings") }, "Adjust matching settings")),
-        h("p", { className: "bta-setup-detail" }, "Want more suggestions? Lower the Medium threshold. Want fewer? Raise it. If your captions are often short, you can lower the minimum length, though short text may be less informative. For captions in several languages, you can enable translation if your Ollama model is set up. Choose whether child-tag examples should also teach parent tags. Refresh suggestions after changing your data or settings."),
+        h("p", { className: "bta-setup-detail" }, "These suggestions use the latest saved evaluation. A tag is flagged for weak ranking only with at least 10 held-out Yes and 10 No examples and an AUC below 0.60. Possible co-tags meet your current Medium threshold; unassigned tags are not treated as wrong."),
+        recommendations.length ? h("div", { className: "bta-semantic-improvements" }, recommendations.map((step) =>
+          h("div", { key: step.key, className: "bta-setup-check bta-semantic-improvement" },
+            h("div", { style: { minWidth: 0, flex: 1 } },
+              h("div", { className: "bta-setup-title" }, step.title),
+              h("div", { className: "bta-setup-detail" }, step.detail)),
+            step.action?.kind === "eligibility"
+              ? h("div", { className: "bta-setup-do" },
+                h("button", { type: "button", className: "btn btn-secondary btn-sm", onClick: openSemanticTagManager }, "Review tag eligibility"),
+                h(HealthAction, { a: step.extraAction }))
+              : step.action && h(HealthAction, { a: step.action }))))
+          : h("p", { className: "bta-setup-detail" }, "This check found no specific follow-up from caption coverage, the held-out tag ranking, or sampled possible co-tags."),
         h("details", { className: "bta-setup-faq bta-hjobs" }, h("summary", null, "Technical report"),
           h(SemanticTechnicalReport, { data }))));
   }
@@ -6563,7 +6607,6 @@ const plainClick = (e) => {
         h("small", null, `${fmt(n.tagged)} of ${fmt(n.scenes + n.images)} items tagged · ${fmt(n.learn_items)} teach the look-alikes · `
           + `${fmt(n.used_tags)} tags in use · the AI model picks from ${fmt(n.vocab)}` + (n.skipped ? ` · ${fmt(n.skipped)} skipped` : ""))),
       res.state === "done" && h("div", null,
-        h(SemanticTagHealth, { data: res.semantic_diagnostics }),
         h("h3", null, "Worth a look"),
         res.issues.filter((i) => i.id !== "jobs").map((i) => h("div", { key: i.id, className: "bta-setup-check " + (i.level === "warn" ? "warn" : i.level === "ok" ? "ok" : "") },
           h("span", { className: "bta-setup-icon" }, STATUS[i.level === "ok" ? "ok" : i.level === "warn" ? "warn" : "info"][0]),
@@ -6580,6 +6623,7 @@ const plainClick = (e) => {
               i.separate  // (each step its own button: "stricter" / "looser" / "learn again")
                 ? i.actions.map((a) => h(FixOne, { key: a.label, fixes: [a] }))
                 : h(FixOne, { fixes: i.actions.filter((a) => a.kind !== "pick-setting" && a.kind !== "teachers") }))))),
+        h(SemanticTagHealth, { data: res.semantic_diagnostics }),
         (() => {
           const nj = (res.issues.find((i) => i.id === "jobs") || {}).jobs || [];
           const warn = nj.filter((j) => j.level === "warn").length;

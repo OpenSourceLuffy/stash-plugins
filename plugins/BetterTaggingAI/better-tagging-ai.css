@@ -1836,7 +1836,14 @@ body.mui-light .bta-batch-foot { background: linear-gradient(to bottom, transpar
   background: rgba(128, 128, 128, 0.08); font-variant-numeric: tabular-nums; }
 .bta-semantic-stats strong { font-size: 1.02rem; }
 .bta-semantic-stats small { opacity: 0.75; line-height: 1.3; }
-.bta-semantic-actions { margin: 10px 0; }
+.bta-semantic-improvements { display: flex; flex-direction: column; gap: 6px; margin: 10px 0; }
+.bta-semantic-improvement { align-items: center; margin: 0; }
+.bta-semantic-improvement > :last-child { flex: none; }
+.bta-semantic-example-links { display: flex; flex-wrap: wrap; gap: 4px 12px; margin-top: 5px; }
+.bta-semantic-example-links a { white-space: nowrap; }
+@media (max-width: 576px) {
+  .bta-semantic-improvement { align-items: flex-start; flex-direction: column; }
+}
 .bta-setup-fix { margin-top: 4px; font-size: 0.85rem; overflow-wrap: anywhere; }
 .bta-setup-fix::before { content: "How to fix: "; font-weight: 700; }
 .bta-setup-log { font-size: 0.8rem; padding: 6px 0; border-bottom: 1px solid rgba(128, 128, 128, 0.15); overflow-wrap: anywhere; }

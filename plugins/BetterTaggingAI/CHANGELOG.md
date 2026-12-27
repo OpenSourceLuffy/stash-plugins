@@ -4,6 +4,12 @@ Newest first. Versions are what Stash shows under Settings → Plugins. The add-
 (`btt_core.py`) with [Better Organizing Tools](../BetterTaggingTools), so some versions only bring
 that plugin's changes.
 
+## 1.13.4 (2026-12-27)
+
+- **Healthy tags:** Text Semantics now follows the look-alike findings and comes before the nightly jobs section.
+  Recommendations now come from measured caption coverage, held-out tag ranking, and sampled possible co-tags;
+  tag and image links take you to the examples to review.
+
 ## 1.13.3 (2026-12-27)
 
 - **Text Semantics' scoring choice is settled:** assigned tags teach positive examples, and only explicit
