@@ -1193,7 +1193,7 @@ def _mean_center_embeddings(tag_vectors, records, return_center=False):
 
 
 def _score_record(record, prototypes, excluded_ids, cfg, include_below_threshold=False, include_all=False):
-    minimum = int(cfg.get("sound_alike_min_caption_chars", 30))
+    minimum = int(cfg.get("sound_alike_min_caption_chars", 140))
     text = record.get("caption") or ""
     vectors = record.get("vectors") or []
     if not record.get("eligible", _eligible_caption(text, minimum)) or not vectors:
@@ -1243,7 +1243,7 @@ def _evaluation_model_identity(cfg, names, excluded):
     identity = {"embedding": model, "prefix": _EMBED_PREFIX_VERSION, "vocabulary": vocabulary,
         "excluded": sorted(str(t) for t in excluded), "matcher_version": _MATCHER_VERSION,
         "w_max": float(cfg.get("sound_alike_w_max", 0.35)), "k": float(cfg.get("sound_alike_shrinkage_k", 5.0)),
-        "min_chars": int(cfg.get("sound_alike_min_caption_chars", 30)),
+        "min_chars": int(cfg.get("sound_alike_min_caption_chars", 140)),
         "medium": float(cfg.get("sound_alike_medium_threshold", 0.35)),
         "high": float(cfg.get("sound_alike_high_threshold", 0.45)),
         "cap": int(cfg.get("max_suggestions_per_image", 3)),
@@ -1285,7 +1285,7 @@ def _rerank_cached_corpus(db, saved, names, center, dim, model_name, model_diges
                           progress_cb=None):
     """Rebuild all per-tag cached scores from local vectors; never embeds."""
     cfg = dict(saved.get("cfg") or {})
-    minimum = int(cfg.get("sound_alike_min_caption_chars", 30))
+    minimum = int(cfg.get("sound_alike_min_caption_chars", 140))
     aliases = {}
     for tid, tag in names.items():
         for alias in [tag.get("name", "")] + list(tag.get("aliases") or []):
@@ -1390,7 +1390,7 @@ def _update_tag_scores(db, tid, saved, names, center, dim, model_name, model_dig
         vectors = _decode_vectors(cache[5], dim)
         if center is not None:
             vectors = [value for vector in vectors if (value := _center_vector(vector, center)) is not None]
-        record = {"id": iid, "caption": ("x" * int(cfg.get("sound_alike_min_caption_chars", 30))) if eligible else "",
+        record = {"id": iid, "caption": ("x" * int(cfg.get("sound_alike_min_caption_chars", 140))) if eligible else "",
                   "eligible": bool(eligible), "caption_lang": lang or "", "caption_translated": bool(translated),
                   "title": title or "", "tags": set(str(x) for x in json.loads(tags_json or "[]")),
                   "excluded": set(str(x) for x in json.loads(excluded_json or "[]")), "vectors": vectors}
@@ -1569,7 +1569,7 @@ def refresh_live_corpus(stash, cfg, plugin_dir, have, globally_excluded, live_up
             return {"updated": False, "needs_evaluation": True,
                     "note": "Text Semantics translation settings changed. Run Text Semantics evaluation to refresh recommendations."}
 
-        minimum = int(live_cfg.get("sound_alike_min_caption_chars", 30))
+        minimum = int(live_cfg.get("sound_alike_min_caption_chars", 140))
         _hydrate_caption_stats(db, stash, live_cfg, minimum)
 
         # Tag edits can happen while the plugin process is still running, so
@@ -1742,7 +1742,7 @@ def _semantic_options(stash, cfg, plugin_dir, core):
             return default
     out["sound_alike_w_max"] = number("sound_alike_w_max", 0.35, 0.0, 1.0)
     out["sound_alike_shrinkage_k"] = number("sound_alike_shrinkage_k", 5.0, 0.01, 1000000.0)
-    out["sound_alike_min_caption_chars"] = integer("sound_alike_min_caption_chars", 30)
+    out["sound_alike_min_caption_chars"] = integer("sound_alike_min_caption_chars", 140)
     out["sound_alike_medium_threshold"] = number("sound_alike_medium_threshold", 0.35, 0.0, 1.0)
     out["sound_alike_high_threshold"] = max(out["sound_alike_medium_threshold"],
         number("sound_alike_high_threshold", 0.45, 0.0, 1.0))
@@ -1892,7 +1892,7 @@ def evaluate_captions(stash, cfg, plugin_dir, preview=False, limit=None):
              (len(low_coverage_ids), len(next_whitelist)))
         base_key, model_digest = _evaluation_model_identity(cfg, names, excluded)
 
-        minimum = int(cfg.get("sound_alike_min_caption_chars", 30))
+        minimum = int(cfg.get("sound_alike_min_caption_chars", 140))
         caption_entries = [(r["id"], r["caption"]) for r in records if _eligible_caption(r["caption"], minimum)]
         alias_entries = {}
         for tid, tag in names.items():

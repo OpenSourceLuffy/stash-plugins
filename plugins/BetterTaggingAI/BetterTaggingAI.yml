@@ -350,7 +350,7 @@ settings:
     type: STRING
   sound_alike_min_caption_chars:
     displayName: "Text Semantics: minimum caption length for tag matching"
-    description: "Minimum non-whitespace characters used for matching and prototype examples. Default 30."
+    description: "Minimum non-whitespace characters used for matching and prototype examples. Default 140."
     type: NUMBER
   sound_alike_medium_threshold:
     displayName: "Text Semantics: Medium cosine threshold"
