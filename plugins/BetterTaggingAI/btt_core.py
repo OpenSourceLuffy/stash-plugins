@@ -17318,9 +17318,9 @@ def run_tag_groups(stash, plugin_dir, limit=30, skip=(), fresh=False, semantic_o
         items = {}
         wanted = sorted({key for _source, keys in found for key in keys})
         for kind, query, field, fields in (
-                ("image", "findImages", "images", "title tags { id name } galleries { id } "
+                ("image", "findImages", "images", "id title tags { id name } galleries { id } "
                  "visual_files { ... on BaseFile { path } } paths { thumbnail }"),
-                ("scene", "findScenes", "scenes", "title tags { id name } galleries { id } files { path } paths { screenshot }")):
+                ("scene", "findScenes", "scenes", "id title tags { id name } galleries { id } files { path } paths { screenshot }")):
             ids = [key.split(":", 1)[1] for key in wanted if key.startswith(kind + ":")]
             for start in range(0, len(ids), 200):
                 for item in find_by_ids(stash, query, field, ids[start:start + 200], fields):
