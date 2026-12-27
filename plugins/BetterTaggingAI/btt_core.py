@@ -14030,24 +14030,139 @@ def run_semantic_tag_blacklist(stash, plugin_dir, tag_name, tag_id=None, undo=Fa
     return {"name": name, "was_whitelisted": present}
 
 
-def run_semantic_review(stash, plugin_dir, tag=None, limit=40, skip=(), order=None):
+SEMANTIC_REFRESH_INTERVAL = 60
+
+
+def _semantic_refresh_path(plugin_dir):
+    return os.path.join(plugin_dir, "semantic_refresh_job.json")
+
+
+def _semantic_refresh_state(plugin_dir):
+    path = _semantic_refresh_path(plugin_dir)
+    try:
+        with open(path, encoding="utf-8") as f:
+            state = json.load(f)
+        if isinstance(state, dict):
+            return state
+    except (OSError, ValueError):
+        pass
+    return {}
+
+
+def request_semantic_refresh(stash, plugin_dir, force=False):
+    """Queue one background Stash-to-cache refresh, coalescing repeated requests."""
+    path = _semantic_refresh_path(plugin_dir)
+    now = time.time()
+    should_start = False
+    with locked_json(path) as state:
+        pid = int(state.get("pid") or 0)
+        running = (pid > 0 and pid_running(pid, "--semantic-refresh")) or (
+            pid < 0 and now - float(state.get("started") or 0) < 60)
+        if running:
+            if force:
+                state["pending"] = True
+            return {"running": True, "last_batch": float(state.get("last_batch") or 0),
+                    "started": float(state.get("started") or 0), "error": state.get("error")}
+        last_batch = float(state.get("last_batch") or 0)
+        if not last_batch and not force:
+            # Existing evaluations predate this queue. Start their 60-second
+            # interval now instead of doing a redundant refresh on first view.
+            state["last_batch"] = now
+            return {"running": False, "last_batch": now, "started": 0}
+        if not force and now - last_batch < SEMANTIC_REFRESH_INTERVAL:
+            return {"running": False, "last_batch": last_batch,
+                    "started": float(state.get("started") or 0), "error": state.get("error")}
+        state.update(conn=stash.conn, started=now, last_batch=now, pid=-1,
+                     pending=False, error=None, finished=0)
+        should_start = True
+    if should_start:
+        try:
+            proc = _spawn_self(plugin_dir, "--semantic-refresh")
+        except Exception as exc:
+            with locked_json(path) as state:
+                state.update(pid=0, error=str(exc), finished=time.time())
+            raise
+        with locked_json(path) as state:
+            if state.get("pid") == -1:
+                state["pid"] = proc.pid
+    state = _semantic_refresh_state(plugin_dir)
+    return {"running": True, "last_batch": float(state.get("last_batch") or now),
+            "started": float(state.get("started") or now), "error": state.get("error")}
+
+
+def _mark_semantic_refresh_complete(plugin_dir):
+    with locked_json(_semantic_refresh_path(plugin_dir)) as state:
+        state.update(last_batch=time.time(), pid=0, pending=False, error=None, finished=time.time())
+
+
+def semantic_refresh_job_main(plugin_dir):
+    """Background: refresh Stash tags and apply changed semantic data to the local cache."""
+    path = _semantic_refresh_path(plugin_dir)
+    with locked_json(path) as state:
+        state["pid"] = os.getpid()
+        conn = state.get("conn") or {}
+    stash = Stash(conn)
+    import text_semantics
+
+    while True:
+        try:
+            cfg = settings(stash, plugin_dir)
+            live, excluded = tag_lookup(stash, cfg, plugin_dir)
+            have, live_updated_at, live_titles = text_semantics.live_image_tags(stash, plugin_dir)
+            tag_ancestors(stash, refresh=True)
+            result = text_semantics.refresh_live_corpus(
+                stash, cfg, plugin_dir, have, excluded, live_updated_at, live_titles)
+            if result.get("needs_evaluation"):
+                raise NotReady(result.get("note") or "Text Semantics evaluation is required.")
+            log("info", "Text Semantics background refresh finished" +
+                (" with updated recommendations." if result.get("updated") else "; no Stash changes found."))
+            error = None
+        except Exception as exc:
+            error = str(exc)
+            log("warning", f"Text Semantics background refresh failed: {error}")
+
+        with locked_json(path) as state:
+            state.update(pid=os.getpid(), error=error, finished=time.time())
+            if state.get("pending"):
+                state["pending"] = False
+                state["last_batch"] = time.time()
+                continue
+            state["pid"] = 0
+            return
+
+
+def run_semantic_review(stash, plugin_dir, tag=None, limit=40, skip=(), order=None, refresh_background=False):
     """Review text-semantic suggestions separately from look-alike suggestions."""
     import text_semantics
 
     cfg = settings(stash, plugin_dir)
-    live, excluded = tag_lookup(stash, cfg, plugin_dir)
     semantic_whitelist = {x.strip().casefold() for x in cfg.get("text_semantics_tag_whitelist", []) if x.strip()}
-    have, live_updated_at, live_titles = text_semantics.live_image_tags(stash, plugin_dir)
-    tag_ancestors(stash)
-    try:
-        refresh = text_semantics.refresh_live_corpus(
-            stash, cfg, plugin_dir, have, excluded, live_updated_at, live_titles)
-    except Exception as exc:
-        log("warning", f"Text Semantics could not refresh changed tags: {exc}")
-        return {"items": [], "total": 0, "groups": [],
-                "note": "Text Semantics could not refresh changed tags. Run Text Semantics evaluation and try again."}
-    if refresh.get("needs_evaluation"):
-        return {"items": [], "total": 0, "groups": [], "note": refresh.get("note")}
+    snapshot = text_semantics.review_snapshot(plugin_dir)
+    if snapshot:
+        # A decision already updated the local profiles, rankings and this
+        # item's cached tags. Re-reading every image and gallery from Stash
+        # here only delays the next card.
+        live, excluded = snapshot["names"], snapshot["excluded"]
+        have, live_updated_at = snapshot["have"], snapshot["updated"]
+        refresh = {"updated": False}
+        refresh_job = request_semantic_refresh(stash, plugin_dir, force=refresh_background)
+    else:
+        live, excluded = tag_lookup(stash, cfg, plugin_dir)
+        have, live_updated_at, live_titles = text_semantics.live_image_tags(stash, plugin_dir)
+        tag_ancestors(stash)
+        try:
+            refresh = text_semantics.refresh_live_corpus(
+                stash, cfg, plugin_dir, have, excluded, live_updated_at, live_titles)
+        except Exception as exc:
+            log("warning", f"Text Semantics could not refresh changed tags: {exc}")
+            return {"items": [], "total": 0, "groups": [],
+                    "note": "Text Semantics could not refresh changed tags. Run Text Semantics evaluation and try again.",
+                    "quick_refresh": False, "refresh_ok": False}
+        if refresh.get("needs_evaluation"):
+            return {"items": [], "total": 0, "groups": [], "note": refresh.get("note"),
+                    "quick_refresh": False, "refresh_ok": False}
+        _mark_semantic_refresh_complete(plugin_dir)
+        refresh_job = {"running": False, "last_batch": time.time(), "started": 0}
     rejected = text_semantics.rejected_pairs(plugin_dir)
     skip = set(skip or ())
     want = str(tag) if tag else None
@@ -14061,7 +14176,8 @@ def run_semantic_review(stash, plugin_dir, tag=None, limit=40, skip=(), order=No
         current = have.get(key, ())
         if (want and tid != want) or tid not in live or live[tid].strip().casefold() not in semantic_whitelist or tid in excluded or tid in current \
                 or (iid, tid) in rejected or f"{key}:{tid}" in skip \
-                or tid in implied_tags(current) or tid in semantic_removed_tags("image", iid, current):
+                or (tid in snapshot["item_excluded"].get(iid, set()) if snapshot else
+                    tid in implied_tags(current) or tid in semantic_removed_tags("image", iid, current)):
             continue
         rows.append({"kind": "image", "id": iid, "tag": tid, "name": live[tid],
                      "score": round(float(cosine) * 100), "sound_alike_tier": tier,
@@ -14095,6 +14211,7 @@ def run_semantic_review(stash, plugin_dir, tag=None, limit=40, skip=(), order=No
                     "picture": "/image/%s/thumbnail" % item["id"],
                     "tags": len(have.get("image:" + item["id"], ()))})
     return {"items": out, "total": total, "groups": groups,
+            "quick_refresh": bool(snapshot), "refresh_ok": True, "refresh_job": refresh_job,
             **({"note": refresh["note"]} if refresh.get("updated") else {})}
 
 
@@ -17148,49 +17265,75 @@ def _tidy_pic(key, x):
             "picture": re.sub(r"^https?://[^/]+", "", link)}
 
 
-def run_tag_groups(stash, plugin_dir, limit=30, skip=(), fresh=False):
+def run_tag_groups(stash, plugin_dir, limit=30, skip=(), fresh=False, semantic_only=False):
     cfg = settings(stash, plugin_dir)
     _, excluded = tag_lookup(stash, cfg, plugin_dir)
     excluded = set(excluded) | gallery_name_tag_ids(plugin_dir)
-    path = os.path.join(plugin_dir, "tag_groups_cache.json")
-    found = None
-    if not fresh:
-        with contextlib.suppress(OSError, ValueError, KeyError):
-            with open(path) as f:
-                saved = json.load(f)
-            if (time.time() - saved.get("at", 0) < GROUPS_CACHE_MAX
-                    and saved.get("sig") == scans_sig(plugin_dir, "look_items.json")):
-                found = saved["found"]
-    if found is None:
-        cache = LookCache(plugin_dir)
-        keys = [k for k, v in cache.data.items() if v.get("e")]
-        if not keys:
-            raise NotReady('nothing is scanned yet - run "Tags: scan scenes and images for look-alikes (do this first)" first')
-        try:
-            res = face_cluster(cfg, [cache.data[k]["e"] for k in keys], threshold=TAG_GROUP_SAME, dim=512, center=True)
-        except RuntimeError:
-            raise
-        if len(res) != len(keys):
-            raise RuntimeError("the face helper is too old to group pictures - run face-helper/setup.sh again (see the README)")
-        groups = defaultdict(list)
-        for k, (g, sim) in zip(keys, res):
-            if g >= 0:
-                groups[g].append((sim, k))
-        found = [[k for _, k in sorted(m, reverse=True)] for m in groups.values() if len(m) >= TAG_GROUP_MIN]
-        tmp = f"{path}.{os.getpid()}.tmp"
-        with open(tmp, "w") as f:
-            json.dump({"at": time.time(), "found": found, "sig": scans_sig(plugin_dir, "look_items.json")}, f)
-        _replace(tmp, path)
-    items = _tidy_items(stash)
+    visual_found = [] if semantic_only else None
+    if not semantic_only:
+        path = os.path.join(plugin_dir, "tag_groups_cache.json")
+        if not fresh:
+            with contextlib.suppress(OSError, ValueError, KeyError):
+                with open(path) as f:
+                    saved = json.load(f)
+                if (time.time() - saved.get("at", 0) < GROUPS_CACHE_MAX
+                        and saved.get("sig") == scans_sig(plugin_dir, "look_items.json")):
+                    visual_found = saved["found"]
+        if visual_found is None:
+            try:
+                cache = LookCache(plugin_dir)
+                keys = [k for k, v in cache.data.items() if v.get("e")]
+                if keys:
+                    res = face_cluster(cfg, [cache.data[k]["e"] for k in keys], threshold=TAG_GROUP_SAME, dim=512, center=True)
+                    if len(res) != len(keys):
+                        raise RuntimeError("the face helper is too old to group pictures - run face-helper/setup.sh again (see the README)")
+                    groups = defaultdict(list)
+                    for k, (g, sim) in zip(keys, res):
+                        if g >= 0:
+                            groups[g].append((sim, k))
+                    visual_found = [[k for _, k in sorted(m, reverse=True)] for m in groups.values()
+                                    if len(m) >= TAG_GROUP_MIN]
+                else:
+                    visual_found = []
+            except (NotReady, FileNotFoundError):
+                visual_found = []
+            tmp = f"{path}.{os.getpid()}.tmp"
+            with open(tmp, "w") as f:
+                json.dump({"at": time.time(), "found": visual_found,
+                           "sig": scans_sig(plugin_dir, "look_items.json")}, f)
+            _replace(tmp, path)
+    import text_semantics
+    semantic_found = text_semantics.semantic_new_tag_clusters(plugin_dir) if semantic_only else []
+    visual_sets = [set(keys) for keys in visual_found]
+    found = [("visual", keys) for keys in visual_found]
+    for keys in semantic_found:
+        keyset = set("image:" + str(iid) for iid in keys)
+        # One image group suggested by both embedding sources should appear once.
+        if any(len(keyset & group) / max(1, min(len(keyset), len(group))) >= 0.7 for group in visual_sets):
+            continue
+        found.append(("semantic", ["image:" + str(iid) for iid in keys]))
+    if visual_found:
+        items = _tidy_items(stash)
+    else:
+        items = {}
+        wanted = sorted({key for _source, keys in found for key in keys})
+        for kind, query, field, fields in (
+                ("image", "findImages", "images", "title tags { id name } galleries { id } "
+                 "visual_files { ... on BaseFile { path } } paths { thumbnail }"),
+                ("scene", "findScenes", "scenes", "title tags { id name } galleries { id } files { path } paths { screenshot }")):
+            ids = [key.split(":", 1)[1] for key in wanted if key.startswith(kind + ":")]
+            for start in range(0, len(ids), 200):
+                for item in find_by_ids(stash, query, field, ids[start:start + 200], fields):
+                    items[f"{kind}:{item['id']}"] = item
     tag_names = {t["id"]: t["name"] for x in items.values() for t in x.get("tags") or []}
     with locked_tag_tidy(plugin_dir) as d:
         skip = set(skip or ()) | set(d.get("no", []))
     out = []
-    for keys in found:
+    for source, keys in found:
         keys = [k for k in keys if k in items]
         if len(keys) < TAG_GROUP_MIN:
             continue
-        sig = "tg:" + hashlib.sha1("|".join(sorted(keys)[:20]).encode()).hexdigest()[:12]
+        sig = ("tg:" if source == "visual" else "ts:") + hashlib.sha1("|".join(sorted(keys)).encode()).hexdigest()[:12]
         if sig in skip:
             continue
         n = len(keys)
@@ -17208,8 +17351,10 @@ def run_tag_groups(stash, plugin_dir, limit=30, skip=(), fresh=False):
             continue  # a tag you have already says what these are
         near = [{"id": t, "name": tag_names[t], "count": c} for t, c in tc.most_common(8) if c >= 2]
         untagged = sum(1 for k in keys if not items[k].get("tags"))
-        reasons = [f"{n} scenes and photos that look alike", f"{untagged} have no tags" if untagged else "no tag is on most of them"]
-        out.append({"sig": sig, "tg": True, "type": "tagnew", "keys": keys, "count": n, "near": near,
+        reasons = ([f"{n} scenes and photos that look alike"] if source == "visual" else
+                   [f"{n} captions form a dense meaning cluster"])
+        reasons.append(f"{untagged} have no tags" if untagged else "no tag is on most of them")
+        out.append({"sig": sig, "tg": True, "type": "tagnew", "source": source, "keys": keys, "count": n, "near": near,
                     "samples": [_tidy_pic(k, items[k]) for k in keys[:6]], "all": [_tidy_pic(k, items[k]) for k in keys],
                     "reasons": reasons})
     out.sort(key=lambda x: -x["count"])

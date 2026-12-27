@@ -37,6 +37,11 @@ def main():
         c._plugin_dir = c.base_dir(sys.argv[2])
         c.tag_review_job_main(sys.argv[2])
         return
+    if sys.argv[1:2] == ["--semantic-refresh"]:
+        c.PLUGIN_ID = c.AI_ID
+        c._plugin_dir = c.base_dir(sys.argv[2])
+        c.semantic_refresh_job_main(sys.argv[2])
+        return
     if sys.argv[1:2] == ["--store-move"]:  # 1.13: the scan records moved into the database, in the background
         c.PLUGIN_ID = c.AI_ID
         c._plugin_dir = c.base_dir(sys.argv[2])
@@ -210,7 +215,11 @@ def main():
         elif mode == "semantic_review":
             print(json.dumps({"output": c.run_semantic_review(stash, plugin_dir, args.get("tag"),
                                                               int(args.get("limit") or 40), args.get("skip") or [],
-                                                              order=args.get("order"))}))
+                                                              order=args.get("order"),
+                                                              refresh_background=bool(args.get("refresh_background")))}))
+        elif mode == "semantic_refresh_request":
+            print(json.dumps({"output": c.request_semantic_refresh(
+                stash, plugin_dir, force=bool(args.get("force")))}))
         elif mode == "semantic_tag_blacklist":
             print(json.dumps({"output": c.run_semantic_tag_blacklist(
                 stash, plugin_dir, args.get("name"), tag_id=args.get("tag_id"), undo=bool(args.get("undo")),
@@ -355,6 +364,9 @@ def main():
         elif mode == "tag_groups":
             print(json.dumps({"output": c.run_tag_groups(stash, plugin_dir, int(args.get("limit") or 30), args.get("skip") or [],
                                                          fresh=bool(args.get("fresh")))}))
+        elif mode == "semantic_tag_groups":
+            print(json.dumps({"output": c.run_tag_groups(stash, plugin_dir, int(args.get("limit") or 30), args.get("skip") or [],
+                                                         fresh=bool(args.get("fresh")), semantic_only=True)}))
         elif mode == "perf_pairs":
             print(json.dumps({"output": c.run_perf_pairs(stash, plugin_dir, int(args.get("limit") or 30), args.get("skip") or [])}))
         elif mode == "tag_pairs":

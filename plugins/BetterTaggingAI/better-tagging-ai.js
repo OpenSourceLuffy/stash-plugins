@@ -14,7 +14,8 @@
   // (the same anchors GitHub makes from a heading)
   const docsAnchor = (text) => String(text).toLowerCase().replace(/[^\w\- ]/g, "").trim().replace(/ /g, "-");
   const REVIEW_HELP = { faces: "faces", faces_check: "faces", faces_similar: "faces", new: "faces", tags: "suggested",
-    tags_night: "last-night", tags_markers: "markers", tags_check: "check", tags_similar: "similar", tags_new: "new" };
+    tags_night: "last-night", tags_markers: "markers", tags_check: "check", tags_similar: "similar", tags_new: "new",
+    tags_semantics: "suggested", tags_semantics_new: "suggested" };
   const api = window.PluginApi;
   if (!api || !api.patch) return;
   const React = api.React;
@@ -1973,9 +1974,11 @@ const plainClick = (e) => {
     tags: { ...REVIEW_MODES.tags, base: "tags", label: "Suggested" },
     tags_semantics: { ...REVIEW_MODES.tags, base: "tags", label: "Suggested",
       keyOf: (it) => `${it.kind}:${it.id}:${it.tag}`,
-      load: (only, skip) => ask({ mode: "semantic_review", tag: only || null, limit: 40, skip,
+      load: (only, skip, fresh, refreshBackground) => ask({ mode: "semantic_review", tag: only || null, limit: 40, skip,
+        refresh_background: !!refreshBackground,
         ...(semanticOrder ? { order: semanticOrder } : {}) }),
-      batchLoad: (gid, fresh, skip) => ask({ mode: "semantic_review", tag: gid, limit: 400, skip,
+      batchLoad: (gid, fresh, skip, refreshBackground) => ask({ mode: "semantic_review", tag: gid, limit: 400, skip,
+        refresh_background: !!refreshBackground,
         ...(semanticOrder ? { order: semanticOrder } : {}) }),
       yes: async (it) => {
         await setOnItem(it, "tag_ids", it.tag, "ADD");
@@ -2089,7 +2092,11 @@ const plainClick = (e) => {
     tags_similar: { ...REVIEW_MODES.tagtidy, base: "tagtidy", label: "Similar", card: true, tidyMode: "tag_pairs",
       empty: "No tags to merge or nest. Tags named alike, or nested in name (\"Solo Female\" / \"Solo\"), show up here." },
     tags_new: { ...REVIEW_MODES.tagtidy, base: "tagtidy", label: "New", card: true, tidyMode: "tag_groups",
+      loading: "Finding groups of look-alike pictures…",
       empty: "No groups of look-alike pictures without a tag. They need \"Tags: scan scenes and images for look-alikes (do this first)\"." },
+    tags_semantics_new: { ...REVIEW_MODES.tagtidy, base: "tagtidy", label: "New", card: true, tidyMode: "semantic_tag_groups",
+      loading: "Finding dense caption clusters...",
+      empty: "No dense caption clusters without an existing tag. They need Text Semantics evaluation and at least twenty images in a cluster." },
     studios_add: { ...REVIEW_MODES.studios, base: "studios", label: "Suggested", card: true, studioKinds: ["join"],
       empty: "No scenes or photos to add to a studio you have. New ones show up as galleries and folders get studios." },
     studios_check: { ...REVIEW_MODES.studios, base: "studios", label: "Check", card: true, studioKinds: ["merge", "delete"],
@@ -2106,7 +2113,7 @@ const plainClick = (e) => {
   const REVIEW_GROUPS = [
     { key: "faces", label: "Faces", actions: ["faces", "faces_check", "faces_similar", "new"] },
     { key: "tags", label: "Tags", actions: ["tags", "tags_night", "tags_markers", "tags_check", "tags_similar", "tags_new"] },
-    { key: "tags_semantics", label: "Tags (Semantics)", actions: ["tags_semantics"] },
+    { key: "tags_semantics", label: "Tags (Semantics)", actions: ["tags_semantics", "tags_semantics_new"] },
     { key: "studios", label: "Studios", actions: ["studios_add", "studios_check", "studios_new"] },
     { key: "galleries", label: "Galleries", actions: ["galleries_add", "galleries_check", "galleries_new"] },
   ];
@@ -3522,7 +3529,7 @@ const plainClick = (e) => {
       setState((st) => ({ ...st, loading: true }));
       try {
         const skipKeys = tabKey === "tags_semantics" ? [...semanticHandled.current.keys()] : [...seen.current];
-        const r = await M.load(only, skipKeys, recompute);
+        const r = await M.load(only, skipKeys, recompute, recompute);
         if (my !== loadGen.current) return; // (you've moved to another tab since)
         if (r.working != null && !(r.items || []).length) {
           // (a big library's suggestions are being worked out in the background: show how far along, look again soon)
@@ -3578,6 +3585,23 @@ const plainClick = (e) => {
       setState({ loading: true }); // (not the last tab's progress line)
       load(true);
     }, [only, tabKey, favOnly]);
+    React.useEffect(() => {
+      if (tabKey !== "tags_semantics") return undefined;
+      let live = true, timer = null;
+      const check = async () => {
+        try {
+          const state = await ask({ mode: "semantic_refresh_request" });
+          if (!live) return;
+          const elapsed = Date.now() - Number(state.last_batch || 0) * 1000;
+          const delay = state.running ? 60_000 : Math.max(1000, 60_000 - elapsed);
+          timer = setTimeout(check, delay);
+        } catch (e) {
+          if (live) timer = setTimeout(check, 60_000);
+        }
+      };
+      check();
+      return () => { live = false; clearTimeout(timer); };
+    }, [tabKey]);
     React.useEffect(() => {
       if (inBatch || !pendingLoad.current) return;
       pendingLoad.current = false;
@@ -3936,11 +3960,14 @@ const plainClick = (e) => {
     }
 
     // Batch view: the groups, then the chosen group's suggestions (all of them)
-    const batchLoad = (gid, fresh) => (M.batchLoad ? M.batchLoad(gid, fresh,
-      tab === "tags_semantics" ? [...semanticHandled.current.keys()] : undefined) : tab === "faces"
-      ? ask({ mode: "face_review", performer: gid, limit: 400, favourites: (new URLSearchParams(location.search).get("fav") === "1") })
-      : tab === "check" ? ask({ mode: "check", group: gid, limit: gid ? 400 : 1, fresh: !!fresh, only: M.checkOnly })
-      : ask({ mode: "tag_review", tag: gid, limit: 400, fresh: !!fresh }));
+    const batchLoad = async (gid, fresh) => {
+      const result = await (M.batchLoad ? M.batchLoad(gid, fresh,
+        tab === "tags_semantics" ? [...semanticHandled.current.keys()] : undefined, fresh) : tab === "faces"
+        ? ask({ mode: "face_review", performer: gid, limit: 400, favourites: (new URLSearchParams(location.search).get("fav") === "1") })
+        : tab === "check" ? ask({ mode: "check", group: gid, limit: gid ? 400 : 1, fresh: !!fresh, only: M.checkOnly })
+        : ask({ mode: "tag_review", tag: gid, limit: 400, fresh: !!fresh }));
+      return result;
+    };
     React.useEffect(() => {
       if (!inBatch) return undefined;
       let live = true;

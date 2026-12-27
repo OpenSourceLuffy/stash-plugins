@@ -104,6 +104,8 @@ The default prototype uses at most 35% weight from tagged captions (`k=5`), with
 **Text Semantics: clear local cache** clears extraction and matching caches and removes `caption`, `caption_lang`,
 `caption_translated`, and `text_extracted` from Stash images.
 
+Text Semantics also has a **New** category under **Review > Tags (Semantics)**. It clusters eligible caption embeddings by local cosine density, using the cohesion of same-tag caption pairs to set the cutoff when enough examples are available. Candidate groups need at least twenty images and are hidden when one existing tag already covers most of the group or most images come from one gallery or folder. You can create a new tag or add the group to an existing tag using the same undoable actions as look-alike groups.
+
 ## Notes
 
 - Stash v0.31 (tested); plugin tasks use Python's standard library; ffmpeg (the one Stash uses). Text Semantics OCR has its own RapidOCR environment, which also installs `langdetect` for caption language detection.

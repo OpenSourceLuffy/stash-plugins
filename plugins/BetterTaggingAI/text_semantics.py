@@ -13,6 +13,7 @@ import hashlib
 import json
 import math
 import os
+import random
 import sqlite3
 import subprocess
 import sys
@@ -2030,6 +2031,196 @@ def suggestions(plugin_dir):
         return db.execute("SELECT s.item_id,s.tag_id,s.tier,s.rationale,s.lang,s.model,s.digest,s.embedding_model,s.cosine,i.title "
                           "FROM suggestions s JOIN semantic_items i ON i.item_id=s.item_id "
                           "WHERE s.tier IN ('High','Medium')").fetchall()
+    finally:
+        db.close()
+
+
+def review_snapshot(plugin_dir):
+    """Local semantic Review data, already updated by feedback; performs no Stash queries."""
+    db = _db(plugin_dir)
+    try:
+        db.execute("BEGIN")
+        row = db.execute("SELECT config FROM semantic_state WHERE id=1").fetchone()
+        if not row:
+            return None
+        saved = json.loads(row[0] or "{}")
+        names = {str(tid): str((tag or {}).get("name") or "")
+                 for tid, tag in (saved.get("names") or {}).items() if (tag or {}).get("name")}
+        if not names:
+            return None
+        have, item_excluded, updated = {}, {}, {}
+        for iid, tags_json, excluded_json, stash_updated_at in db.execute(
+                "SELECT item_id,tags,excluded,stash_updated_at FROM semantic_items"):
+            iid = str(iid)
+            have["image:" + iid] = {str(x) for x in json.loads(tags_json or "[]")}
+            item_excluded[iid] = {str(x) for x in json.loads(excluded_json or "[]")}
+            updated[iid] = str(stash_updated_at or "")
+        db.commit()
+        return {"names": names, "excluded": {str(x) for x in saved.get("excluded") or []},
+                "have": have, "item_excluded": item_excluded, "updated": updated}
+    finally:
+        db.close()
+
+
+_SEMANTIC_NEW_MIN_ITEMS = 20
+_SEMANTIC_NEW_MIN_TAG_ITEMS = 6
+_SEMANTIC_NEW_MIN_NEIGHBORS = 4
+_SEMANTIC_NEW_DEFAULT_COSINE = 0.72
+_SEMANTIC_NEW_CLUSTER_VERSION = 2
+
+
+def _semantic_new_tag_signature(db):
+    state = db.execute("SELECT model_name,model_digest,dim,prefix_version,center_sig,vocabulary_sig,config "
+                       "FROM semantic_state WHERE id=1").fetchone()
+    if not state:
+        return None, None
+    digest = hashlib.sha256(json.dumps(state, separators=(",", ":")).encode("utf-8"))
+    digest.update(str(_SEMANTIC_NEW_CLUSTER_VERSION).encode("ascii"))
+    for iid, caption_hash, tags, eligible in db.execute(
+            "SELECT item_id,caption_hash,tags,eligible FROM semantic_items ORDER BY item_id"):
+        digest.update(str(iid).encode("utf-8")); digest.update(b"\0")
+        digest.update(str(caption_hash or "").encode("utf-8")); digest.update(b"\0")
+        digest.update(str(tags or "[]").encode("utf-8")); digest.update(b"\0")
+        digest.update(str(int(eligible or 0)).encode("ascii")); digest.update(b"\n")
+    return digest.hexdigest(), state
+
+
+def semantic_new_tag_clusters(plugin_dir):
+    """Find dense caption-embedding groups that no existing tag already covers."""
+    cache_path = os.path.join(plugin_dir, "semantic_tag_groups_cache.json")
+    db = _db(plugin_dir)
+    try:
+        db.execute("BEGIN")
+        signature, state = _semantic_new_tag_signature(db)
+        if not signature:
+            return []
+        try:
+            with open(cache_path, encoding="utf-8") as f:
+                cached = json.load(f)
+            if cached.get("signature") == signature:
+                return cached.get("groups") or []
+        except (OSError, ValueError, AttributeError):
+            pass
+
+        model_name, model_digest, dim, prefix_version, _center_sig, _vocabulary_sig, config_json = state
+        config = json.loads(config_json or "{}")
+        known_tags = {str(tid) for tid in (config.get("names") or {})}
+        state_row = db.execute("SELECT center FROM semantic_state WHERE id=1").fetchone()
+        center = json.loads(state_row[0] or "null") if state_row else None
+        if center is not None:
+            center = [float(x) for x in center]
+        rows = db.execute(
+            "SELECT i.item_id,i.tags,e.vec FROM semantic_items i JOIN text_embeddings e "
+            "ON e.kind='caption' AND e.item_key=i.item_id AND e.text_hash=i.caption_hash "
+            "WHERE i.eligible=1 AND e.model_name=? AND e.model_digest=? AND e.dim=? AND e.prefix_version=?",
+            (model_name, model_digest, dim, prefix_version)).fetchall()
+        ids, vectors, tags_by_item = [], [], []
+        for iid, tags_json, blob in rows:
+            try:
+                vector = _caption_vector(_decode_vectors(blob, int(dim)), int(dim))
+            except (ValueError, OverflowError):
+                continue
+            vector = _center_vector(vector, center) if vector is not None else None
+            if vector is None:
+                continue
+            ids.append(str(iid))
+            vectors.append(vector)
+            tags_by_item.append({str(x) for x in json.loads(tags_json or "[]")})
+
+        groups = []
+        count = len(ids)
+        if count >= _SEMANTIC_NEW_MIN_ITEMS:
+            # Sparse random-hyperplane LSH finds likely neighbors without an
+            # all-pairs comparison. Ten 8-bit bands give good recall for
+            # close caption vectors while keeping candidate lists bounded.
+            plane_count, bits_per_band, plane_width = 80, 8, min(48, int(dim))
+            rng = random.Random(0xBA7A)
+            planes = [(rng.sample(range(int(dim)), plane_width),
+                       [1 if rng.getrandbits(1) else -1 for _ in range(plane_width)])
+                      for _ in range(plane_count)]
+            codes = [0] * count
+            for bit, (indices, signs) in enumerate(planes):
+                for index, vector in enumerate(vectors):
+                    projection = math.fsum(vector[pos] * sign for pos, sign in zip(indices, signs))
+                    if projection >= 0:
+                        codes[index] |= 1 << bit
+
+            buckets = {}
+            band_mask = (1 << bits_per_band) - 1
+            for index, code in enumerate(codes):
+                for band in range(plane_count // bits_per_band):
+                    key = (band, (code >> (band * bits_per_band)) & band_mask)
+                    buckets.setdefault(key, []).append(index)
+            pairs = set()
+            for members in buckets.values():
+                if len(members) > 250:
+                    continue  # these broad buckets add noise and quadratic work
+                for offset, left in enumerate(members):
+                    for right in members[offset + 1:]:
+                        pairs.add((left, right))
+
+            tag_counts = Counter(tid for tags in tags_by_item for tid in tags if tid in known_tags)
+            broad_tag_cutoff = max(_SEMANTIC_NEW_MIN_TAG_ITEMS * 2, int(count * 0.25))
+            similarities = []
+            measured = []
+            for left, right in pairs:
+                cosine = float(_dot(vectors[left], vectors[right]))
+                measured.append((left, right, cosine))
+                shared = (tags_by_item[left] & tags_by_item[right]) & known_tags
+                if any(_SEMANTIC_NEW_MIN_TAG_ITEMS <= tag_counts[tid] <= broad_tag_cutoff for tid in shared):
+                    similarities.append(cosine)
+            if len(similarities) >= 20:
+                similarities.sort()
+                cutoff = similarities[int((len(similarities) - 1) * 0.25)]
+                cutoff = min(0.90, max(0.60, cutoff))
+            else:
+                cutoff = _SEMANTIC_NEW_DEFAULT_COSINE
+
+            adjacency = [dict() for _ in range(count)]
+            for left, right, cosine in measured:
+                if cosine >= cutoff:
+                    adjacency[left][right] = cosine
+                    adjacency[right][left] = cosine
+            core = {index for index, near in enumerate(adjacency)
+                    if len(near) >= _SEMANTIC_NEW_MIN_NEIGHBORS}
+            components = []
+            unseen = set(core)
+            while unseen:
+                first = unseen.pop()
+                component = {first}
+                frontier = [first]
+                while frontier:
+                    current = frontier.pop()
+                    for neighbor in adjacency[current]:
+                        if neighbor in unseen and neighbor in core:
+                            unseen.remove(neighbor)
+                            component.add(neighbor)
+                            frontier.append(neighbor)
+                if len(component) >= _SEMANTIC_NEW_MIN_ITEMS:
+                    components.append(component)
+
+            # Attach non-core border items to their closest dense component,
+            # without letting them bridge otherwise separate clusters.
+            for index in range(count):
+                if index in core:
+                    continue
+                choices = []
+                for group_index, component in enumerate(components):
+                    weights = [adjacency[index][neighbor] for neighbor in component if neighbor in adjacency[index]]
+                    if weights:
+                        choices.append((max(weights), group_index))
+                if choices:
+                    components[max(choices)[1]].add(index)
+
+            groups = [sorted(ids[index] for index in component) for component in components]
+            groups.sort(key=lambda members: (-len(members), members[0]))
+
+        tmp = "%s.%s.tmp" % (cache_path, os.getpid())
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump({"signature": signature, "groups": groups}, f, ensure_ascii=False)
+        os.replace(tmp, cache_path)
+        db.commit()
+        return groups
     finally:
         db.close()
 
