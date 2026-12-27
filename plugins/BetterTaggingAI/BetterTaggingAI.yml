@@ -352,6 +352,10 @@ settings:
     displayName: "Text Semantics: minimum caption length for tag matching"
     description: "Minimum non-whitespace characters used for matching and prototype examples. Default 140."
     type: NUMBER
+  text_semantics_child_no_teach:
+    displayName: "Text Semantics: child tags don't teach their parent tags"
+    description: "Off (the default): an image with a child tag also trains its parent tag's semantic prototype. On: each tag learns only from images directly assigned to it. Parent tags are not suggested when the image already has a child tag."
+    type: BOOLEAN
   sound_alike_medium_threshold:
     displayName: "Text Semantics: Medium cosine threshold"
     description: "Minimum raw cosine score for a Medium sound-alike suggestion (0 to 1; decimals allowed). Default 0.35."

@@ -734,6 +734,7 @@ def clear_feedback(stash, plugin_dir):
             center = [float(x) for x in center]
         _rebuild_all_profiles(
             db, names, center, int(dim), model_name, model_digest, prefix_version,
+            ancestors=config.get("ancestors") or {},
             progress_cb=(lambda fraction: core.progress(0.3 + 0.18 * fraction)) if core else None)
         rebuilt = _rerank_cached_corpus(
             db, config, names, center, int(dim), model_name, model_digest, prefix_version,
@@ -835,14 +836,30 @@ def _active_feedback_rows(db, model_name, model_digest, dim, prefix_version):
                       (model_name, model_digest, dim, prefix_version)).fetchall()
 
 
-def _preview_profile_stats(db, records, names, center, dim, model_name, model_digest, prefix_version):
+def _profile_memberships(tags, names, ancestors):
+    """Tag profiles taught by an item's direct tags and their ancestors."""
+    memberships = {str(tid) for tid in tags or []}
+    for tid in tuple(memberships):
+        memberships.update(str(parent) for parent in (ancestors or {}).get(tid, ()))
+    return {tid for tid in memberships if tid in names}
+
+
+def _profile_ancestors(ancestors, names, child_no_teach=False):
+    """Keep only ancestor links that can contribute to current semantic profiles."""
+    if child_no_teach:
+        return {}
+    return {str(child): sorted({str(parent) for parent in parents if str(parent) in names})
+            for child, parents in (ancestors or {}).items()}
+
+
+def _preview_profile_stats(db, records, names, center, dim, model_name, model_digest,
+                           prefix_version, ancestors=None):
     stats = {}
     for record in records:
         vector = _caption_vector(record.get("vectors") or [], dim)
         if vector is not None:
-            for tid in set(str(x) for x in record.get("tags") or []):
-                if tid in names:
-                    _record_profile(stats, tid, "positive", vector)
+            for tid in _profile_memberships(record.get("tags") or [], names, ancestors):
+                _record_profile(stats, tid, "positive", vector)
     for tid, blob, row_dim in _active_feedback_rows(db, model_name, model_digest, dim, prefix_version):
         if int(row_dim) == dim:
             vector = _center_vector(_decode_sum(blob, dim), center)
@@ -852,7 +869,7 @@ def _preview_profile_stats(db, records, names, center, dim, model_name, model_di
 
 
 def _rebuild_all_profiles(db, names, center, dim, model_name, model_digest, prefix_version,
-                          progress_cb=None):
+                          progress_cb=None, ancestors=None):
     """Recompute profile sums from current assignments and raw feedback snapshots."""
     stats = {}
     items = db.execute("SELECT item_id,caption_hash,tags,eligible FROM semantic_items").fetchall()
@@ -867,9 +884,8 @@ def _rebuild_all_profiles(db, names, center, dim, model_name, model_digest, pref
                     vectors = [value for vector in vectors if (value := _center_vector(vector, center)) is not None]
                 vector = _caption_vector(vectors, dim)
                 if vector is not None:
-                    for tid in set(str(x) for x in json.loads(tags or "[]")):
-                        if tid in names:
-                            _record_profile(stats, tid, "positive", vector)
+                    for tid in _profile_memberships(json.loads(tags or "[]"), names, ancestors):
+                        _record_profile(stats, tid, "positive", vector)
         if progress_cb and (index % 100 == 0 or index == total):
             progress_cb(0.9 * index / max(total, 1))
     feedback_rows = _active_feedback_rows(db, model_name, model_digest, dim, prefix_version)
@@ -885,13 +901,14 @@ def _rebuild_all_profiles(db, names, center, dim, model_name, model_digest, pref
     return stats
 
 
-def _rebuild_one_profile(db, tid, names, center, dim, model_name, model_digest, prefix_version):
+def _rebuild_one_profile(db, tid, names, center, dim, model_name, model_digest, prefix_version,
+                         ancestors=None):
     """Refresh one tag's positive and negative sums from cached vectors."""
     tag = str(tid)
     stats = {}
     for iid, caption_hash, tags, eligible in db.execute(
             "SELECT item_id,caption_hash,tags,eligible FROM semantic_items").fetchall():
-        if not eligible or tag not in set(str(x) for x in json.loads(tags or "[]")):
+        if not eligible or tag not in _profile_memberships(json.loads(tags or "[]"), names, ancestors):
             continue
         cached = db.execute("SELECT text_hash,model_name,model_digest,dim,prefix_version,vec FROM text_embeddings WHERE kind='caption' AND item_key=?",
                             (str(iid),)).fetchone()
@@ -1240,7 +1257,7 @@ def _score_record(record, prototypes, excluded_ids, cfg, include_below_threshold
     return ranked if include_all else ranked[:cap]
 
 
-def _evaluation_model_identity(cfg, names, excluded):
+def _evaluation_model_identity(cfg, names, excluded, ancestors=None):
     model = cfg.get("embedding_model", "embeddinggemma-2:270m")
     vocabulary = sorted((tid, tag.get("name", ""), sorted(tag.get("aliases") or [])) for tid, tag in names.items())
     identity = {"embedding": model, "prefix": _EMBED_PREFIX_VERSION, "vocabulary": vocabulary,
@@ -1252,21 +1269,26 @@ def _evaluation_model_identity(cfg, names, excluded):
         "cap": int(cfg.get("max_suggestions_per_image", 3)),
         "translate": bool(cfg.get("text_semantics_translate")),
         "translation_target": str(cfg.get("text_semantics_target_language", "en")).strip().lower(),
-        "translation_model": str(cfg["ai"].get("model") or "gemma3:4b") if cfg.get("text_semantics_translate") else ""}
+        "translation_model": str(cfg["ai"].get("model") or "gemma3:4b") if cfg.get("text_semantics_translate") else "",
+        "child_no_teach": bool(cfg.get("text_semantics_child_no_teach")),
+        "ancestors": ancestors or {}}
     base_key = hashlib.sha256(json.dumps(identity, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode("utf-8")).hexdigest()
     return base_key, _model_digest(cfg["ai"]["url"], model)
 
 
-def _saved_semantic_config(cfg, names, excluded):
+def _saved_semantic_config(cfg, names, excluded, ancestors=None):
     keys = ("sound_alike_w_max", "sound_alike_shrinkage_k", "sound_alike_min_caption_chars",
             "sound_alike_medium_threshold", "sound_alike_high_threshold", "max_suggestions_per_image",
-            "text_semantics_translate", "text_semantics_target_language")
+            "text_semantics_translate", "text_semantics_target_language",
+            "text_semantics_child_no_teach")
     return {"tag_state_version": 1,
             "cfg": {key: cfg.get(key) for key in keys},
             "names": {str(tid): {"id": str(tid), "name": str(tag.get("name") or ""),
                                  "aliases": list(tag.get("aliases") or [])}
                       for tid, tag in names.items()},
-            "excluded": sorted(str(x) for x in excluded)}
+            "excluded": sorted(str(x) for x in excluded),
+            "ancestors": _profile_ancestors(ancestors, names,
+                                             bool(cfg.get("text_semantics_child_no_teach")))}
 
 
 def _refresh_suggestions_for_items(db, item_ids, model_name, model_digest, cfg, progress_cb=None):
@@ -1424,6 +1446,7 @@ def record_feedback(plugin_dir, decisions):
         model_name, model_digest, dim, prefix_version, center_json, saved_json = state
         saved = json.loads(saved_json or "{}")
         names = saved.get("names") or {}
+        ancestors = saved.get("ancestors") or {}
         if not names:
             raise RuntimeError("Text Semantics tag profiles are unavailable; run evaluation again.")
         center = json.loads(center_json or "null")
@@ -1499,17 +1522,22 @@ def record_feedback(plugin_dir, decisions):
                     old_negative = active_negative(previous)
                     if old_negative is not None:
                         adjust(tid, "negative", old_negative, -1)
-                    if tid not in tags:
-                        if positive_vector is None:
-                            rebuild_profiles.add(tid)
-                        else:
-                            adjust(tid, "positive", positive_vector, 1)
+                    old_memberships = _profile_memberships(tags, names, ancestors)
                     tags.add(tid)
+                    new_memberships = _profile_memberships(tags, names, ancestors)
+                    for profile_tid in new_memberships - old_memberships:
+                        if positive_vector is None:
+                            rebuild_profiles.add(profile_tid)
+                        else:
+                            adjust(profile_tid, "positive", positive_vector, 1)
+                        changed.add(profile_tid)
                     excluded.add(tid)
                     db.execute("INSERT OR REPLACE INTO semantic_feedback(image_id,tag_id,label,caption_hash,model_name,model_digest,dim,prefix_version,vec,updated) VALUES(?,?,?,?,?,?,?,?,?,?)",
                                (iid, tid, "yes", row[0], model_name, model_digest, dim, prefix_version,
                                 _encode_sum(vector), time.time()))
                 else:
+                    old_memberships = _profile_memberships(tags, names, ancestors)
+                    positive_vector = None
                     if tid in tags and row[1]:
                         cache = db.execute("SELECT text_hash,model_name,model_digest,dim,prefix_version,vec FROM text_embeddings WHERE kind='caption' AND item_key=?",
                                            (iid,)).fetchone()
@@ -1518,13 +1546,14 @@ def record_feedback(plugin_dir, decisions):
                             positive_vector = _caption_vector(
                                 [centered for vector_part in raw_vectors
                                  if (centered := _center_vector(vector_part, center)) is not None], int(dim))
-                            if positive_vector is None:
-                                rebuild_profiles.add(tid)
-                            else:
-                                adjust(tid, "positive", positive_vector, -1)
-                        else:
-                            rebuild_profiles.add(tid)
                     tags.discard(tid)
+                    new_memberships = _profile_memberships(tags, names, ancestors)
+                    for profile_tid in old_memberships - new_memberships:
+                        if row[1] and positive_vector is not None:
+                            adjust(profile_tid, "positive", positive_vector, -1)
+                        elif row[1]:
+                            rebuild_profiles.add(profile_tid)
+                        changed.add(profile_tid)
                     db.execute("DELETE FROM semantic_feedback WHERE image_id=? AND tag_id=? AND label='yes'", (iid, tid))
                     if tid not in set(saved.get("excluded") or []):
                         excluded.discard(tid)
@@ -1534,7 +1563,8 @@ def record_feedback(plugin_dir, decisions):
         affected_items = set()
         for tid in changed:
             if tid in rebuild_profiles:
-                _rebuild_one_profile(db, tid, names, center, int(dim), model_name, model_digest, prefix_version)
+                _rebuild_one_profile(db, tid, names, center, int(dim), model_name, model_digest,
+                                     prefix_version, ancestors)
             elif tid in profile_changed:
                 _save_one_profile(db, tid, names, profiles.get(tid), int(dim))
             affected_items.update(_update_tag_scores(db, tid, saved, names, center, int(dim), model_name, model_digest, prefix_version))
@@ -1577,6 +1607,7 @@ def refresh_live_corpus(stash, cfg, plugin_dir, have, globally_excluded, live_up
 
         # Tag edits can happen while the plugin process is still running, so
         # bypass the evaluation cache when checking the live semantic corpus.
+        tag_ancestor_links = btt_core.tag_ancestors(stash, refresh=True)
         tag_rows = _tag_names(stash, refresh=True)
         all_names = {str(tag["id"]): {"id": str(tag["id"]), "name": str(tag.get("name") or ""),
                                       "aliases": list(tag.get("aliases") or [])}
@@ -1593,6 +1624,8 @@ def refresh_live_corpus(stash, cfg, plugin_dir, have, globally_excluded, live_up
             for tid in old_tags ^ current_tags:
                 if tid in old_names or tid in all_names:
                     changed_tags.add(tid)
+                changed_tags.update(str(parent) for parent in tag_ancestor_links.get(tid, ())
+                                    if str(parent) in old_names or str(parent) in all_names)
             item_updates[str(iid)] = {"tags": current_tags, "old_tags": old_tags,
                                       "title": str((live_titles or {}).get(str(iid), old_title or "")),
                                       "old_title": str(old_title or ""),
@@ -1605,11 +1638,14 @@ def refresh_live_corpus(stash, cfg, plugin_dir, have, globally_excluded, live_up
 
         excluded = live_excluded
         names = {tid: tag for tid, tag in all_names.items() if tid not in excluded}
-        new_config = _saved_semantic_config(live_cfg, names, excluded)
+        ancestors = _profile_ancestors(tag_ancestor_links, names,
+                                      bool(live_cfg.get("text_semantics_child_no_teach")))
+        new_config = _saved_semantic_config(live_cfg, names, excluded, ancestors)
         vocabulary_changed = new_config["names"] != old_names
         exclusions_changed = sorted(excluded) != sorted(saved.get("excluded") or [])
         old_cfg = saved.get("cfg") or {}
         config_changed = (new_config["cfg"] != old_cfg or
+                          new_config.get("ancestors") != saved.get("ancestors") or
                           new_config.get("tag_state_version") != saved.get("tag_state_version"))
         assignments_changed = any(item["tags"] != item["old_tags"] for item in item_updates.values())
         eligibility_changed = any(item["eligible"] != item["old_eligible"] for item in item_updates.values())
@@ -1619,7 +1655,6 @@ def refresh_live_corpus(stash, cfg, plugin_dir, have, globally_excluded, live_up
         # Parent/removed-tag relationships can change without changing the
         # item's direct tags. Refresh those relationships from Stash and
         # compare the exact per-item exclusion set saved by evaluation.
-        btt_core.tag_ancestors(stash, refresh=True)
         for iid, item in item_updates.items():
             removed = {str(x) for x in btt_core.semantic_removed_tags("image", iid, item["tags"])}
             implied = {str(x) for x in btt_core.implied_tags(item["tags"])}
@@ -1671,12 +1706,14 @@ def refresh_live_corpus(stash, cfg, plugin_dir, have, globally_excluded, live_up
                    (json.dumps(center), center_sig, vocabulary_sig, corpus_sig, config_json))
 
         if vocabulary_changed or exclusions_changed or config_changed or eligibility_changed:
-            _rebuild_all_profiles(db, names, center, int(dim), model_name, model_digest, prefix_version)
+            _rebuild_all_profiles(db, names, center, int(dim), model_name, model_digest,
+                                  prefix_version, ancestors=ancestors)
             _rerank_cached_corpus(db, new_config, names, center, int(dim), model_name, model_digest, prefix_version)
         else:
             affected = set()
             for tid in changed_tags:
-                _rebuild_one_profile(db, tid, names, center, int(dim), model_name, model_digest, prefix_version)
+                _rebuild_one_profile(db, tid, names, center, int(dim), model_name, model_digest,
+                                     prefix_version, ancestors)
                 affected.update(_update_tag_scores(db, tid, new_config, names, center, int(dim), model_name, model_digest, prefix_version))
             _refresh_suggestions_for_items(db, affected, model_name, model_digest, new_config["cfg"])
         db.commit()
@@ -1724,6 +1761,7 @@ def _semantic_options(stash, cfg, plugin_dir, core):
     raw = core.plugin_settings(stash, plugin_dir, core.AI_ID)
     out = dict(cfg)
     out["text_semantics_translate"] = bool(raw.get("text_semantics_translate"))
+    out["text_semantics_child_no_teach"] = bool(raw.get("text_semantics_child_no_teach"))
     out["text_semantics_target_language"] = str(raw.get("text_semantics_target_language") or
                                                    raw.get("tag_matching_language") or "en").strip()
     def number(key, default, low, high):
@@ -1886,10 +1924,13 @@ def evaluate_captions(stash, cfg, plugin_dir, preview=False, limit=None):
         dim = len(health)
         core = __import__("btt_core")
         cfg = _semantic_options(stash, cfg, plugin_dir, core)
+        tag_ancestor_links = core.tag_ancestors(stash, refresh=True)
         _tag_map, excluded = core.tag_lookup(stash, cfg, plugin_dir)
         tag_rows = _tag_names(stash, refresh=True)
         names = {str(tag["id"]): tag for tag in tag_rows if tag.get("name")}
         excluded = {str(x) for x in excluded}
+        ancestors = _profile_ancestors(tag_ancestor_links, names,
+                                      bool(cfg.get("text_semantics_child_no_teach")))
         stage_totals["setup"] = time.perf_counter() - stage
 
         total = stash.call("{ findImages(filter: {per_page: 0}) { count } }")["findImages"]["count"] or 0
@@ -1944,11 +1985,13 @@ def evaluate_captions(stash, cfg, plugin_dir, preview=False, limit=None):
                     extracted_counts[tid] += 1
         coverage, low_coverage_ids = _coverage_snapshot(names, image_counts, extracted_counts)
         names = {tid: tag for tid, tag in names.items() if tid not in excluded}
+        ancestors = _profile_ancestors(tag_ancestor_links, names,
+                                      bool(cfg.get("text_semantics_child_no_teach")))
         for record in records:
             record["excluded"].update(excluded)
         _log("info", "Text semantics caption coverage: %d tag(s) automatically excluded for under 25%% marked text_extracted=True; %d tag(s) have a saved user choice." %
              (len(low_coverage_ids), db.execute("SELECT COUNT(*) FROM semantic_tag_overrides").fetchone()[0]))
-        base_key, model_digest = _evaluation_model_identity(cfg, names, excluded)
+        base_key, model_digest = _evaluation_model_identity(cfg, names, excluded, ancestors)
 
         minimum = int(cfg.get("sound_alike_min_caption_chars", 140))
         caption_entries = [(r["id"], r["caption"]) for r in records if _eligible_caption(r["caption"], minimum)]
@@ -1981,7 +2024,7 @@ def evaluate_captions(stash, cfg, plugin_dir, preview=False, limit=None):
         stage = time.perf_counter()
         corpus_identity = [(r["id"], hashlib.sha256(r["caption"].encode("utf-8")).hexdigest(), sorted(r["tags"])) for r in records]
         corpus_hash = hashlib.sha256(json.dumps(corpus_identity, separators=(",", ":")).encode("utf-8")).hexdigest()
-        saved_semantic = _saved_semantic_config(cfg, names, excluded)
+        saved_semantic = _saved_semantic_config(cfg, names, excluded, ancestors)
         if not preview:
             db.execute("DELETE FROM semantic_items")
             for record in records:
@@ -1999,11 +2042,13 @@ def evaluate_captions(stash, cfg, plugin_dir, preview=False, limit=None):
             db.execute("INSERT OR REPLACE INTO semantic_state(id,model_name,model_digest,dim,prefix_version,center,center_sig,vocabulary_sig,corpus_sig,config) VALUES(1,?,?,?,?,?,?,?,?,?)",
                        (model, model_digest, dim, _EMBED_PREFIX_VERSION, json.dumps(center), center_sig,
                         vocabulary_sig, corpus_hash, config_json))
-            profile_stats = _rebuild_all_profiles(db, saved_semantic["names"], center, dim, model, model_digest, _EMBED_PREFIX_VERSION)
+            profile_stats = _rebuild_all_profiles(db, saved_semantic["names"], center, dim, model, model_digest,
+                                                  _EMBED_PREFIX_VERSION, ancestors=ancestors)
             prototypes = _build_prototypes(saved_semantic["names"], alias_vectors, [],
                 cfg.get("sound_alike_w_max", 0.35), cfg.get("sound_alike_shrinkage_k", 5.0), profile_stats)
         else:
-            profile_stats = _preview_profile_stats(db, records, names, center, dim, model, model_digest, _EMBED_PREFIX_VERSION)
+            profile_stats = _preview_profile_stats(db, records, names, center, dim, model,
+                                                   model_digest, _EMBED_PREFIX_VERSION, ancestors)
             prototypes = _build_prototypes(names, alias_vectors, [],
                 cfg.get("sound_alike_w_max", 0.35), cfg.get("sound_alike_shrinkage_k", 5.0), profile_stats)
         model_key = hashlib.sha256((base_key + "\0" + corpus_hash).encode("utf-8")).hexdigest()
