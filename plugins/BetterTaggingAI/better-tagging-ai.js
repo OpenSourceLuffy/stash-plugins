@@ -2106,6 +2106,7 @@ const plainClick = (e) => {
         await setOnItem(it, "tag_ids", it.tag, "ADD");
         await ask({ mode: "text_semantics_feedback", image_id: it.id, tag_id: it.tag, action: "yes" });
       },
+      listYes: (it) => setOnItem(it, "tag_ids", it.tag, "ADD"),
       no: (it) => ask({ mode: "text_semantics_feedback", image_id: it.id, tag_id: it.tag, action: "no" }),
       undoYes: async (it) => {
         await setOnItem(it, "tag_ids", it.tag, "REMOVE");
@@ -3626,6 +3627,11 @@ const plainClick = (e) => {
     };
     const seen = React.useRef(new Set());
     const semanticHandled = React.useRef(new Map()); // pair key -> answered / skipped
+    const semanticPending = React.useRef([]); // list-view feedback held until the visible set is classified
+    const semanticCommitted = React.useRef(new Set()); // feedback pairs already applied, for correct Undo
+    const semanticFlush = React.useRef(null);
+    const semanticListAction = React.useRef(false);
+    const [semanticPendingCount, setSemanticPendingCount] = React.useState(0);
     const loadingMore = React.useRef(false);
     const start = React.useRef(null);
     const keyOf = M.keyOf;
@@ -3643,13 +3649,40 @@ const plainClick = (e) => {
     const queueOf = React.useRef(null); // which tab (and filter) the cards in the queue are for
     const loadGen = React.useRef(0);    // bumped on a tab switch: a load still running for the last tab is ignored
     React.useEffect(() => () => { loadGen.current += 1; }, []); // (leaving Review: no more looking again)
+    function rememberSemanticBatch() {
+      const key = memoryKey("tags_semantics", only, favOnly);
+      const previous = reviewMemory.get(key);
+      if (previous) reviewMemory.set(key, { ...previous,
+        semanticPending: semanticPending.current,
+        semanticCommitted: [...semanticCommitted.current], at: Date.now() });
+    }
+    async function flushSemanticPending() {
+      if (semanticFlush.current) return semanticFlush.current;
+      const pending = semanticPending.current.slice();
+      if (!pending.length) return;
+      const task = (async () => {
+        await ask({ mode: "text_semantics_feedback", decisions: pending.map(({ image_id, tag_id, action }) => ({ image_id, tag_id, action })) });
+        const completed = new Set(pending);
+        semanticPending.current = semanticPending.current.filter((entry) => !completed.has(entry));
+        pending.forEach((entry) => semanticCommitted.current.add(entry.key));
+        setSemanticPendingCount(semanticPending.current.length);
+        rememberSemanticBatch();
+      })();
+      semanticFlush.current = task;
+      try { await task; }
+      finally { if (semanticFlush.current === task) semanticFlush.current = null; }
+    }
     const load = React.useCallback(async (fresh, recompute) => {
       if (loadingMore.current) return;
       loadingMore.current = true;
       const my = loadGen.current;
       setState((st) => ({ ...st, loading: true }));
       try {
-        const skipKeys = tabKey === "tags_semantics" ? [...semanticHandled.current.keys()] : [...seen.current];
+        if (semanticPending.current.length && tabKey === "tags_semantics" &&
+            (view !== "list" || fresh)) await flushSemanticPending();
+        const skipKeys = tabKey === "tags_semantics"
+          ? [...new Set([...semanticHandled.current.keys(), ...(fresh ? [] : seen.current)])]
+          : [...seen.current];
         const r = await M.load(only, skipKeys, recompute, recompute);
         if (my !== loadGen.current) return; // (you've moved to another tab since)
         if (r.working != null && !(r.items || []).length) {
@@ -3676,7 +3709,7 @@ const plainClick = (e) => {
       } finally {
         if (my === loadGen.current) loadingMore.current = false;
       }
-    }, [only, tabKey, favOnly]);
+    }, [only, tabKey, favOnly, view]);
 
     React.useEffect(() => {
       const mem = reviewMemory.get(memoryKey(tabKey, only, favOnly));
@@ -3691,6 +3724,11 @@ const plainClick = (e) => {
         setCounts(mem.counts);
         setUndo(mem.undo);
         setTotal(mem.total);
+        semanticPending.current = mem.semanticPending || [];
+        setSemanticPendingCount(semanticPending.current.length);
+        semanticCommitted.current = new Set(mem.semanticCommitted || (mem.undo || [])
+          .filter((entry) => entry.kind === "yes" || entry.kind === "no")
+          .map((entry) => keyOf(entry.it)));
         setState({ loading: false });
         return;
       }
@@ -3699,6 +3737,7 @@ const plainClick = (e) => {
       setQueue([]);
       setCounts({ yes: 0, no: 0, skip: 0 });
       setUndo([]);
+      semanticCommitted.current.clear();
       // (Batch view has its own lists: the one-at-a-time list waits until you switch to Swipe or List - loading
       //  both at once made Batch slower)
       if (inBatch) { pendingLoad.current = true; setState({ loading: false }); return; }
@@ -3735,8 +3774,9 @@ const plainClick = (e) => {
       // (only once this tab's own cards are in: not the last tab's, or an empty list mid-load)
       if (state.loading || pendingLoad.current || queueOf.current !== memoryKey(tabKey, only, favOnly)) return;
       reviewMemory.set(memoryKey(tabKey, only, favOnly), { queue, counts, undo, total, seen: [...seen.current],
-        semanticHandled: [...semanticHandled.current.entries()], at: Date.now() });
-    }, [queue, counts, undo, total, state.loading]);
+        semanticHandled: [...semanticHandled.current.entries()], semanticPending: semanticPending.current,
+        semanticCommitted: [...semanticCommitted.current], at: Date.now() });
+    }, [queue, counts, undo, total, state.loading, semanticPendingCount]);
 
     // (for a moment after switching tabs the old tab's cards are still here)
     const shown = queue.filter((it) => (tab === "tags" ? it.tag != null && (tabKey === "tags_poses" ? !!it.pose : !it.pose && (tabKey === "tags_markers") === (it.kind === "marker" && !it.for_scene)) : tab === "new" ? it.sig != null && !it.st && !it.gal && !it.tp && !it.tg
@@ -3745,8 +3785,9 @@ const plainClick = (e) => {
     const cur = shown[0];
     const next = shown[1];
     React.useEffect(() => {
+      if (tabKey === "tags_semantics" && view === "list") return;
       if (!state.loading && queue.length < 6 && total > 0) load(false);
-    }, [queue.length]);
+    }, [queue.length, tabKey, view]);
     const faceCard = (it) => tab === "faces" && it && it.performer != null && (it.kind === "scene" || it.kind === "image");
     const picOf = (it) => (faceCard(it) && cardPics[keyOf(it)]) || it.picture;
     React.useEffect(() => {
@@ -3880,20 +3921,46 @@ const plainClick = (e) => {
         }
       }
       const k = keyOf(one);
-      if (it ? working.has(k) : busy) return;
+      const deferSemanticList = tabKey === "tags_semantics" && view === "list";
+      if ((it && working.has(k)) || (!it && busy) || (deferSemanticList && (busy || semanticListAction.current))) return;
       if (it) setWorking((w) => new Set(w).add(k));
-      else setBusy(true);
+      if (!it || deferSemanticList) setBusy(true);
+      if (deferSemanticList) semanticListAction.current = true;
       try {
-        if (kind === "yes") await M.yes(one);
-        else if (kind === "no") await M.no(one);
-        if (tabKey === "tags_semantics") semanticHandled.current.set(k, kind === "skip" ? "skipped" : "answered");
+        if (deferSemanticList) {
+          if (kind === "yes") await M.listYes(one);
+          if (kind === "yes" || kind === "no") {
+            semanticPending.current.push({ image_id: String(one.id), tag_id: String(one.tag), action: kind, key: k, item: one });
+            setSemanticPendingCount(semanticPending.current.length);
+            rememberSemanticBatch();
+          }
+        } else {
+          if (tabKey === "tags_semantics") await flushSemanticPending();
+          if (kind === "yes") await M.yes(one);
+          else if (kind === "no") await M.no(one);
+        }
+        if (tabKey === "tags_semantics") {
+          semanticHandled.current.set(k, kind === "skip" ? "skipped" : "answered");
+          if (!deferSemanticList) seen.current = new Set(semanticHandled.current.keys());
+        }
         if (kind === "no" && one.kind === "marker" && tabKey === "tags_markers") setInstead(one);
         else if (instead && one.kind === "marker" && one.id === instead.id) setInstead(null);
         setUndo((u) => [...u.slice(-19), { kind, it: one }]);
         setCounts((c) => ({ ...c, [kind]: c[kind] + 1 }));
         if (kind === "no" && String(tabKey).startsWith("tags") && one.name) noTally.current[one.name] = (noTally.current[one.name] || 0) + 1;
-        setQueue((q) => q.filter((x) => keyOf(x) !== k));
-        if (tabKey === "tags_semantics" && kind !== "skip") {
+        if (deferSemanticList) {
+          const remaining = queue.filter((x) => keyOf(x) !== k);
+          setQueue(remaining);
+          if (!remaining.length) {
+            await flushSemanticPending();
+            for (const handledKey of semanticHandled.current.keys()) semanticCommitted.current.add(handledKey);
+            seen.current = new Set(semanticHandled.current.keys());
+            await load(true);
+          }
+        } else {
+          setQueue((q) => q.filter((x) => keyOf(x) !== k));
+        }
+        if (tabKey === "tags_semantics" && !deferSemanticList && kind !== "skip") {
           seen.current = new Set(semanticHandled.current.keys());
           setQueue([]);
           await load(true);
@@ -3902,9 +3969,23 @@ const plainClick = (e) => {
         setState((st) => ({ ...st, note: "Couldn't save that: " + e.message }));
       } finally {
         if (it) setWorking((w) => { const n = new Set(w); n.delete(k); return n; });
-        else setBusy(false);
+        if (!it || deferSemanticList) setBusy(false);
+        if (deferSemanticList) semanticListAction.current = false;
         setDrag(null);
       }
+    }
+
+    async function retrySemanticListBatch() {
+      if (busy) return;
+      setBusy(true);
+      try {
+        await flushSemanticPending();
+        for (const handledKey of semanticHandled.current.keys()) semanticCommitted.current.add(handledKey);
+        seen.current = new Set(semanticHandled.current.keys());
+        await load(true);
+      } catch (e) {
+        setState((st) => ({ ...st, note: "Couldn't save the pending Text Semantics decisions: " + e.message }));
+      } finally { setBusy(false); }
     }
 
     // at the end: work everything out again (new scans, tags, performers),
@@ -4019,12 +4100,32 @@ const plainClick = (e) => {
           return;
         }
         const it = last.it;
+        if (tabKey === "tags_semantics") {
+          const semanticKey = keyOf(it);
+          const pendingIndex = semanticPending.current.findIndex((entry) => entry.key === semanticKey);
+          const canUndoLocally = view === "list" && !semanticCommitted.current.has(semanticKey);
+          if (canUndoLocally) {
+            if (last.kind === "yes") await setOnItem(it, "tag_ids", it.tag, "REMOVE");
+            if (pendingIndex >= 0) {
+              semanticPending.current.splice(pendingIndex, 1);
+              setSemanticPendingCount(semanticPending.current.length);
+              rememberSemanticBatch();
+            }
+            semanticHandled.current.delete(semanticKey);
+            seen.current = new Set([...semanticHandled.current.keys(), ...queue.map((x) => keyOf(x)), semanticKey]);
+            setUndo((u) => u.slice(0, -1));
+            setCounts((c) => ({ ...c, [last.kind]: c[last.kind] - 1 }));
+            setQueue((q) => q.some((x) => keyOf(x) === semanticKey) ? q : [it, ...q]);
+            return;
+          }
+        }
         if (last.kind === "yes") await M.undoYes(it);
         else if (last.kind === "no") await M.undoNo(it);
         setUndo((u) => u.slice(0, -1));
         setCounts((c) => ({ ...c, [last.kind]: c[last.kind] - 1 }));
         if (tabKey === "tags_semantics") {
           semanticHandled.current.delete(keyOf(it));
+          semanticCommitted.current.delete(keyOf(it));
           seen.current = new Set(semanticHandled.current.keys());
           setQueue([]);
           await load(true);
@@ -4126,6 +4227,7 @@ const plainClick = (e) => {
       const no = tab === "check" ? [] : kind === "yes" ? items.filter((it) => batchOff.has(keyOf(it))) : kind === "none" ? items : [];
       try {
         if (M.batchAnswer) {  // (a tab with its own batch answer: Last night)
+          if (tabKey === "tags_semantics") await flushSemanticPending();
           const r = await M.batchAnswer(kind, items, batchOff, keyOf);
           if (tabKey === "tags_semantics") {
             for (const it of items) semanticHandled.current.set(keyOf(it), kind === "skip" ? "skipped" : "answered");
@@ -4307,6 +4409,9 @@ const plainClick = (e) => {
         movingOn || h("div", null, done
           ? `${counts.yes} added · ${counts.no} not them · ${counts.skip} skipped`
           : M.empty),
+        tabKey === "tags_semantics" && semanticPendingCount > 0 && h("div", null, `${semanticPendingCount} Text Semantics decision${semanticPendingCount === 1 ? "" : "s"} waiting to be saved.`),
+        tabKey === "tags_semantics" && semanticPendingCount > 0 && h("button", { type: "button", className: "btn btn-secondary btn-sm",
+          disabled: busy, onClick: retrySemanticListBatch }, busy ? "Saving…" : "Retry updating suggestions"),
         undo.length > 0 && h("button", { type: "button", className: "btn btn-secondary btn-sm", onClick: takeBack }, "↶ Undo last"),
         endButtons());
     } else if (tab === "new") {
@@ -4486,6 +4591,8 @@ const plainClick = (e) => {
     } else if (view === "list") {
       const more = total;
       bodyEl = h(React.Fragment, null,
+        tabKey === "tags_semantics" && semanticPendingCount > 0 && h("div", { className: "bta-fr-meta" },
+          `${semanticPendingCount} Yes/No decision${semanticPendingCount === 1 ? "" : "s"} queued; suggestions refresh when this visible set is classified.`),
         h("div", { className: "bta-fr-grid" },
           shown.map((it) => {
             const k = keyOf(it);
@@ -4505,12 +4612,12 @@ const plainClick = (e) => {
                   : tab === "check" ? (it.what === "p" ? "Face not found" : `${it.score}% of look-alikes`)
                   : `${pct(it.score)} · ${it.near}/20 look-alikes`),
               h("div", { className: "bta-fr-tile-actions" },
-                h("button", { type: "button", className: "bta-fr-tile-btn no", disabled: saving, onClick: () => answer("no", it) },
+                h("button", { type: "button", className: "bta-fr-tile-btn no", disabled: saving || (tabKey === "tags_semantics" && view === "list" && busy), onClick: () => answer("no", it) },
                   M.listNo || (tab === "faces" ? "✕ Not them" : "✕ No")),
-                h("button", { type: "button", className: "bta-fr-tile-btn yes", disabled: saving, onClick: () => answer("yes", it) },
+                h("button", { type: "button", className: "bta-fr-tile-btn yes", disabled: saving || (tabKey === "tags_semantics" && view === "list" && busy), onClick: () => answer("yes", it) },
                   M.listYes || "✓ Add")));
           })),
-        more > 0 && h("button", { type: "button", className: "bta-fr-more", disabled: state.loading,
+        more > 0 && h("button", { type: "button", className: "bta-fr-more", disabled: state.loading || busy,
           onClick: () => load(false) }, state.loading ? "Loading…" : `Show more (${more} left)`),
         more === 0 && h("div", { className: "bta-fr-empty bta-fr-endlist" }, "That's all of them for now.", endButtons()));
     } else {
