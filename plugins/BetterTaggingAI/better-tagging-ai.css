@@ -1825,6 +1825,18 @@ body.mui-light .bta-batch-foot { background: linear-gradient(to bottom, transpar
 .bta-setup-check.fail { border-color: rgba(224, 86, 79, 0.5); }
 .bta-setup-title { font-weight: 600; }
 .bta-setup-detail { font-size: 0.85rem; opacity: 0.75; overflow-wrap: anywhere; }
+.bta-semantic-health { display: block; padding: 14px 16px; }
+.bta-semantic-health h4 { margin: 14px 0 5px; font-size: 1rem; }
+.bta-semantic-health p { margin-bottom: 8px; }
+.bta-semantic-choice { margin: 10px 0; padding: 10px 12px; border-left: 3px solid var(--primary, #3d8bfd);
+  border-radius: 0 10px 10px 0; background: rgba(61, 139, 253, 0.09); font-size: 0.9rem; }
+.bta-semantic-choice strong { display: block; margin-bottom: 3px; }
+.bta-semantic-stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 175px), 1fr)); gap: 8px; margin: 10px 0; }
+.bta-semantic-stats > div { display: flex; flex-direction: column; gap: 2px; min-width: 0; padding: 9px 11px; border-radius: 10px;
+  background: rgba(128, 128, 128, 0.08); font-variant-numeric: tabular-nums; }
+.bta-semantic-stats strong { font-size: 1.02rem; }
+.bta-semantic-stats small { opacity: 0.75; line-height: 1.3; }
+.bta-semantic-actions { margin: 10px 0; }
 .bta-setup-fix { margin-top: 4px; font-size: 0.85rem; overflow-wrap: anywhere; }
 .bta-setup-fix::before { content: "How to fix: "; font-weight: 700; }
 .bta-setup-log { font-size: 0.8rem; padding: 6px 0; border-bottom: 1px solid rgba(128, 128, 128, 0.15); overflow-wrap: anywhere; }

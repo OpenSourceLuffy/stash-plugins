@@ -27,9 +27,9 @@ import urllib.request
 
 _MODEL_DIGEST_MEMORY = {}
 _TAG_MEMORY = {}
-_SCORER_REVISION = 1
+_SCORER_REVISION = 3
 _EMBED_PREFIX = "task: classification | query: "
-_EMBED_PREFIX_VERSION = "classification-query-v1"
+_EMBED_PREFIX_VERSION = "classification-query-v2-mean-pc1"
 
 
 @contextlib.contextmanager
@@ -935,6 +935,129 @@ def _caption_vector(vectors, dim):
     return _unit_vector(math.fsum(vector[i] for vector in vectors) / len(vectors) for i in range(dim))
 
 
+def _fit_shared_directions(caption_vectors, dim, sample_limit=1024, iterations=32):
+    """Fit corpus mean and strongest centered direction, weighting each caption once."""
+    rng = random.Random(0xE6BED)
+    total_captions = 0
+    total_chunks = 0
+    mean_sum = array.array("d", [0.0]) * dim
+    sample = []
+    for iid in sorted(caption_vectors):
+        vectors = [vector for vector in caption_vectors[iid] if vector is not None and len(vector) == dim]
+        if not vectors:
+            continue
+        total_chunks += len(vectors)
+        vector = _caption_vector(vectors, dim)
+        if vector is None:
+            continue
+        total_captions += 1
+        for index, value in enumerate(vector):
+            mean_sum[index] += float(value)
+        if len(sample) < sample_limit:
+            sample.append(array.array("d", vector))
+        else:
+            slot = rng.randrange(total_captions)
+            if slot < sample_limit:
+                sample[slot] = array.array("d", vector)
+    mean = [value / max(total_captions, 1) for value in mean_sum]
+    centered = [[float(vector[index]) - mean[index] for index in range(dim)] for vector in sample]
+    direction = None
+    if len(centered) >= 2:
+        power_rng = random.Random(0xC0A51)
+        direction = _unit_vector(power_rng.uniform(-1.0, 1.0) for _ in range(dim))
+        for _ in range(iterations):
+            accumulated = [0.0] * dim
+            for row in centered:
+                projection = _dot(row, direction)
+                for index, value in enumerate(row):
+                    accumulated[index] += projection * value
+            updated = _unit_vector(accumulated)
+            if updated is None:
+                direction = None
+                break
+            if abs(_dot(updated, direction)) >= 1.0 - 1e-9:
+                direction = updated
+                break
+            direction = updated
+        # Keep the shared direction independent of the global mean axis.
+        mean_axis = _unit_vector(mean)
+        if direction is not None and mean_axis is not None:
+            direction = _unit_vector(direction[index] - _dot(direction, mean_axis) * mean_axis[index]
+                                     for index in range(dim))
+    return {"method": "subtract-global-mean-and-top-centered-pc-v1", "captions": total_captions,
+            "input_chunks": total_chunks, "pc_sample_captions": len(sample), "pc_iterations": iterations,
+            "mean": mean, "pc1": list(direction) if direction is not None else None}
+
+
+def _saved_shared_directions(db, model, digest, dim):
+    row = db.execute("SELECT center FROM semantic_state WHERE id=1 AND model_name=? AND model_digest=? "
+                     "AND dim=? AND prefix_version=?", (model, digest, dim, _EMBED_PREFIX_VERSION)).fetchone()
+    if not row:
+        return None
+    try:
+        transform = json.loads(row[0] or "{}") or {}
+        if transform.get("method") == "subtract-global-mean-and-top-centered-pc-v1":
+            return transform
+    except (TypeError, ValueError):
+        pass
+    return None
+
+
+def _remove_shared_directions(vector, transform):
+    if vector is None:
+        return None
+    mean = transform.get("mean") or ()
+    if len(mean) != len(vector):
+        return _unit_vector(vector)
+    adjusted = [float(value) - float(mean[index]) for index, value in enumerate(vector)]
+    direction = transform.get("pc1") or ()
+    if len(direction) == len(adjusted):
+        projection = _dot(adjusted, direction)
+        adjusted = [value - projection * float(direction[index]) for index, value in enumerate(adjusted)]
+    return _unit_vector(adjusted)
+
+
+def _transform_caption_vectors(caption_vectors, transform):
+    transformed = {}
+    for iid, vectors in caption_vectors.items():
+        output = []
+        for vector in vectors:
+            adjusted = _remove_shared_directions(vector, transform)
+            if adjusted is not None:
+                output.append(adjusted)
+        transformed[str(iid)] = output
+    return transformed
+
+
+def _save_transformed_caption_cache(db, raw_vectors, entries, model, digest, dim, transform):
+    transformed = _transform_caption_vectors(raw_vectors, transform)
+    rows = []
+    for iid, text in entries:
+        vectors = transformed.get(str(iid)) or []
+        if vectors:
+            rows.append(("caption", str(iid), hashlib.sha256(text.encode("utf-8")).hexdigest(),
+                         model, digest, dim, _EMBED_PREFIX_VERSION, _encode_vectors(vectors)))
+    db.executemany("INSERT OR REPLACE INTO text_embeddings(kind,item_key,text_hash,model_name,model_digest,dim,prefix_version,vec) VALUES(?,?,?,?,?,?,?,?)",
+                   rows)
+    db.commit()
+    return transformed
+
+
+def _migrate_feedback_vectors(db, model, digest, dim, transform):
+    """Transform v1 Yes/No snapshots once so existing review history survives v2."""
+    old_prefix = "classification-query-v1"
+    rows = db.execute("SELECT image_id,tag_id,vec FROM semantic_feedback "
+                      "WHERE model_name=? AND model_digest=? AND dim=? AND prefix_version=?",
+                      (model, digest, dim, old_prefix)).fetchall()
+    for iid, tid, blob in rows:
+        vector = _unit_vector(_decode_sum(blob, dim))
+        adjusted = _remove_shared_directions(vector, transform)
+        if adjusted is not None:
+            db.execute("UPDATE semantic_feedback SET vec=?,prefix_version=? WHERE image_id=? AND tag_id=?",
+                       (_encode_sum(adjusted), _EMBED_PREFIX_VERSION, iid, tid))
+    return len(rows)
+
+
 def _text_chunks(value, size=1200, overlap=180):
     value = _text(value)
     if not value:
@@ -1083,6 +1206,17 @@ def _build_prototypes(tag_names, records=(), profile_stats=None):
     return prototypes
 
 
+def _negative_shrinkage(negative_count):
+    """Shrink the explicit-No penalty until a tag has several negative examples."""
+    count = max(0, int(negative_count or 0))
+    return 0.5 * count / (count + 3.0) if count else 0.0
+
+
+def _negative_adjusted_score(positive_score, negative_score, negative_count):
+    """Use trusted tag examples, with a cautious penalty from explicit No answers."""
+    return positive_score - _negative_shrinkage(negative_count) * max(0.0, negative_score)
+
+
 def _score_record(record, prototypes, excluded_ids, cfg, include_below_threshold=False, include_all=False):
     minimum = int(cfg.get("sound_alike_min_caption_chars", 140))
     text = record.get("caption") or ""
@@ -1099,9 +1233,7 @@ def _score_record(record, prototypes, excluded_ids, cfg, include_below_threshold
         positive_score = max(_dot(query, info["centroid"]) for query in vectors)
         negative_score = max((_dot(query, info["negative_centroid"]) for query in vectors), default=0.0) \
             if info.get("negative_centroid") is not None else 0.0
-        penalty = (0.5 * (info.get("negative_count", 0) / (info.get("negative_count", 0) + 3.0)) * max(0.0, negative_score)
-                   if info.get("negative_count", 0) else 0.0)
-        score = positive_score - penalty
+        score = _negative_adjusted_score(positive_score, negative_score, info.get("negative_count", 0))
         if score < medium:
             if not (include_below_threshold or include_all):
                 continue
@@ -1488,9 +1620,8 @@ def refresh_live_corpus(stash, cfg, plugin_dir, have, globally_excluded, live_up
 
         config_json = json.dumps(new_config, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
         vocabulary_sig = hashlib.sha256(json.dumps(sorted(new_config["names"]), separators=(",", ":")).encode("utf-8")).hexdigest()
-        center_sig = hashlib.sha256(b"null").hexdigest()
-        db.execute("UPDATE semantic_state SET center='null',center_sig=?,vocabulary_sig=?,config=? WHERE id=1",
-                   (center_sig, vocabulary_sig, config_json))
+        db.execute("UPDATE semantic_state SET vocabulary_sig=?,config=? WHERE id=1",
+                   (vocabulary_sig, config_json))
 
         if vocabulary_changed or exclusions_changed or config_changed or eligibility_changed:
             _rebuild_all_profiles(db, names, int(dim), model_name, model_digest,
@@ -1750,10 +1881,23 @@ def evaluate_captions(stash, cfg, plugin_dir, preview=False, limit=None):
         minimum = int(cfg.get("sound_alike_min_caption_chars", 140))
         caption_entries = [(r["id"], r["caption"]) for r in records if _eligible_caption(r["caption"], minimum)]
         stage = time.perf_counter()
-        caption_vectors, caption_new = _ensure_vector_cache(db, cfg["ai"]["url"], "caption", caption_entries, model, model_digest, dim)
+        raw_caption_vectors, caption_new = _ensure_vector_cache(db, cfg["ai"]["url"], "caption_raw", caption_entries, model, model_digest, dim)
         stage_totals["caption_embedding"] = time.perf_counter() - stage
         _log("info", "Text semantics caption embedding cache: %d caption(s) embedded, %d caption cache hit(s)." %
              (caption_new, len(caption_entries) - caption_new))
+        stage = time.perf_counter()
+        transform = _saved_shared_directions(db, model, model_digest, dim)
+        if transform is None:
+            transform = _fit_shared_directions(raw_caption_vectors, dim)
+        if preview:
+            caption_vectors = _transform_caption_vectors(raw_caption_vectors, transform)
+        else:
+            caption_vectors = _save_transformed_caption_cache(
+                db, raw_caption_vectors, caption_entries, model, model_digest, dim, transform)
+            _migrate_feedback_vectors(db, model, model_digest, dim, transform)
+        stage_totals["shared_direction_removal"] = time.perf_counter() - stage
+        _log("info", "Text semantics removed the global mean and strongest centered direction from %d captions (%d chunks; PC fit sample %d captions)." %
+             (transform["captions"], transform["input_chunks"], transform["pc_sample_captions"]))
         for record in records:
             if _eligible_caption(record["caption"], minimum):
                 record["vectors"] = caption_vectors.get(record["id"], [])
@@ -1775,10 +1919,11 @@ def evaluate_captions(stash, cfg, plugin_dir, preview=False, limit=None):
                             json.dumps(sorted(record["excluded"])), int(_eligible_caption(record["caption"], minimum)),
                             int(bool(record["caption_original"])), caption_chars, record["updated_at"]))
             vocabulary_sig = hashlib.sha256(json.dumps(sorted(saved_semantic["names"]), separators=(",", ":")).encode("utf-8")).hexdigest()
-            center_sig = hashlib.sha256(b"null").hexdigest()
+            center_json = json.dumps(transform, separators=(",", ":"))
+            center_sig = hashlib.sha256(center_json.encode("utf-8")).hexdigest()
             config_json = json.dumps(saved_semantic, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
             db.execute("INSERT OR REPLACE INTO semantic_state(id,model_name,model_digest,dim,prefix_version,center,center_sig,vocabulary_sig,corpus_sig,config) VALUES(1,?,?,?,?,?,?,?,?,?)",
-                       (model, model_digest, dim, _EMBED_PREFIX_VERSION, "null", center_sig, vocabulary_sig, corpus_hash, config_json))
+                       (model, model_digest, dim, _EMBED_PREFIX_VERSION, center_json, center_sig, vocabulary_sig, corpus_hash, config_json))
             profile_stats = _rebuild_all_profiles(db, saved_semantic["names"], dim, model, model_digest,
                                                   _EMBED_PREFIX_VERSION, ancestors=ancestors)
             prototypes = _build_prototypes(saved_semantic["names"], profile_stats=profile_stats)
@@ -1900,11 +2045,618 @@ def review_snapshot(plugin_dir):
         db.close()
 
 
+def _semantic_review_profiles(db):
+    """The current caption-only tag profiles and a key for their cached reviews."""
+    state = db.execute("SELECT model_name,model_digest,dim,prefix_version,corpus_sig,config "
+                       "FROM semantic_state WHERE id=1").fetchone()
+    if not state:
+        return None
+    model, digest, dim, prefix_version, corpus_sig, saved_json = state
+    saved = json.loads(saved_json or "{}")
+    names = {str(tid): tag for tid, tag in (saved.get("names") or {}).items()}
+    profiles = _profile_map(db, int(dim))
+    feedback_updated = db.execute("SELECT COALESCE(MAX(updated),0) FROM semantic_feedback").fetchone()[0]
+    saved_cfg = saved.get("cfg") or {}
+    sig_data = ["caption-tag-review-v1", str(model), str(digest), int(dim), str(prefix_version), str(corpus_sig),
+                round(float(feedback_updated or 0), 6),
+                sorted((tid, p["pos_count"], p["neg_count"]) for tid, p in profiles.items()),
+                sorted(str(tid) for tid in saved.get("excluded") or []),
+                saved.get("ancestors") or {},
+                float(saved_cfg.get("sound_alike_medium_threshold", 0.35)),
+                float(saved_cfg.get("sound_alike_high_threshold", 0.45))]
+    signature = hashlib.sha256(json.dumps(sig_data, separators=(",", ":")).encode("utf-8")).hexdigest()
+    return {"model": model, "digest": digest, "dim": int(dim), "prefix_version": prefix_version,
+            "saved": saved, "names": names, "profiles": profiles, "signature": signature}
+
+
+def _semantic_review_cache(plugin_dir, name, signature):
+    path = os.path.join(plugin_dir, name)
+    try:
+        with open(path, encoding="utf-8") as fh:
+            cached = json.load(fh)
+        if cached.get("signature") == signature:
+            return cached.get("items") or []
+    except (OSError, ValueError, AttributeError):
+        pass
+    return None
+
+
+def _save_semantic_review_cache(plugin_dir, name, signature, items):
+    path = os.path.join(plugin_dir, name)
+    tmp = "%s.%s.tmp" % (path, os.getpid())
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump({"signature": signature, "items": items}, fh, ensure_ascii=False)
+    os.replace(tmp, path)
+
+
+def semantic_check_candidates(plugin_dir):
+    """Caption-based outliers among existing image tags, scored leave-one-out."""
+    path_name = "semantic_check_cache.json"
+    db = _db(plugin_dir)
+    try:
+        db.execute("BEGIN")
+        state = _semantic_review_profiles(db)
+        if not state:
+            raise RuntimeError("Run Text Semantics evaluation before reviewing semantic tag assignments.")
+        cached = _semantic_review_cache(plugin_dir, path_name, state["signature"])
+        if cached is not None:
+            return cached, state["names"], state["saved"].get("excluded") or []
+
+        dim, profiles = state["dim"], state["profiles"]
+        names = state["names"]
+        excluded = {str(tid) for tid in state["saved"].get("excluded") or []}
+        ancestors = state["saved"].get("ancestors") or {}
+        minimum = float((state["saved"].get("cfg") or {}).get("sound_alike_medium_threshold", 0.35))
+        scored_by_tag = {}
+        records = db.execute(
+            "SELECT i.item_id,i.tags,i.excluded,e.vec FROM semantic_items i "
+            "JOIN text_embeddings e ON e.kind='caption' AND e.item_key=i.item_id "
+            "AND e.text_hash=i.caption_hash AND e.model_name=? AND e.model_digest=? "
+            "AND e.dim=? AND e.prefix_version=? WHERE i.eligible=1",
+            (state["model"], state["digest"], dim, state["prefix_version"])).fetchall()
+        for iid, tags_json, _item_excluded_json, blob in records:
+            vectors = _decode_vectors(blob, dim)
+            vector = _caption_vector(vectors, dim)
+            if vector is None:
+                continue
+            tags = {str(tid) for tid in json.loads(tags_json or "[]")}
+            for tid in tags - excluded:
+                if tid not in names:
+                    continue
+                profile = profiles.get(tid) or {}
+                count = int(profile.get("pos_count") or 0)
+                # A handful of other captions is not enough to judge an assignment.
+                if count < 7:
+                    continue
+                total = profile.get("pos_sum") or array.array("d", [0.0]) * dim
+                centroid = _unit_vector((total[i] - vector[i]) / (count - 1) for i in range(dim))
+                if centroid is None:
+                    continue
+                positive = max(_dot(query, centroid) for query in vectors)
+                neg_count = int(profile.get("neg_count") or 0)
+                neg_centroid = (_unit_vector(value / neg_count for value in profile.get("neg_sum", ()))
+                                if neg_count else None)
+                negative = max((_dot(query, neg_centroid) for query in vectors), default=0.0) if neg_centroid else 0.0
+                score = _negative_adjusted_score(positive, negative, neg_count)
+                scored_by_tag.setdefault(tid, []).append((score, str(iid), count - 1))
+
+        found = []
+        for tid, rows in scored_by_tag.items():
+            rows.sort(key=lambda row: row[0])
+            # Only flag outliers where the tag itself has a reasonably coherent caption profile.
+            median = rows[len(rows) // 2][0]
+            outliers = [row for row in rows if row[0] < minimum]
+            if median < minimum or len(outliers) > max(2, len(rows) // 10):
+                continue
+            found.extend([[iid, tid, round(score, 5), count] for score, iid, count in outliers])
+        found.sort(key=lambda row: (row[2], int(row[1]), int(row[0])))
+        _save_semantic_review_cache(plugin_dir, path_name, state["signature"], found)
+        return found, names, sorted(excluded)
+    finally:
+        db.close()
+
+
+def semantic_similar_tag_pairs(plugin_dir):
+    """Caption-only pairs whose learned tag prototypes point in similar directions."""
+    path_name = "semantic_similar_cache.json"
+    db = _db(plugin_dir)
+    try:
+        db.execute("BEGIN")
+        state = _semantic_review_profiles(db)
+        if not state:
+            raise RuntimeError("Run Text Semantics evaluation before reviewing semantically similar tags.")
+        cached = _semantic_review_cache(plugin_dir, path_name, state["signature"])
+        if cached is not None:
+            return cached
+
+        names, profiles = state["names"], state["profiles"]
+        saved = state["saved"]
+        excluded = {str(tid) for tid in saved.get("excluded") or []}
+        ancestors = saved.get("ancestors") or {}
+        high = float((saved.get("cfg") or {}).get("sound_alike_high_threshold", 0.45))
+        threshold = max(0.55, high)
+        prototypes = {}
+        for tid, profile in profiles.items():
+            count = int(profile.get("pos_count") or 0)
+            if tid in excluded or tid not in names or count < 6:
+                continue
+            positive = _unit_vector(value / count for value in profile.get("pos_sum", ()))
+            if positive is None:
+                continue
+            neg_count = int(profile.get("neg_count") or 0)
+            negative = (_unit_vector(value / neg_count for value in profile.get("neg_sum", ()))
+                        if neg_count else None)
+            shrink = _negative_shrinkage(neg_count)
+            adjusted = _unit_vector(positive[i] - shrink * negative[i] for i in range(len(positive))) if negative else positive
+            if adjusted is not None:
+                prototypes[tid] = (adjusted, count)
+
+        tag_ids = sorted(prototypes, key=lambda tid: int(tid))
+        nearest = {tid: [] for tid in tag_ids}
+        for index, a in enumerate(tag_ids):
+            va = prototypes[a][0]
+            for b in tag_ids[index + 1:]:
+                if b in ancestors.get(a, ()) or a in ancestors.get(b, ()):
+                    continue
+                score = _dot(va, prototypes[b][0])
+                if score >= threshold:
+                    nearest[a].append((score, b))
+                    nearest[b].append((score, a))
+
+        pairs = {}
+        for tid, rows in nearest.items():
+            for score, other in sorted(rows, key=lambda row: (-row[0], int(row[1])))[:5]:
+                a, b = sorted((tid, other), key=lambda value: int(value))
+                pairs[(a, b)] = max(score, pairs.get((a, b), 0.0))
+        result = []
+        for (a, b), score in pairs.items():
+            count_a, count_b = prototypes[a][1], prototypes[b][1]
+            result.append({"a": a, "b": b, "cosine": round(score, 5),
+                           "count_a": count_a, "count_b": count_b})
+        result.sort(key=lambda row: (-row["cosine"], int(row["a"]), int(row["b"])))
+        _save_semantic_review_cache(plugin_dir, path_name, state["signature"], result)
+        return result
+    finally:
+        db.close()
+
+
+def _distribution(values):
+    """Small, stable summary of a sampled cosine distribution."""
+    if not values:
+        return {"n": 0}
+    ordered = sorted(float(value) for value in values)
+
+    def percentile(pct):
+        return round(ordered[min(len(ordered) - 1, int((len(ordered) - 1) * pct))], 4)
+
+    return {"n": len(ordered), "min": round(ordered[0], 4), "p10": percentile(0.10),
+            "median": percentile(0.50), "p90": percentile(0.90), "max": round(ordered[-1], 4),
+            "ge_090_pct": round(100 * sum(value >= 0.90 for value in ordered) / len(ordered), 1)}
+
+
+def _evenly_spaced(values, limit):
+    if len(values) <= limit:
+        return list(values)
+    step = (len(values) - 1) / max(1, limit - 1)
+    return [values[round(index * step)] for index in range(limit)]
+
+
+def _caption_tag_feedback_experiment(db, model, digest, dim, prefix, names, excluded, ancestors):
+    """Compare a single centroid with and without its explicit No-example penalty."""
+    tag_ids = {tid for tid, tag in names.items()
+               if str(tag.get("name") or "").startswith("Captions:") and tid not in excluded}
+    if not tag_ids:
+        return {"status": "no_caption_tags", "message": "No teachable tags named 'Captions: ...' were found."}
+
+    teachable_names = set(names) - set(excluded)
+    positive_rows = {tid: [] for tid in tag_ids}
+    item_data = {}
+    rows = db.execute(
+        "SELECT i.item_id,i.tags,e.vec FROM semantic_items i JOIN text_embeddings e "
+        "ON e.kind='caption' AND e.item_key=i.item_id AND e.text_hash=i.caption_hash "
+        "AND e.model_name=? AND e.model_digest=? AND e.dim=? AND e.prefix_version=? "
+        "WHERE i.eligible=1 ORDER BY i.item_id", (model, digest, dim, prefix))
+    for iid, tags_json, blob in rows:
+        iid = str(iid)
+        try:
+            chunks = _decode_vectors(blob, dim)
+            mean = _caption_vector(chunks, dim)
+            if mean is None:
+                continue
+            memberships = _profile_memberships(json.loads(tags_json or "[]"), teachable_names, ancestors) & tag_ids
+        except (ValueError, TypeError, json.JSONDecodeError, OverflowError):
+            continue
+        if not memberships:
+            continue
+        item_data[iid] = {"chunks": chunks, "tags": memberships}
+        for tid in memberships:
+            positive_rows[tid].append((iid, mean))
+
+    no_rows = {tid: [] for tid in tag_ids}
+    no_pairs = set()
+    for iid, tid, feedback_blob, caption_blob in db.execute(
+            "SELECT f.image_id,f.tag_id,f.vec,e.vec FROM semantic_feedback f "
+            "JOIN semantic_items i ON i.item_id=f.image_id "
+            "JOIN text_embeddings e ON e.kind='caption' AND e.item_key=i.item_id "
+            "AND e.text_hash=i.caption_hash AND e.model_name=f.model_name AND e.model_digest=f.model_digest "
+            "AND e.dim=f.dim AND e.prefix_version=f.prefix_version AND f.caption_hash=i.caption_hash "
+            "WHERE f.label='no' AND f.model_name=? AND f.model_digest=? AND f.dim=? AND f.prefix_version=? "
+            "AND i.eligible=1 ORDER BY f.image_id,f.tag_id", (model, digest, dim, prefix)):
+        iid, tid = str(iid), str(tid)
+        if tid not in tag_ids:
+            continue
+        try:
+            negative = _unit_vector(_decode_sum(feedback_blob, dim))
+            chunks = _decode_vectors(caption_blob, dim)
+            if negative is None or not chunks:
+                continue
+        except (ValueError, TypeError, OverflowError):
+            continue
+        no_rows[tid].append((iid, negative, chunks))
+        no_pairs.add((iid, tid))
+
+    per_tag_limit = 30
+    minimum_train_positives = 6
+    minimum_train_no_examples = 3
+    models, heldout_positive, tag_results = {}, {}, []
+    conflicting_no_rows = 0
+    for tid in sorted(tag_ids, key=lambda value: (0, int(value)) if value.isdigit() else (1, value)):
+        positives = positive_rows.get(tid) or []
+        positive_ids = {iid for iid, _vector in positives}
+        clean_no = [row for row in (no_rows.get(tid) or []) if row[0] not in positive_ids]
+        conflicting_no_rows += len(no_rows.get(tid) or []) - len(clean_no)
+        no_holdout_count = min(per_tag_limit, max(0, len(clean_no) - minimum_train_no_examples))
+        heldout_no = _evenly_spaced(clean_no, no_holdout_count) if no_holdout_count else []
+        heldout_no_ids = {row[0] for row in heldout_no}
+        positive_candidates = [row for row in positives if row[0] not in heldout_no_ids]
+        available_positive_holdout = max(
+            0, len(positive_candidates) - minimum_train_positives)
+        positive_holdout_count = min(per_tag_limit, available_positive_holdout)
+        heldout_pos = _evenly_spaced(positive_candidates, positive_holdout_count) if positive_holdout_count else []
+        heldout_pos_ids = {row[0] for row in heldout_pos}
+
+        train_pos = [row for row in positives if row[0] not in heldout_pos_ids | heldout_no_ids]
+        if len(train_pos) < minimum_train_positives:
+            continue
+        positive_sum = array.array("d", [0.0]) * dim
+        for _iid, vector in train_pos:
+            for index, value in enumerate(vector):
+                positive_sum[index] += value
+        positive_centroid = _unit_vector(value / len(train_pos) for value in positive_sum)
+        if positive_centroid is None:
+            continue
+
+        train_no = [row for row in clean_no if row[0] not in heldout_no_ids | heldout_pos_ids]
+        negative_centroid = None
+        if train_no:
+            negative_sum = array.array("d", [0.0]) * dim
+            for _iid, vector, _chunks in train_no:
+                for index, value in enumerate(vector):
+                    negative_sum[index] += value
+            negative_centroid = _unit_vector(value / len(train_no) for value in negative_sum)
+        model_data = {"positive": positive_centroid, "negative": negative_centroid,
+                      "negative_count": len(train_no), "positive_count": len(train_pos)}
+        models[tid] = model_data
+
+        positive_only_scores, adjusted_positive_scores = [], []
+        for iid, _vector in heldout_pos:
+            item = item_data.get(iid)
+            if not item:
+                continue
+            positive_score = max(_dot(chunk, positive_centroid) for chunk in item["chunks"])
+            negative_score = max((_dot(chunk, negative_centroid) for chunk in item["chunks"]), default=0.0) \
+                if negative_centroid else 0.0
+            positive_only_scores.append(positive_score)
+            adjusted_positive_scores.append(
+                _negative_adjusted_score(positive_score, negative_score, len(train_no)))
+            heldout_positive.setdefault(iid, item)
+
+        no_only_scores, adjusted_no_scores = [], []
+        for iid, _vector, chunks in heldout_no:
+            positive_score = max(_dot(chunk, positive_centroid) for chunk in chunks)
+            negative_score = max((_dot(chunk, negative_centroid) for chunk in chunks), default=0.0) \
+                if negative_centroid else 0.0
+            no_only_scores.append(positive_score)
+            adjusted_no_scores.append(
+                _negative_adjusted_score(positive_score, negative_score, len(train_no)))
+
+        def pairwise_auc(positive_scores, negative_scores):
+            if not positive_scores or not negative_scores:
+                return None
+            wins = sum(1.0 if pos > neg else 0.5 if pos == neg else 0.0
+                       for pos in positive_scores for neg in negative_scores)
+            return round(wins / (len(positive_scores) * len(negative_scores)), 4)
+
+        positive_auc = pairwise_auc(positive_only_scores, no_only_scores)
+        adjusted_auc = pairwise_auc(adjusted_positive_scores, adjusted_no_scores)
+        tag_results.append({"tag_id": tid, "name": str((names.get(tid) or {}).get("name") or tid),
+                            "training_positives": len(train_pos), "training_no_examples": len(train_no),
+                            "heldout_positives": len(positive_only_scores), "heldout_no_examples": len(no_only_scores),
+                            "positive_only_auc": positive_auc, "with_no_penalty_auc": adjusted_auc,
+                            "with_no_penalty_auc_change": (round(adjusted_auc - positive_auc, 4)
+                                                            if adjusted_auc is not None and positive_auc is not None else None),
+                            "positive_only_positive_scores": _distribution(positive_only_scores),
+                            "positive_only_no_scores": _distribution(no_only_scores),
+                            "with_no_positive_scores": _distribution(adjusted_positive_scores),
+                            "with_no_no_scores": _distribution(adjusted_no_scores)})
+
+    valid_auc = [row for row in tag_results if row["positive_only_auc"] is not None]
+    positive_total = sum(row["heldout_positives"] for row in tag_results)
+    no_total = sum(row["heldout_no_examples"] for row in tag_results)
+    auc_positive_total = sum(row["heldout_positives"] for row in valid_auc)
+    auc_no_total = sum(row["heldout_no_examples"] for row in valid_auc)
+    auc_pair_total = sum(row["heldout_positives"] * row["heldout_no_examples"] for row in valid_auc)
+
+    def macro_auc(key):
+        values = [row[key] for row in valid_auc if row[key] is not None]
+        return round(sum(values) / len(values), 4) if values else None
+
+    def weighted_auc(key):
+        pairs = [(row[key], row["heldout_positives"] * row["heldout_no_examples"])
+                 for row in valid_auc if row[key] is not None]
+        total = sum(weight for _value, weight in pairs)
+        return round(sum(value * weight for value, weight in pairs) / total, 4) if total else None
+
+    co_tag_cases = []
+    for iid in sorted(heldout_positive):
+        item = heldout_positive[iid]
+        candidate_scores = []
+        for tid, model_data in models.items():
+            if tid in item["tags"] or (iid, tid) in no_pairs:
+                continue
+            positive_score = max(_dot(chunk, model_data["positive"]) for chunk in item["chunks"])
+            negative_score = max((_dot(chunk, model_data["negative"]) for chunk in item["chunks"]), default=0.0) \
+                if model_data["negative"] is not None else 0.0
+            candidate_scores.append((_negative_adjusted_score(
+                positive_score, negative_score, model_data["negative_count"]), tid))
+        candidate_scores.sort(key=lambda row: (-row[0], row[1]))
+        if candidate_scores:
+            co_tag_cases.append({"image_id": iid,
+                                 "assigned_tags": [{"id": tid, "name": str((names.get(tid) or {}).get("name") or tid)}
+                                                   for tid in sorted(item["tags"])],
+                                 "possible_additional_tags": [{"id": tid,
+                                                                "name": str((names.get(tid) or {}).get("name") or tid),
+                                                                "score": round(score, 4)}
+                                                               for score, tid in candidate_scores[:3]],
+                                 "best_candidate_score": round(candidate_scores[0][0], 4)})
+    co_tag_cases.sort(key=lambda row: (-row["best_candidate_score"], row["image_id"]))
+
+    return {"status": "measured", "tag_prefix": "Captions:",
+            "description": "Trusted assigned Captions tags are positive labels; only explicit held-out No decisions are negative labels. Unassigned tags are left unlabeled and listed as possible additional tags.",
+            "minimum_training_positives": minimum_train_positives,
+            "minimum_training_no_examples": minimum_train_no_examples,
+            "maximum_heldout_examples_per_tag": per_tag_limit,
+            "tags_with_training_profiles": len(models), "tags_with_positive_and_no_holdout": len(valid_auc),
+            "heldout_positive_examples": positive_total, "heldout_no_examples": no_total,
+            "auc_positive_tag_examples": auc_positive_total,
+            "auc_no_tag_examples": auc_no_total,
+            "auc_positive_no_pairs": auc_pair_total,
+            "conflicting_no_rows_ignored": conflicting_no_rows,
+            "macro_auc_positive_only": macro_auc("positive_only_auc"),
+            "macro_auc_with_no_penalty": macro_auc("with_no_penalty_auc"),
+            "macro_auc_change_from_no_penalty": (round(macro_auc("with_no_penalty_auc") - macro_auc("positive_only_auc"), 4)
+                                                   if macro_auc("with_no_penalty_auc") is not None and macro_auc("positive_only_auc") is not None else None),
+            "pair_weighted_auc_positive_only": weighted_auc("positive_only_auc"),
+            "pair_weighted_auc_with_no_penalty": weighted_auc("with_no_penalty_auc"),
+            "per_tag": tag_results,
+            "possible_co_tag_case_count": min(len(co_tag_cases), 60),
+            "possible_co_tag_cases_total": len(co_tag_cases),
+            "possible_co_tag_cases": co_tag_cases[:60]}
+
+
+def _semantic_similarity_diagnostics(db, state):
+    """Compute bounded diagnostics from the last evaluated corpus and cached vectors."""
+    model, digest, dim, prefix, corpus_sig, center_json, config_json = state
+    dim = int(dim)
+    saved = json.loads(config_json or "{}")
+    cfg = saved.get("cfg") or {}
+    transform = json.loads(center_json or "{}") or {}
+    eligible = int(db.execute("SELECT COUNT(*) FROM semantic_items WHERE eligible=1").fetchone()[0])
+    has_caption = int(db.execute("SELECT COUNT(*) FROM semantic_items WHERE has_caption=1").fetchone()[0])
+    cached_count = int(db.execute(
+        "SELECT COUNT(*) FROM semantic_items i JOIN text_embeddings e ON e.kind='caption' AND e.item_key=i.item_id "
+        "AND e.text_hash=i.caption_hash AND e.model_name=? AND e.model_digest=? AND e.dim=? AND e.prefix_version=? "
+        "WHERE i.eligible=1", (model, digest, dim, prefix)).fetchone()[0])
+    sample_limit = 120
+    rng = random.Random(0x5E6A)
+    sample, seen = [], 0
+    query = db.execute(
+        "SELECT i.item_id,i.tags,i.excluded,e.vec,r.vec FROM semantic_items i JOIN text_embeddings e "
+        "ON e.kind='caption' AND e.item_key=i.item_id AND e.text_hash=i.caption_hash "
+        "AND e.model_name=? AND e.model_digest=? AND e.dim=? AND e.prefix_version=? "
+        "JOIN text_embeddings r ON r.kind='caption_raw' AND r.item_key=i.item_id AND r.text_hash=i.caption_hash "
+        "AND r.model_name=e.model_name AND r.model_digest=e.model_digest AND r.dim=e.dim AND r.prefix_version=e.prefix_version "
+        "WHERE i.eligible=1 ORDER BY i.item_id",
+        (model, digest, dim, prefix))
+    names = {str(tid) for tid in (saved.get("names") or {})}
+    excluded = {str(tid) for tid in (saved.get("excluded") or [])}
+    ancestors = saved.get("ancestors") or {}
+    for iid, tags_json, excluded_json, blob, raw_blob in query:
+        try:
+            chunk_vectors = _decode_vectors(blob, dim)
+            vector = _caption_vector(chunk_vectors, dim)
+            raw_vector = _caption_vector(_decode_vectors(raw_blob, dim), dim)
+            if vector is None or raw_vector is None:
+                continue
+            tags = {str(tid) for tid in json.loads(tags_json or "[]")}
+            for tid in tuple(tags):
+                tags.update(str(parent) for parent in ancestors.get(tid, ()))
+            tags.intersection_update(names - excluded)
+            item_excluded = {str(tid) for tid in json.loads(excluded_json or "[]")}
+        except (ValueError, TypeError, json.JSONDecodeError, OverflowError):
+            continue
+        seen += 1
+        row = (str(iid), vector, raw_vector, tags, chunk_vectors, item_excluded)
+        if len(sample) < sample_limit:
+            sample.append(row)
+        else:
+            slot = rng.randrange(seen)
+            if slot < sample_limit:
+                sample[slot] = row
+
+    same, different, raw_same, raw_different = [], [], [], []
+    for left in range(len(sample)):
+        _id_a, va, raw_a, ta, _chunks_a, _excluded_a = sample[left]
+        for right in range(left + 1, len(sample)):
+            _id_b, vb, raw_b, tb, _chunks_b, _excluded_b = sample[right]
+            score = float(_dot(va, vb))
+            raw_score = float(_dot(raw_a, raw_b))
+            (same if ta & tb else different).append(score)
+            (raw_same if ta & tb else raw_different).append(raw_score)
+
+    tags_by_id = saved.get("names") or {}
+    raw_profile_sums, raw_profile_counts, raw_prototypes = {}, Counter(), {}
+    min_profile = 6
+    for iid, tags_json, blob in db.execute(
+            "SELECT i.item_id,i.tags,r.vec FROM semantic_items i JOIN text_embeddings r "
+            "ON r.kind='caption_raw' AND r.item_key=i.item_id AND r.text_hash=i.caption_hash "
+            "AND r.model_name=? AND r.model_digest=? AND r.dim=? AND r.prefix_version=? "
+            "WHERE i.eligible=1 ORDER BY i.item_id",
+            (model, digest, dim, prefix)):
+        vector = _caption_vector(_decode_vectors(blob, dim), dim)
+        if vector is None:
+            continue
+        memberships = _profile_memberships(json.loads(tags_json or "[]"), names, ancestors)
+        for tid in memberships:
+            total = raw_profile_sums.setdefault(tid, array.array("d", [0.0]) * dim)
+            for index, value in enumerate(vector):
+                total[index] += value
+            raw_profile_counts[tid] += 1
+    for tid, count in raw_profile_counts.items():
+        if count >= min_profile:
+            prototype = _unit_vector(value / count for value in raw_profile_sums[tid])
+            if prototype is not None:
+                raw_prototypes[tid] = prototype
+    caption_tag_feedback_experiment = _caption_tag_feedback_experiment(
+        db, model, digest, dim, prefix, saved.get("names") or {}, excluded, ancestors)
+
+    profiles = _profile_map(db, dim)
+    prototypes, positive_prototypes = {}, {}
+    profile_counts = []
+    for tid, profile in profiles.items():
+        count = int(profile.get("pos_count") or 0)
+        if tid in excluded or tid not in names or count <= 0:
+            continue
+        profile_counts.append(count)
+        vector = _unit_vector(value / count for value in profile.get("pos_sum", ()))
+        if vector is not None and count >= min_profile:
+            positive_prototypes[tid] = vector
+            negative_count = int(profile.get("neg_count") or 0)
+            negative = (_unit_vector(value / negative_count for value in profile.get("neg_sum", ()))
+                        if negative_count else None)
+            shrink = _negative_shrinkage(negative_count)
+            adjusted = _unit_vector(vector[index] - shrink * negative[index] for index in range(dim)) if negative else vector
+            if adjusted is not None:
+                prototypes[tid] = adjusted
+
+    # Sample distinct tag pairs with a fixed seed so repeated reports compare cleanly.
+    tids = sorted(prototypes, key=lambda tid: (0, int(tid)) if tid.isdigit() else (1, tid))
+    pair_total = len(tids) * (len(tids) - 1) // 2
+    pair_limit = 8000
+    proto_scores, positive_proto_scores, raw_positive_proto_scores = [], [], []
+    if pair_total <= pair_limit:
+        pair_indexes = ((a, b) for a in range(len(tids)) for b in range(a + 1, len(tids)))
+    else:
+        pair_rng = random.Random(0xC051)  # deterministic bounded sample
+        picked = set()
+        while len(picked) < pair_limit:
+            a, b = pair_rng.randrange(len(tids)), pair_rng.randrange(len(tids))
+            if a != b:
+                picked.add((min(a, b), max(a, b)))
+        pair_indexes = iter(sorted(picked))
+    nearest = []
+    ancestor_sets = {str(child): {str(parent) for parent in parents}
+                     for child, parents in ancestors.items()}
+    for a, b in pair_indexes:
+        ta, tb = tids[a], tids[b]
+        if tb in ancestor_sets.get(ta, set()) or ta in ancestor_sets.get(tb, set()):
+            continue
+        score = float(_dot(prototypes[ta], prototypes[tb]))
+        proto_scores.append(score)
+        if ta in positive_prototypes and tb in positive_prototypes:
+            positive_proto_scores.append(float(_dot(positive_prototypes[ta], positive_prototypes[tb])))
+        if ta in raw_prototypes and tb in raw_prototypes:
+            raw_positive_proto_scores.append(float(_dot(raw_prototypes[ta], raw_prototypes[tb])))
+        if len(nearest) < 12 or score > nearest[0][0]:
+            nearest.append((score, ta, tb))
+            nearest.sort()
+            if len(nearest) > 12:
+                nearest.pop(0)
+    nearest.reverse()
+    proto_examples = [{"a": str(a), "name_a": (tags_by_id.get(str(a)) or {}).get("name", str(a)),
+                       "count_a": int(profiles[a].get("pos_count") or 0),
+                       "b": str(b), "name_b": (tags_by_id.get(str(b)) or {}).get("name", str(b)),
+                       "count_b": int(profiles[b].get("pos_count") or 0), "cosine": round(score, 4)}
+                      for score, a, b in nearest]
+
+    coverage = db.execute("SELECT COUNT(*),SUM(item_count),SUM(extracted_count),SUM(low_coverage) FROM semantic_tag_coverage").fetchone()
+    feedback = db.execute("SELECT label,COUNT(*) FROM semantic_feedback WHERE model_name=? AND model_digest=? AND dim=? AND prefix_version=? GROUP BY label",
+                          (model, digest, dim, prefix)).fetchall()
+    return {
+        "status": "ready", "model": str(model), "model_digest": str(digest), "dimensions": dim,
+        "prefix": str(prefix), "corpus_signature": str(corpus_sig),
+        "vector_transform": {"method": transform.get("method"), "captions": int(transform.get("captions") or 0),
+                             "input_chunks": int(transform.get("input_chunks") or 0),
+                             "pc_sample_captions": int(transform.get("pc_sample_captions") or 0),
+                             "pc_iterations": int(transform.get("pc_iterations") or 0),
+                             "pc1_removed": bool(transform.get("pc1"))},
+        "settings": {"minimum_caption_characters": int(cfg.get("sound_alike_min_caption_chars", 140)),
+                     "medium_threshold": float(cfg.get("sound_alike_medium_threshold", 0.35)),
+                     "high_threshold": float(cfg.get("sound_alike_high_threshold", 0.45)),
+                     "child_tags_teach_parent": not bool(cfg.get("text_semantics_child_no_teach"))},
+        "corpus": {"items_with_caption": has_caption, "eligible_captions": eligible,
+                   "current_cached_embeddings": cached_count, "missing_cached_embeddings": max(0, eligible - cached_count),
+                   "sampled_captions": len(sample), "sample_limit": sample_limit,
+                   "eligible_tags": len(names), "excluded_tags": len(excluded & names),
+                   "coverage_tags": int(coverage[0] or 0), "coverage_tagged_images": int(coverage[1] or 0),
+                   "coverage_extracted_images": int(coverage[2] or 0), "automatically_low_coverage_tags": int(coverage[3] or 0)},
+        "profiles": {"tags_with_positive_examples": len(profile_counts),
+                     "tags_with_usable_prototypes": len(prototypes), "minimum_examples_for_similar_tags": min_profile,
+                     "median_examples": sorted(profile_counts)[len(profile_counts) // 2] if profile_counts else 0},
+        "feedback": {str(label): int(count) for label, count in feedback},
+        "caption_cosine": {"same_tag": _distribution(same), "different_tag": _distribution(different),
+                           "sampling": "transformed vectors; deterministic reservoir of up to 120 eligible captions; pair means at least one shared teachable tag"},
+        "raw_caption_cosine": {"same_tag": _distribution(raw_same), "different_tag": _distribution(raw_different),
+                               "sampling": "same sampled images as transformed caption cosine; unmodified cached vectors"},
+        "caption_tag_feedback_experiment": caption_tag_feedback_experiment,
+        "prototype_cosine": {**_distribution(proto_scores), "positive_only": _distribution(positive_proto_scores),
+                             "raw_positive_only": _distribution(raw_positive_proto_scores),
+                             "pairs_considered": len(proto_scores),
+                             "pairs_possible_before_hierarchy_exclusion": pair_total,
+                             "pair_sampling_limit": pair_limit, "closest_pairs": proto_examples},
+    }
+
+
+def semantic_health_diagnostics(plugin_dir):
+    """Explain Text Semantics readiness and embedding separation using cached state only."""
+    db = _db(plugin_dir)
+    try:
+        db.execute("BEGIN")
+        state = db.execute("SELECT model_name,model_digest,dim,prefix_version,corpus_sig,center,config FROM semantic_state WHERE id=1").fetchone()
+        if not state:
+            return {"status": "not_evaluated", "message": "Text Semantics has no saved evaluation yet. Run the caption evaluation task first."}
+        if state[3] != _EMBED_PREFIX_VERSION:
+            return {"status": "transform_pending", "stored_prefix": str(state[3]),
+                    "required_prefix": _EMBED_PREFIX_VERSION,
+                    "message": "These are results from the previous vector space. Run Text Semantics evaluation to rebuild cached caption vectors with global mean and strongest shared direction removal, then refresh Healthy Tags."}
+        try:
+            transform = json.loads(state[5] or "{}") or {}
+        except (TypeError, ValueError):
+            transform = {}
+        if transform.get("method") != "subtract-global-mean-and-top-centered-pc-v1":
+            return {"status": "transform_pending", "stored_prefix": str(state[3]),
+                    "required_prefix": _EMBED_PREFIX_VERSION,
+                    "message": "The saved evaluation has no shared-direction transform. Run Text Semantics evaluation to build transformed caption vectors, then refresh Healthy Tags."}
+        return _semantic_similarity_diagnostics(db, state)
+    finally:
+        db.close()
+
+
 _SEMANTIC_NEW_MIN_ITEMS = 20
 _SEMANTIC_NEW_MIN_TAG_ITEMS = 6
 _SEMANTIC_NEW_MIN_NEIGHBORS = 4
 _SEMANTIC_NEW_DEFAULT_COSINE = 0.72
-_SEMANTIC_NEW_CLUSTER_VERSION = 2
+_SEMANTIC_NEW_CLUSTER_VERSION = 3  # also refreshes cached groups once to record clustering diagnostics
 
 
 def _semantic_new_tag_signature(db):
@@ -1923,7 +2675,7 @@ def _semantic_new_tag_signature(db):
     return digest.hexdigest(), state
 
 
-def semantic_new_tag_clusters(plugin_dir):
+def semantic_new_tag_clusters(plugin_dir, with_diagnostics=False):
     """Find dense caption-embedding groups that no existing tag already covers."""
     cache_path = os.path.join(plugin_dir, "semantic_tag_groups_cache.json")
     db = _db(plugin_dir)
@@ -1931,12 +2683,14 @@ def semantic_new_tag_clusters(plugin_dir):
         db.execute("BEGIN")
         signature, state = _semantic_new_tag_signature(db)
         if not signature:
-            return []
+            result = ([], {"status": "not_evaluated"})
+            return result if with_diagnostics else result[0]
         try:
             with open(cache_path, encoding="utf-8") as f:
                 cached = json.load(f)
             if cached.get("signature") == signature:
-                return cached.get("groups") or []
+                result = (cached.get("groups") or [], cached.get("diagnostics") or {"status": "cache_predates_diagnostics"})
+                return result if with_diagnostics else result[0]
         except (OSError, ValueError, AttributeError):
             pass
 
@@ -1962,6 +2716,12 @@ def semantic_new_tag_clusters(plugin_dir):
 
         groups = []
         count = len(ids)
+        diagnostics = {"status": "measured", "signature": signature, "eligible_vectors": count,
+                       "candidate_pairs": 0, "oversized_lsh_buckets": 0, "scored_pairs": 0,
+                       "calibration_pairs": 0, "cosine_cutoff": None, "neighbor_edges": 0,
+                       "core_items": 0, "dense_components_before_minimum": 0,
+                       "components_below_20": 0, "groups_before_postfilters": 0,
+                       "images_in_groups_before_postfilters": 0}
         if count >= _SEMANTIC_NEW_MIN_ITEMS:
             # Sparse random-hyperplane LSH finds likely neighbors without an
             # all-pairs comparison. Ten 8-bit bands give good recall for
@@ -1985,8 +2745,10 @@ def semantic_new_tag_clusters(plugin_dir):
                     key = (band, (code >> (band * bits_per_band)) & band_mask)
                     buckets.setdefault(key, []).append(index)
             pairs = set()
+            oversized_buckets = 0
             for members in buckets.values():
                 if len(members) > 250:
+                    oversized_buckets += 1
                     continue  # these broad buckets add noise and quadratic work
                 for offset, left in enumerate(members):
                     for right in members[offset + 1:]:
@@ -2017,6 +2779,7 @@ def semantic_new_tag_clusters(plugin_dir):
             core = {index for index, near in enumerate(adjacency)
                     if len(near) >= _SEMANTIC_NEW_MIN_NEIGHBORS}
             components = []
+            dense_component_sizes = []
             unseen = set(core)
             while unseen:
                 first = unseen.pop()
@@ -2029,6 +2792,7 @@ def semantic_new_tag_clusters(plugin_dir):
                             unseen.remove(neighbor)
                             component.add(neighbor)
                             frontier.append(neighbor)
+                dense_component_sizes.append(len(component))
                 if len(component) >= _SEMANTIC_NEW_MIN_ITEMS:
                     components.append(component)
 
@@ -2047,13 +2811,67 @@ def semantic_new_tag_clusters(plugin_dir):
 
             groups = [sorted(ids[index] for index in component) for component in components]
             groups.sort(key=lambda members: (-len(members), members[0]))
+            diagnostics.update({"candidate_pairs": len(pairs), "oversized_lsh_buckets": oversized_buckets,
+                                "scored_pairs": len(measured), "calibration_pairs": len(similarities),
+                                "cosine_cutoff": round(cutoff, 5),
+                                "neighbor_edges": sum(len(near) for near in adjacency) // 2,
+                                "core_items": len(core),
+                                "dense_components_before_minimum": len(dense_component_sizes),
+                                "components_below_20": sum(size < _SEMANTIC_NEW_MIN_ITEMS for size in dense_component_sizes),
+                                "dense_component_sizes_top": sorted(dense_component_sizes, reverse=True)[:20],
+                                "groups_before_postfilters": len(groups),
+                                "images_in_groups_before_postfilters": sum(len(group) for group in groups)})
 
         tmp = "%s.%s.tmp" % (cache_path, os.getpid())
         with open(tmp, "w", encoding="utf-8") as f:
-            json.dump({"signature": signature, "groups": groups}, f, ensure_ascii=False)
+            json.dump({"signature": signature, "groups": groups, "diagnostics": diagnostics}, f, ensure_ascii=False)
         os.replace(tmp, cache_path)
         db.commit()
-        return groups
+        result = (groups, diagnostics)
+        return result if with_diagnostics else result[0]
+    finally:
+        db.close()
+
+
+def record_semantic_new_filter_diagnostics(plugin_dir, signature, filters):
+    """Attach downstream Review filters to the matching New Tag clustering cache."""
+    if not signature:
+        return
+    path = os.path.join(plugin_dir, "semantic_tag_groups_cache.json")
+    try:
+        with open(path, encoding="utf-8") as f:
+            cached = json.load(f)
+        if cached.get("signature") != signature:
+            return
+        cached.setdefault("diagnostics", {})["filters"] = {str(key): int(value) for key, value in filters.items()}
+        tmp = "%s.%s.tmp" % (path, os.getpid())
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(cached, f, ensure_ascii=False)
+        os.replace(tmp, path)
+    except (OSError, ValueError, TypeError):
+        return
+
+
+def semantic_new_tag_health(plugin_dir):
+    """Read the latest New Tag clustering stages without running clustering."""
+    cache_path = os.path.join(plugin_dir, "semantic_tag_groups_cache.json")
+    db = _db(plugin_dir)
+    try:
+        db.execute("BEGIN")
+        signature, _state = _semantic_new_tag_signature(db)
+        if not signature:
+            return {"status": "not_evaluated"}
+        try:
+            with open(cache_path, encoding="utf-8") as f:
+                cached = json.load(f)
+        except (OSError, ValueError, AttributeError):
+            return {"status": "not_run", "message": "Open Tags (Semantics) → New to measure the clustering stages."}
+        if cached.get("signature") != signature:
+            return {"status": "stale", "message": "The corpus changed since the last New Tag clustering run."}
+        diagnostics = cached.get("diagnostics")
+        if not diagnostics:
+            return {"status": "cache_predates_diagnostics", "message": "Open Tags (Semantics) → New to record stage counts."}
+        return diagnostics
     finally:
         db.close()
 

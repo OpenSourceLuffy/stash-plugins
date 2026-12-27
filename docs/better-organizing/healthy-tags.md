@@ -4,7 +4,8 @@
 
 **Healthy tags** (the 🏷 link above the add-on's tasks in **Settings → Tasks**, the button on the setup page, or
 `/ai-tag-health`) checks your library for what makes tag suggestions worse, and says what to do about each - with
-a button for the setting, task or Review tab that helps. Nothing changes until you press one.
+a button for the setting, task or Review tab that helps. Its Text Semantics section also shows how your caption data
+and feedback are shaping semantic tag suggestions. Nothing changes until you press one.
 
 ### The fix buttons
 
@@ -54,6 +55,32 @@ updated.
 | **Organized items with the add-on's tags** | organized means "checked", so its guesses teach | Review → Tags → Check |
 | **The bars were learned with other weights** | after changing a weight | learn the bars again |
 | **Items with no tags / no fingerprint** | they teach nothing / get nothing | the tagging and scan tasks |
+
+### Text Semantics: tune caption tagging
+
+The Text Semantics section shows the selected matching method and how well it ranks held-out examples from your
+library. A tag learns from the eligible captions on images carrying it. Explicit **No** answers lower its score for
+similar captions; the penalty is cautious when there are only a few No examples. The current holdout comparison
+appears when enough tags have both assigned examples and explicit No answers. It measures ranking for those tags,
+not the share of every suggestion that is correct.
+
+To improve semantic tags:
+
+- Use **Review caption tag suggestions** to keep correct matches with **Yes** and reject incorrect ones with **No**.
+  Unassigned tags are unknown; they are not treated as mistakes.
+- Add the right tags to more images and make sure their captions have been extracted. The summary shows how many
+  captions pass the current minimum length and how many tag profiles have six or more positive examples.
+- Use **Choose eligible tags** to include or exclude tags from semantic suggestions.
+- Use **Adjust matching settings** to lower the Medium threshold for more suggestions or raise it for fewer. A lower
+  minimum caption length can use shorter text, though short captions may give weaker matches.
+- For captions in several languages, you can enable translation when your Ollama model is set up. Choose whether
+  examples tagged with a child tag should also teach its parent tag.
+- After changing captions, tags, eligibility or settings, run **Refresh suggestions**. **Extract image text**
+  extracts captions first when needed.
+
+The **Technical report** is folded away; it contains per-tag holdout results, possible extra tags to inspect, and the
+full diagnostic data. Possible extra tags are review ideas only. They do not count as false positives until you answer
+**No**.
 
 ## Tags that come back
 

@@ -21,6 +21,7 @@ The top row is **what** you're reviewing, the second row **what to do**:
 | --- | --- | --- | --- | --- | --- | --- |
 | **Faces** | strong face matches | | | performers whose face isn't in the item | two performers who may be one person | the same unknown face in 3+ items |
 | **Tags** | tags likely missing | tags the nightly jobs added | tags for each marker | tags that may be wrong | tags to merge or nest | a new tag for look-alike pictures |
+| **Tags (Semantics)** | tags likely missing based on image captions | assigned tags whose captions poorly fit their tag | tags with close caption prototypes | a new tag for a dense caption group |
 | **Studios** | items to add to a studio | | | studios to merge or delete | | a studio read in a watermark |
 | **Galleries** | photos for a gallery, series to combine | | | photos that don't belong | | a gallery for a loose folder |
 
@@ -80,6 +81,10 @@ Mixed in:
 
 **Options → Sort** chooses the order: **Surest first** (default), **Tags with the most items first**, **Items with
 no tags first**, or **Tags with few items first**. The same choice is the setting *Review: order of tag suggestions*.
+Text Semantics has its own sorting choices for Suggested, Check and Similar.
+Semantic Check can sort by how far a caption is from its tag prototype, by tag frequency or A to Z. Semantic
+Similar can sort by prototype similarity, example count or A to Z. Batch Check uses the shared Most/Fewest
+suggestions and A to Z tag ordering.
 
 ### Last night
 
@@ -98,14 +103,22 @@ marker, and the scene too unless *Markers: don't add a marker's tags to its scen
 
 ### Check
 
-"Does [tag] fit?" when under 5% of the item's look-alikes have it - only for tags the look-alikes judge well.
-**✓ It fits** never asks again; **✕ Remove** takes it off and it stays off.
+For look-alikes, "Does [tag] fit?" appears when under 5% of the item's look-alikes have it - only for tags the
+look-alikes judge well. **✓ It fits** never asks again; **✕ Remove** takes it off and it stays off.
+
+Under **Tags (Semantics)**, Check compares an image's caption with the caption prototype for each tag already
+assigned to it. It shows low-scoring outliers when the rest of that tag's captions form a coherent group. The
+image is left out of its own prototype while scoring. **Remove** also teaches the semantic profile that this
+caption is a negative example for the tag; Undo restores the tag and removes that feedback.
 
 ### Similar
 
 **Merge these two tags?** for the same name written differently (*Toy* / *Toys*) or two tags nearly always together,
 and **Make [tag] a sub-tag of [tag]?** when one is a kind of the other (*Big Tits* under *Tits*, *Blowjob* under
 *Oral*). Synonyms count, and you can add your own with *Tags: synonyms* (`Oral = Blowjob`, `Blowjob < Oral`).
+
+Under **Tags (Semantics)**, Similar compares caption prototypes built from each tag's tagged images. It surfaces
+close pairs for review; a close match is a prompt to inspect the tags, not an automatic merge.
 
 ### New
 

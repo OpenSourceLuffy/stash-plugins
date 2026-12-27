@@ -5391,8 +5391,15 @@ def _run_tag_health(stash, plugin_dir):
                    "jobs": _health_jobs(stash, cfg, came)})
     order_lvl = {"warn": 0, "info": 1, "ok": 2}
     issues.sort(key=lambda x: order_lvl.get(x["level"], 3))
+    try:
+        import text_semantics
+        semantic_diagnostics = text_semantics.semantic_health_diagnostics(plugin_dir)
+        semantic_diagnostics["new_tag_clustering"] = text_semantics.semantic_new_tag_health(plugin_dir)
+    except Exception as exc:
+        semantic_diagnostics = {"status": "unavailable", "message": str(exc)}
     return {"numbers": numbers, "issues": issues,
-            "tags": sorted(([t["id"], t["name"]] for t in b["tags"]), key=lambda x: x[1].lower())}
+            "tags": sorted(([t["id"], t["name"]] for t in b["tags"]), key=lambda x: x[1].lower()),
+            "semantic_diagnostics": semantic_diagnostics}
 
 
 # Nightly jobs that put tags on items: whether they leave alone the tags you
@@ -14198,6 +14205,121 @@ def run_semantic_review(stash, plugin_dir, tag=None, limit=40, skip=(), order=No
             **({"note": refresh["note"]} if refresh.get("updated") else {})}
 
 
+def run_semantic_check_review(stash, plugin_dir, limit=40, skip=(), order=None, group=None):
+    """Review assigned image tags whose captions poorly fit their learned prototype."""
+    import text_semantics
+
+    live, excluded = tag_lookup(stash, settings(stash, plugin_dir), plugin_dir)
+    snapshot = text_semantics.review_snapshot(plugin_dir)
+    if snapshot:
+        request_semantic_refresh(stash, plugin_dir)
+    found, names, learned_excluded = text_semantics.semantic_check_candidates(plugin_dir)
+    excluded = set(excluded) | {str(tid) for tid in learned_excluded}
+    usable = set(text_semantics.enabled_semantic_tag_ids(plugin_dir, live.keys()))
+    have = snapshot["have"] if snapshot else {}
+    with locked_check_keep(plugin_dir) as kept_data:
+        kept = {key: set(values) for key, values in kept_data.items()}
+    skip = set(skip or ())
+    want = str(group)[2:] if group and str(group).startswith("t:") else None
+    picks = []
+    for iid, tid, score, examples in found:
+        iid, tid = str(iid), str(tid)
+        key = "image:" + iid
+        if (want and tid != want) or tid not in live or tid not in usable or tid in excluded \
+                or tid not in have.get(key, ()) or "t:" + tid in kept.get(key, ()) \
+                or f"{key}:t:{tid}" in skip:
+            continue
+        picks.append((float(score), iid, tid, int(examples)))
+
+    sort_order = str(order or "bad").strip().lower()
+    tag_counts = Counter(tid for _, _, tid, _ in picks)
+    if sort_order.startswith("good") or sort_order.startswith("least"):
+        picks.sort(key=lambda row: (-row[0], int(row[2]), int(row[1])))
+    elif sort_order.startswith("most"):
+        picks.sort(key=lambda row: (-tag_counts[row[2]], row[0], int(row[2]), int(row[1])))
+    elif sort_order.startswith("few"):
+        picks.sort(key=lambda row: (tag_counts[row[2]], row[0], int(row[2]), int(row[1])))
+    elif sort_order.startswith("az"):
+        picks.sort(key=lambda row: (str(live.get(row[2], "")).casefold(), row[0], int(row[1])))
+    else:
+        picks.sort(key=lambda row: (row[0], int(row[2]), int(row[1])))
+
+    per_tag = Counter(tid for _, _, tid, _ in picks)
+    groups = [{"id": "t:" + tid, "name": live.get(tid, names.get(tid, tid)), "count": count}
+              for tid, count in per_tag.most_common()]
+    selected = picks[:max(0, int(limit))]
+    ids = [iid for _, iid, _, _ in selected]
+    items = {str(item["id"]): item for item in find_by_ids(
+        stash, "findImages", "images", ids,
+        CHECK_FIELDS["image"] + " tags { id }")}
+    out = []
+    for score, iid, tid, examples in selected:
+        image = items.get(iid)
+        if not image or tid not in {str(t["id"]) for t in image.get("tags") or []}:
+            continue
+        files = image.get("visual_files") or [{}]
+        picture = (image.get("paths") or {}).get("image") or ""
+        out.append({"kind": "image", "id": iid, "what": "t", "target": tid,
+                    "name": live.get(tid, names.get(tid, tid)), "score": round(score * 100),
+                    "semantic_cosine": score, "semantic_examples": examples,
+                    "why": f"Caption similarity {score:.2f} to this tag's prototype ({examples} other tagged captions)",
+                    "title": image.get("title") or (files[0] or {}).get("basename") or "",
+                    "picture": re.sub(r"^https?://[^/]+", "", picture),
+                    "tags": len(image.get("tags") or [])})
+    return {"items": out, "total": len(picks), "groups": groups}
+
+
+def run_semantic_tag_pairs(stash, plugin_dir, limit=30, skip=(), order=None):
+    """Caption-prototype neighbors, presented through the existing tag-merge review card."""
+    import text_semantics
+
+    live, excluded = tag_lookup(stash, settings(stash, plugin_dir), plugin_dir)
+    snapshot = text_semantics.review_snapshot(plugin_dir)
+    if not snapshot:
+        raise NotReady("Run Text Semantics evaluation before reviewing semantically similar tags.")
+    request_semantic_refresh(stash, plugin_dir)
+    excluded = set(excluded) | {str(tid) for tid in snapshot["excluded"]}
+    usable = set(text_semantics.enabled_semantic_tag_ids(plugin_dir, live.keys()))
+    with locked_tag_tidy(plugin_dir) as data:
+        rejected = set(data.get("no", []))
+    skip = set(skip or ()) | rejected
+    candidates = text_semantics.semantic_similar_tag_pairs(plugin_dir)
+    rows = []
+    for candidate in candidates:
+        a, b = str(candidate["a"]), str(candidate["b"])
+        sig = f"sm:{a}:{b}"
+        if a not in live or b not in live or a not in usable or b not in usable \
+                or a in excluded or b in excluded or sig in skip:
+            continue
+        rows.append((candidate, sig))
+    sort_order = str(order or "most").strip().lower()
+    if sort_order.startswith("least"):
+        rows.sort(key=lambda pair: (pair[0]["cosine"], int(pair[0]["a"]), int(pair[0]["b"])))
+    elif sort_order.startswith("few"):
+        rows.sort(key=lambda pair: (min(pair[0]["count_a"], pair[0]["count_b"]), -pair[0]["cosine"],
+                                    int(pair[0]["a"]), int(pair[0]["b"])))
+    elif sort_order.startswith("az"):
+        rows.sort(key=lambda pair: (min(live[pair[0]["a"]].casefold(), live[pair[0]["b"]].casefold()),
+                                    max(live[pair[0]["a"]].casefold(), live[pair[0]["b"]].casefold())))
+    elif sort_order.startswith("count") or sort_order.startswith("most"):
+        rows.sort(key=lambda pair: (-max(pair[0]["count_a"], pair[0]["count_b"]),
+                                    -pair[0]["cosine"], int(pair[0]["a"]), int(pair[0]["b"])))
+    else:
+        rows.sort(key=lambda pair: (-pair[0]["cosine"], int(pair[0]["a"]), int(pair[0]["b"])))
+
+    out = []
+    for candidate, sig in rows[:max(0, int(limit))]:
+        a, b = candidate["a"], candidate["b"]
+        counts = {a: int(candidate["count_a"]), b: int(candidate["count_b"])}
+        keep, other = (a, b) if counts[a] >= counts[b] else (b, a)
+        out.append({"sig": sig, "tp": True, "type": "tagmerge", "keep": keep,
+                    "tags": [{"id": tid, "name": live[tid], "count": counts[tid], "aliases": [],
+                              "picture": f"/tag/{tid}/image"} for tid in (keep, other)],
+                    "count": max(counts.values()), "semantic_cosine": candidate["cosine"],
+                    "reasons": [f"Caption prototypes are {candidate['cosine']:.2f} similar ({counts[a]} and {counts[b]} eligible captions)"]})
+    return {"items": out, "total": len(rows)}
+
+
 # --- new performers: the same unknown face in several items --------------
 NEW_PERF_UNKNOWN = 0.45   # a face this far from everyone you have is someone new
 NEW_PERF_SAME = 0.6       # faces this alike are put together as one person (0.5 mixed people
@@ -17286,13 +17408,21 @@ def run_tag_groups(stash, plugin_dir, limit=30, skip=(), fresh=False, semantic_o
                            "sig": scans_sig(plugin_dir, "look_items.json")}, f)
             _replace(tmp, path)
     import text_semantics
-    semantic_found = text_semantics.semantic_new_tag_clusters(plugin_dir) if semantic_only else []
+    if semantic_only:
+        semantic_found, semantic_diag = text_semantics.semantic_new_tag_clusters(plugin_dir, with_diagnostics=True)
+    else:
+        semantic_found, semantic_diag = [], {}
+    semantic_filters = {"candidate_groups": len(semantic_found), "overlap_with_visual": 0,
+                        "items_missing_from_stash": 0, "below_minimum_size": 0, "user_skipped": 0,
+                        "mostly_one_gallery_or_folder": 0, "mostly_covered_by_existing_tag": 0,
+                        "accepted_groups": 0, "accepted_images": 0}
     visual_sets = [set(keys) for keys in visual_found]
     found = [("visual", keys) for keys in visual_found]
     for keys in semantic_found:
         keyset = set("image:" + str(iid) for iid in keys)
         # One image group suggested by both embedding sources should appear once.
         if any(len(keyset & group) / max(1, min(len(keyset), len(group))) >= 0.7 for group in visual_sets):
+            semantic_filters["overlap_with_visual"] += 1
             continue
         found.append(("semantic", ["image:" + str(iid) for iid in keys]))
     if visual_found:
@@ -17313,11 +17443,18 @@ def run_tag_groups(stash, plugin_dir, limit=30, skip=(), fresh=False, semantic_o
         skip = set(skip or ()) | set(d.get("no", []))
     out = []
     for source, keys in found:
+        original_count = len(keys)
         keys = [k for k in keys if k in items]
+        if source == "semantic":
+            semantic_filters["items_missing_from_stash"] += original_count - len(keys)
         if len(keys) < TAG_GROUP_MIN:
+            if source == "semantic":
+                semantic_filters["below_minimum_size"] += 1
             continue
         sig = ("tg:" if source == "visual" else "ts:") + hashlib.sha1("|".join(sorted(keys)).encode()).hexdigest()[:12]
         if sig in skip:
+            if source == "semantic":
+                semantic_filters["user_skipped"] += 1
             continue
         n = len(keys)
         places = Counter()
@@ -17327,13 +17464,20 @@ def run_tag_groups(stash, plugin_dir, limit=30, skip=(), fresh=False, semantic_o
             p = (((x.get("files") or x.get("visual_files") or [{}])[0]) or {}).get("path") or ""
             places["g" + gs[0] if gs else "f" + os.path.dirname(p)] += 1
         if places.most_common(1)[0][1] >= TAG_GROUP_ONE_PLACE * n:
+            if source == "semantic":
+                semantic_filters["mostly_one_gallery_or_folder"] += 1
             continue  # one gallery / folder: it's that gallery, not a new tag
         tc = Counter(t["id"] for k in keys for t in items[k].get("tags") or []
                      if t["id"] not in excluded and t["name"].strip().lower() not in BODY_TAG_NAMES)
         if tc and tc.most_common(1)[0][1] >= TAG_GROUP_COVERED * n:
+            if source == "semantic":
+                semantic_filters["mostly_covered_by_existing_tag"] += 1
             continue  # a tag you have already says what these are
         near = [{"id": t, "name": tag_names[t], "count": c} for t, c in tc.most_common(8) if c >= 2]
         untagged = sum(1 for k in keys if not items[k].get("tags"))
+        if source == "semantic":
+            semantic_filters["accepted_groups"] += 1
+            semantic_filters["accepted_images"] += n
         reasons = ([f"{n} scenes and photos that look alike"] if source == "visual" else
                    [f"{n} captions form a dense meaning cluster"])
         reasons.append(f"{untagged} have no tags" if untagged else "no tag is on most of them")
@@ -17341,6 +17485,8 @@ def run_tag_groups(stash, plugin_dir, limit=30, skip=(), fresh=False, semantic_o
                     "samples": [_tidy_pic(k, items[k]) for k in keys[:6]], "all": [_tidy_pic(k, items[k]) for k in keys],
                     "reasons": reasons})
     out.sort(key=lambda x: -x["count"])
+    if semantic_only:
+        text_semantics.record_semantic_new_filter_diagnostics(plugin_dir, semantic_diag.get("signature"), semantic_filters)
     return {"items": out[:limit], "total": len(out)}
 
 

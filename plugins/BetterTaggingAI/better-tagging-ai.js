@@ -15,7 +15,7 @@
   const docsAnchor = (text) => String(text).toLowerCase().replace(/[^\w\- ]/g, "").trim().replace(/ /g, "-");
   const REVIEW_HELP = { faces: "faces", faces_check: "faces", faces_similar: "faces", new: "faces", tags: "suggested",
     tags_night: "last-night", tags_markers: "markers", tags_check: "check", tags_similar: "similar", tags_new: "new",
-    tags_semantics: "suggested", tags_semantics_new: "suggested" };
+    tags_semantics: "suggested", tags_semantics_check: "check", tags_semantics_similar: "similar", tags_semantics_new: "suggested" };
   const api = window.PluginApi;
   if (!api || !api.patch) return;
   const React = api.React;
@@ -2157,6 +2157,21 @@ const plainClick = (e) => {
         it.rationale || "", it.semantic_language ? `caption language: ${it.semantic_language}` : ""].filter(Boolean).join(" | "),
       tileMeta: (it) => [it.sound_alike_tier ? `${it.sound_alike_tier} | ${Number(it.sound_alike_cosine).toFixed(2)}` : "", it.rationale || ""].filter(Boolean).join(" | "),
       empty: "No text-semantic suggestions yet. Run Text Semantics: evaluate image captions for tags after extracting captions." },
+    tags_semantics_check: { ...REVIEW_MODES.check, base: "check", label: "Check", checkOnly: "s",
+      load: (only, skip) => ask({ mode: "semantic_check_review", limit: 40, skip, order: semanticCheckOrder || "bad" }),
+      batchLoad: (gid, fresh, skip) => ask({ mode: "semantic_check_review", group: gid || null, limit: 400, skip,
+        order: semanticCheckOrder || "bad" }),
+      no: async (it) => {
+        await setOnItem(it, "tag_ids", it.target, "REMOVE");
+        await ask({ mode: "text_semantics_feedback", image_id: it.id, tag_id: it.target, action: "no" });
+      },
+      undoNo: async (it) => {
+        await setOnItem(it, "tag_ids", it.target, "ADD");
+        await ask({ mode: "text_semantics_feedback", image_id: it.id, tag_id: it.target, action: "undo_no" });
+      },
+      question: (it) => ["Does ", h("b", null, it.name), " fit this image?"],
+      meta: (it) => it.why || "",
+      empty: "No assigned tags look semantically out of place. Run Text Semantics: evaluate image captions for tags after extracting captions." },
     // what the nightly jobs added (Stash's Auto Tag and Identify too): keep or take off
     tags_night: { ...REVIEW_MODES.check, base: "check", label: "Last night",
       load: (only, skip) => ask({ mode: "night_review", tag: only || null, limit: 40, skip }),
@@ -2226,6 +2241,9 @@ const plainClick = (e) => {
       empty: "No performers look like the same person. Pairs come from faces (after face scans), names and aliases, and a shared StashDB entry or link." },
     tags_similar: { ...REVIEW_MODES.tagtidy, base: "tagtidy", label: "Similar", card: true, tidyMode: "tag_pairs",
       empty: "No tags to merge or nest. Tags named alike, or nested in name (\"Solo Female\" / \"Solo\"), show up here." },
+    tags_semantics_similar: { ...REVIEW_MODES.tagtidy, base: "tagtidy", label: "Similar", card: true, tidyMode: "semantic_tag_pairs",
+      load: (only, skip) => ask({ mode: "semantic_tag_pairs", limit: 100, skip, order: semanticPairOrder || "sure" }),
+      empty: "No close semantic tag prototypes found. This compares the caption content of images under each tag." },
     tags_new: { ...REVIEW_MODES.tagtidy, base: "tagtidy", label: "New", card: true, tidyMode: "tag_groups",
       loading: "Finding groups of look-alike pictures…",
       empty: "No groups of look-alike pictures without a tag. They need \"Tags: scan scenes and images for look-alikes (do this first)\"." },
@@ -2248,7 +2266,7 @@ const plainClick = (e) => {
   const REVIEW_GROUPS = [
     { key: "faces", label: "Faces", actions: ["faces", "faces_check", "faces_similar", "new"] },
     { key: "tags", label: "Tags", actions: ["tags", "tags_night", "tags_markers", "tags_check", "tags_similar", "tags_new"] },
-    { key: "tags_semantics", label: "Tags (Semantics)", actions: ["tags_semantics", "tags_semantics_new"] },
+    { key: "tags_semantics", label: "Tags (Semantics)", actions: ["tags_semantics", "tags_semantics_check", "tags_semantics_similar", "tags_semantics_new"] },
     { key: "studios", label: "Studios", actions: ["studios_add", "studios_check", "studios_new"] },
     { key: "galleries", label: "Galleries", actions: ["galleries_add", "galleries_check", "galleries_new"] },
   ];
@@ -3337,11 +3355,17 @@ const plainClick = (e) => {
   const shortJob = (j) => { const m = String(j).match(/\(([^()]+)\)\s*(\([^()]*\))?$/); return (m ? m[1] : String(j)).slice(0, 24); };
   let tagOrder = null; // (the order picked on the page: sent with each load, so it applies at once)
   let semanticOrder = null;
+  let semanticCheckOrder = null;
+  let semanticPairOrder = null;
   const TAG_ORDERS = [["best", "Surest first"], ["most", "Tags with the most items first"], ["untagged", "Items with no tags first"],
     ["few", "Tags with few items first"]];
   const SEMANTIC_ORDERS = [["sure", "Most sure first"], ["least", "Least sure first"],
     ["most", "Tags suggested most often first"], ["untagged", "Items with no tags first"],
     ["few", "Tags on fewest items first"]];
+  const SEMANTIC_CHECK_ORDERS = [["bad", "Most out of place first"], ["good", "Least out of place first"],
+    ["most", "Tags with the most suggestions first"], ["few", "Tags with the fewest suggestions first"], ["az", "A to Z"]];
+  const SEMANTIC_PAIR_ORDERS = [["sure", "Most similar first"], ["least", "Least similar first"],
+    ["most", "Tags with the most examples first"], ["few", "Tags with the fewest examples first"], ["az", "A to Z"]];
   // the sort the Tags → Suggested list uses (the setting "Review: order of tag suggestions")
   // "Review: most pictures Batch view shows at once" (default 50): a group with more shows them 50 at a time
   let batchMaxCache = null;
@@ -3398,6 +3422,19 @@ const plainClick = (e) => {
       after && after();
     };
     return [v || "sure", pick];
+  }
+
+  function useReviewSort(storageKey, initial, assign) {
+    const [v, setV] = React.useState(() => {
+      try { return localStorage.getItem(storageKey) || initial; } catch (e) { return initial; }
+    });
+    const pick = (nv, after) => {
+      setV(nv);
+      assign(nv);
+      try { localStorage.setItem(storageKey, nv); } catch (e) { /* this visit only */ }
+      after && after();
+    };
+    return [v, pick];
   }
 
   // A button that opens a menu: under the button on a computer, a sheet from the bottom on a phone.
@@ -3621,6 +3658,10 @@ const plainClick = (e) => {
     const [pickInstead, setPickInstead] = React.useState(false);
     const [tagOrd, pickTagOrd] = useTagOrder();
     const [semanticOrd, pickSemanticOrder] = useSemanticOrder();
+    const [semanticCheckOrd, pickSemanticCheckOrder] = useReviewSort("bta-semantic-check-sort", "bad", (v) => { semanticCheckOrder = v; });
+    const [semanticPairOrd, pickSemanticPairOrder] = useReviewSort("bta-semantic-pair-sort", "sure", (v) => { semanticPairOrder = v; });
+    semanticCheckOrder = semanticCheckOrd;
+    semanticPairOrder = semanticPairOrd;
     const batchFresh = React.useRef(false);
     const groupsFor = React.useRef(""); // which tab (and filter) the groups belong to
     const [confirmNew, setConfirmNew] = React.useState(null); // { it, name }: "Create a new performer?"
@@ -4124,6 +4165,11 @@ const plainClick = (e) => {
         if (last.kind === "batch" && last.batch.check) {
           const b0 = last.batch;
           if (b0.removed.length) await setOnKeys(b0.removed, b0.field, b0.id, "ADD");
+          if (tabKey === "tags_semantics_check" && b0.removed.length) {
+            await ask({ mode: "text_semantics_feedback", decisions: b0.removed.map((key) => ({
+              image_id: key.split(":")[1], tag_id: b0.id, action: "undo_no",
+            })) });
+          }
           if (b0.pairs.length) await ask({ mode: "check_keep_many", pairs: b0.pairs, keep: false });
           setUndo((u) => u.slice(0, -1));
           setCounts((c) => ({ ...c, no: c.no - b0.removed.length, yes: c.yes - b0.pairs.length }));
@@ -4286,6 +4332,11 @@ const plainClick = (e) => {
       const removed = remove.map((it) => `${it.kind}:${it.id}`);
       const pairs = fits.map((it) => [`${it.kind}:${it.id}`, String(group)]);
       if (removed.length) await setOnKeys(removed, field, id, "REMOVE");
+      if (tabKey === "tags_semantics_check" && removed.length) {
+        await ask({ mode: "text_semantics_feedback", decisions: removed.map((key) => ({
+          image_id: key.split(":")[1], tag_id: id, action: "no",
+        })) });
+      }
       if (pairs.length) await ask({ mode: "check_keep_many", pairs, keep: true });
       if (removed.length || pairs.length) {
         setUndo((u) => [...u.slice(-19), { kind: "batch", batch: { check: true, field, id, removed, pairs } }]);
@@ -4798,6 +4849,8 @@ const plainClick = (e) => {
                   inBatch ? (BATCH_SORTS.find(([k]) => k === batchSort) || BATCH_SORTS[0])[1] : "",
                   tabKey === "tags" && !inBatch ? (TAG_ORDERS.find(([k]) => k === tagOrd) || TAG_ORDERS[0])[1] : "",
                   tabKey === "tags_semantics" && !inBatch ? (SEMANTIC_ORDERS.find(([k]) => k === semanticOrd) || SEMANTIC_ORDERS[0])[1] : "",
+                  tabKey === "tags_semantics_check" && !inBatch ? (SEMANTIC_CHECK_ORDERS.find(([k]) => k === semanticCheckOrd) || SEMANTIC_CHECK_ORDERS[0])[1] : "",
+                  tabKey === "tags_semantics_similar" ? (SEMANTIC_PAIR_ORDERS.find(([k]) => k === semanticPairOrd) || SEMANTIC_PAIR_ORDERS[0])[1] : "",
                   favOnly ? "Favourites" : "",
                   only ? "Filtered" : ""].filter(Boolean).map((t) => " · " + t).join("")))) },
             (close) => [
@@ -4813,6 +4866,12 @@ const plainClick = (e) => {
               tabKey === "tags_semantics" && !inBatch && h("div", { key: "ssh", className: "dropdown-header bta-rm-head" }, "Sort"),
               ...(tabKey === "tags_semantics" && !inBatch ? SEMANTIC_ORDERS.map(([k, label]) => menuRow("ss" + k, label, semanticOrd === k,
                 () => { close(); if (semanticOrd !== k) pickSemanticOrder(k, () => startOver(false)); })) : []),
+              tabKey === "tags_semantics_check" && !inBatch && h("div", { key: "sch", className: "dropdown-header bta-rm-head" }, "Sort"),
+              ...(tabKey === "tags_semantics_check" && !inBatch ? SEMANTIC_CHECK_ORDERS.map(([k, label]) => menuRow("sc" + k, label, semanticCheckOrd === k,
+                () => { close(); if (semanticCheckOrd !== k) pickSemanticCheckOrder(k, () => startOver(false)); })) : []),
+              tabKey === "tags_semantics_similar" && h("div", { key: "sph", className: "dropdown-header bta-rm-head" }, "Sort"),
+              ...(tabKey === "tags_semantics_similar" ? SEMANTIC_PAIR_ORDERS.map(([k, label]) => menuRow("sp" + k, label, semanticPairOrd === k,
+                () => { close(); if (semanticPairOrd !== k) pickSemanticPairOrder(k, () => startOver(false)); })) : []),
               (tab === "faces" || only) && h("div", { key: "fh", className: "dropdown-header bta-rm-head" }, "Filter"),
               tab === "faces" && menuRow("fav", "Favourite performers only", favOnly, () => {
                 close();
@@ -6306,6 +6365,146 @@ const plainClick = (e) => {
           : j.fix && h("div", { className: "bta-setup-fix" }, j.fix)))));
   }
 
+  function SemanticTechnicalReport({ data }) {
+    const [copied, setCopied] = React.useState(false);
+    if (!data) return null;
+    const fmt = (x) => x == null ? "–" : Number(x).toLocaleString();
+    const dist = (x) => !x || !x.n ? "not measured" :
+      `${fmt(x.n)} sampled pairs; median ${x.median}; p10–p90 ${x.p10}–${x.p90}; ${x.ge_090_pct}% ≥ 0.90`;
+    function copy() {
+      if (!navigator.clipboard?.writeText) return;
+      navigator.clipboard.writeText(JSON.stringify(data, null, 2)).then(() => {
+        setCopied(true); setTimeout(() => setCopied(false), 2000);
+      }).catch(() => setCopied(false));
+    }
+    if (data.status !== "ready") return h("div", { className: "bta-setup-check" },
+      h("div", { style: { minWidth: 0, flex: 1 } },
+        h("div", { className: "bta-setup-title" }, "Technical report"),
+        h("div", { className: "bta-setup-detail" }, data.message || `Diagnostic state: ${data.status}`)));
+    const c = data.corpus || {}, p = data.profiles || {}, cc = data.caption_cosine || {};
+    const pc = data.prototype_cosine || {}, rawCaption = data.raw_caption_cosine || {}, nn = data.new_tag_clustering || {};
+    const feedback = data.feedback || {};
+    const experiment = data.caption_tag_feedback_experiment || {};
+    const aucFmt = (x) => x == null ? "not measured" : Number(x).toFixed(3);
+    const experimentTags = (experiment.per_tag || []).slice().sort((a, b) => a.name.localeCompare(b.name));
+    const stage = nn.status === "measured"
+      ? `${fmt(nn.eligible_vectors)} caption vectors → ${fmt(nn.candidate_pairs)} LSH candidate pairs; skipped ${fmt(nn.oversized_lsh_buckets)} broad buckets; ${fmt(nn.neighbor_edges)} edges at cosine ${nn.cosine_cutoff}; ${fmt(nn.core_items)} core images; ${fmt(nn.dense_components_before_minimum)} dense components, ${fmt(nn.components_below_20)} smaller than 20; ${fmt(nn.groups_before_postfilters)} groups before Review filters.`
+        + (nn.filters ? ` Review filters: visual overlap ${fmt(nn.filters.overlap_with_visual)}, one-place groups ${fmt(nn.filters.mostly_one_gallery_or_folder)}, already-covered groups ${fmt(nn.filters.mostly_covered_by_existing_tag)}, user-skipped ${fmt(nn.filters.user_skipped)}, retained ${fmt(nn.filters.accepted_groups)}.` : " Review filters have not been recorded yet.")
+      : (nn.message || (nn.status === "stale" ? "The saved clustering report is stale; it will refresh the next time New Tag suggestions are opened." : nn.status === "not_run" ? "Not measured yet. Open Tags (Semantics) → New to record the clustering stages." : "The cached groups predate stage diagnostics; open Tags (Semantics) → New to record them."));
+    const perTagRows = experimentTags.map((row) => h("tr", { key: row.tag_id },
+      h("td", null, row.name), h("td", null, fmt(row.heldout_positives)),
+      h("td", null, fmt(row.heldout_no_examples)), h("td", null, aucFmt(row.positive_only_auc)),
+      h("td", null, aucFmt(row.with_no_penalty_auc)), h("td", null, aucFmt(row.with_no_penalty_auc_change))));
+    const perTagTable = h("details", { className: "bta-setup-faq" },
+      h("summary", null, "Per-tag results (" + experimentTags.length + ")"),
+      h("div", { style: { overflowX: "auto", marginTop: "0.4em" } },
+        h("table", { className: "table table-sm", style: { minWidth: "620px" } },
+          h("thead", null, h("tr", null,
+            h("th", null, "Tag"), h("th", null, "Positive holdout"), h("th", null, "No holdout"),
+            h("th", null, "Positive centroid AUC"), h("th", null, "With No penalty AUC"), h("th", null, "Change"))),
+          h("tbody", null, perTagRows))));
+    const coTagRows = (experiment.possible_co_tag_cases || []).slice(0, 15).map((row) => h("div", { key: row.image_id, className: "bta-hrow" },
+      h("div", { className: "bta-hrow-main", style: { display: "block" } },
+        h("strong", null, h("a", { href: `/images/${encodeURIComponent(row.image_id)}`, target: "_blank", rel: "noopener" }, "Open image " + row.image_id)),
+        h("div", null, "Assigned: " + row.assigned_tags.map((tag) => tag.name).join(", ")),
+        h("div", null, "Possible additional: " + row.possible_additional_tags.map((tag) => tag.name + " (" + tag.score + ")").join(", ")))));
+    const coTagReview = h("details", { className: "bta-setup-faq" },
+      h("summary", null, "Possible additional tags to inspect (" + fmt(experiment.possible_co_tag_case_count || 0) + " images)"),
+      h("div", { className: "bta-setup-detail" }, "Top unassigned Captions tags for images already assigned a Captions tag. These are possible co-tags to review, not counted as errors. Explicitly rejected tags are omitted. The full report includes up to 60 cases."),
+      h("div", { className: "bta-hrows" }, coTagRows));
+    const experimentPanel = experiment.status === "measured"
+      ? h("div", { className: "bta-setup-detail" },
+        h("strong", null, "Targeted Captions tag test (single centroid)"),
+        h("div", null, experiment.description),
+        h("div", null, "Across " + fmt(experiment.tags_with_training_profiles) + " trained tag profiles: "
+          + fmt(experiment.heldout_positive_examples) + " held-out assigned-positive tag examples and "
+          + fmt(experiment.heldout_no_examples) + " held-out explicit No examples. AUC uses "
+          + fmt(experiment.auc_positive_tag_examples) + " positive and " + fmt(experiment.auc_no_tag_examples)
+          + " No examples across " + fmt(experiment.tags_with_positive_and_no_holdout) + " tags ("
+          + fmt(experiment.auc_positive_no_pairs) + " same-tag pairs). Macro AUC: positive centroid "
+          + aucFmt(experiment.macro_auc_positive_only) + "; with No penalty "
+          + aucFmt(experiment.macro_auc_with_no_penalty) + " (change "
+          + aucFmt(experiment.macro_auc_change_from_no_penalty) + "). Pair-weighted AUC: "
+          + aucFmt(experiment.pair_weighted_auc_positive_only) + " to "
+          + aucFmt(experiment.pair_weighted_auc_with_no_penalty) + "."),
+        h("div", null, "AUC is the share of same-tag held-out positive/No pairs where the positive scores higher; ties count half. 0.5 is equal ordering. Each evaluated tag keeps at least six positive and three No training examples; held-out rows are excluded from their own profiles."),
+        perTagTable, coTagReview)
+      : experiment.status ? h("div", { className: "bta-setup-detail" },
+        h("strong", null, "Targeted Captions tag test"),
+        h("div", null, experiment.message || ("Test state: " + experiment.status))) : null;
+    return h("div", { className: "bta-setup-check" },
+      h("div", { style: { minWidth: 0, flex: 1 } },
+        h("div", { className: "bta-setup-title" }, "Scoring and corpus details"),
+        h("div", { className: "bta-setup-detail" }, `Last evaluated model: ${data.model} · ${fmt(data.dimensions)} dimensions · prefix ${data.prefix}`),
+        h("div", { className: "bta-setup-detail" }, `Vector transform: ${data.vector_transform?.method || "not recorded"}; removed the corpus mean and ${data.vector_transform?.pc1_removed ? "the strongest centered principal direction" : "no principal direction"}, fitting each caption once from ${fmt(data.vector_transform?.captions)} captions (${fmt(data.vector_transform?.input_chunks)} chunks; PC sample ${fmt(data.vector_transform?.pc_sample_captions)} captions).`),
+        h("div", { className: "bta-setup-detail" }, `Settings: minimum caption ${fmt(data.settings.minimum_caption_characters)} characters; Medium ${data.settings.medium_threshold}; High ${data.settings.high_threshold}; child tags teach parent: ${data.settings.child_tags_teach_parent ? "yes" : "no"}.`),
+        h("div", { className: "bta-setup-detail" }, `Snapshot: ${fmt(c.items_with_caption)} images with extracted captions, ${fmt(c.eligible_captions)} eligible, ${fmt(c.current_cached_embeddings)} current cached embeddings, ${fmt(c.missing_cached_embeddings)} missing; ${fmt(c.eligible_tags)} eligible tags, ${fmt(c.excluded_tags)} excluded, including ${fmt(c.automatically_low_coverage_tags)} automatically excluded for low caption coverage.`),
+        h("div", { className: "bta-setup-detail" }, `Profiles: ${fmt(p.tags_with_positive_examples)} tags have examples; ${fmt(p.tags_with_usable_prototypes)} have enough for Similar-tag checks; median ${fmt(p.median_examples)} examples. Matching-model feedback: ${fmt(feedback.yes || 0)} Yes, ${fmt(feedback.no || 0)} No.`),
+        h("div", { className: "bta-setup-detail" }, `Caption cosine, pairs sharing a teachable tag: ${dist(cc.same_tag)}.`),
+        h("div", { className: "bta-setup-detail" }, `Caption cosine, pairs with no shared teachable tag: ${dist(cc.different_tag)}.`),
+        h("div", { className: "bta-setup-detail" }, `Same sample before transformation: shared-tag ${dist(rawCaption.same_tag)}; no shared tag ${dist(rawCaption.different_tag)}.`),
+        experimentPanel,
+        h("div", { className: "bta-setup-detail" }, `Tag prototype cosine after Yes/No adjustment: ${fmt(pc.pairs_considered)} pairs measured (sample limit ${fmt(pc.pair_sampling_limit)}); median ${pc.median == null ? "not measured" : pc.median}, p90 ${pc.p90 == null ? "–" : pc.p90}, ≥0.90 ${pc.ge_090_pct == null ? "–" : pc.ge_090_pct + "%"}. Positive-only medians: transformed ${pc.positive_only?.median == null ? "not measured" : pc.positive_only.median}, raw ${pc.raw_positive_only?.median == null ? "not measured" : pc.raw_positive_only.median}.`),
+        pc.closest_pairs?.length > 0 && h("div", { className: "bta-setup-detail" }, "Closest sampled prototype pairs: " + pc.closest_pairs.slice(0, 8).map((x) => `${x.name_a} / ${x.name_b} (${x.cosine}; ${x.count_a}/${x.count_b} examples)`).join(" · ")),
+        h("div", { className: "bta-setup-detail" }, "New Tag clustering: " + stage),
+        h("div", { className: "bta-setup-do" }, h("button", { type: "button", className: "btn btn-secondary btn-sm", onClick: copy }, copied ? "Copied" : "Copy diagnostic JSON")),
+        h("details", { className: "bta-setup-faq" }, h("summary", null, "Show full report"),
+          h("pre", { style: { whiteSpace: "pre-wrap", overflowWrap: "anywhere", maxHeight: "28em", overflow: "auto" } }, JSON.stringify(data, null, 2))),
+        h("small", { className: "bta-setup-detail" }, "These figures describe the saved Text Semantics snapshot. Caption-pair diagnostics use up to 120 eligible images. The targeted Captions test uses held-out assigned positives and explicit No decisions; unassigned tags are unlabeled. Similarity distributions describe this embedding space; they are not quality cutoffs.")));
+  }
+
+  function SemanticTagHealth({ data }) {
+    if (!data) return null;
+    const fmt = (x) => x == null ? "n/a" : Number(x).toLocaleString();
+    const percent = (x) => x == null ? null : `${(Number(x) * 100).toFixed(1)}%`;
+    const c = data.corpus || {}, p = data.profiles || {}, feedback = data.feedback || {};
+    const experiment = data.caption_tag_feedback_experiment || {};
+    const settings = data.settings || {};
+    if (data.status !== "ready") return h("section", { className: "bta-setup-check bta-semantic-health" },
+      h("div", { style: { minWidth: 0, flex: 1 } },
+        h("div", { className: "bta-setup-title" }, "Text Semantics for your library"),
+        h("div", { className: "bta-setup-detail" }, data.message || "Refresh the caption matching results to check your setup."),
+        h("div", { className: "bta-setup-do" },
+          h(HealthAction, { a: { kind: "task", task: "Text Semantics: extract text from images", label: "Read image text" } }),
+          h(HealthAction, { a: { kind: "task", task: "Text Semantics: evaluate image captions for tags", label: "Refresh suggestions" } }),
+          h("button", { type: "button", className: "btn btn-secondary btn-sm", onClick: () => goTo("/settings") }, "Text Semantics settings"))));
+
+    const hasBenchmark = experiment.macro_auc_positive_only != null && experiment.macro_auc_with_no_penalty != null;
+    const aucChange = Number(experiment.macro_auc_change_from_no_penalty || 0);
+    const captionShare = c.items_with_caption ? Math.round(100 * c.eligible_captions / c.items_with_caption) : 0;
+    const benchmark = hasBenchmark
+      ? `On ${fmt(experiment.tags_with_positive_and_no_holdout)} Captions tags with both held-out Yes and No examples, the chosen model raised ranking from ${percent(experiment.macro_auc_positive_only)} to ${percent(experiment.macro_auc_with_no_penalty)} (macro AUC${aucChange >= 0 ? ", up " : ", down "}${(Math.abs(aucChange) * 100).toFixed(1)} points). The check used ${fmt(experiment.auc_positive_tag_examples)} assigned examples and ${fmt(experiment.auc_no_tag_examples)} explicit No answers. More feedback will let it check more tags.`
+      : experiment.message || "There are not enough tags with both held-out assigned examples and explicit No answers to compare the scoring yet.";
+    return h("section", { className: "bta-setup-check bta-semantic-health" },
+      h("div", { style: { minWidth: 0, flex: 1 } },
+        h("div", { className: "bta-setup-title" }, "Text Semantics for your library"),
+        h("p", { className: "bta-setup-detail" }, "Caption tags learn from images you have tagged and the Yes/No answers you give in Review. This check helps you improve the examples and choose how selective suggestions should be."),
+        h("div", { className: "bta-semantic-choice" },
+          h("strong", null, "Selected matching method"),
+          h("div", null, "A tag learns a profile from its eligible captions. A suggestion starts with how closely a caption matches that profile. Explicit No answers lower its score when it resembles rejected examples, with a cautious penalty that grows as you give more No answers. This is the selected model for semantic tagging.")),
+        h("h4", null, "What your examples say"),
+        h("p", { className: "bta-setup-detail" }, "Counts below describe the latest caption evaluation; refresh it after changing captions, tags or settings."),
+        h("p", { className: "bta-setup-detail" }, benchmark),
+        hasBenchmark && h("small", { className: "bta-setup-detail" }, "AUC measures how often an assigned Yes example ranks above an explicit No example for the same tag. Each tested tag counts equally in this summary. It is a ranking check, not the percentage of all suggestions that are correct."),
+        h("div", { className: "bta-semantic-stats" },
+          h("div", null, h("strong", null, `${fmt(c.eligible_captions)} / ${fmt(c.items_with_caption)}`), h("small", null, `extracted captions meet the ${fmt(settings.minimum_caption_characters)} character matching minimum (${captionShare}%)`)),
+          h("div", null, h("strong", null, `${fmt(p.tags_with_usable_prototypes)} / ${fmt(p.tags_with_positive_examples)}`), h("small", null, `tag profiles have at least ${fmt(p.minimum_examples_for_similar_tags)} positive examples`)),
+          h("div", null, h("strong", null, `${fmt(feedback.yes || 0)} Yes · ${fmt(feedback.no || 0)} No`), h("small", null, "saved answers currently teaching the matcher"))),
+        c.automatically_low_coverage_tags > 0 && h("p", { className: "bta-setup-detail" }, `${fmt(c.automatically_low_coverage_tags)} tags are automatically left out because too few of their items have extracted captions. Extract text for more of those images, or include a tag yourself under Choose eligible tags.`),
+        c.missing_cached_embeddings > 0 && h("p", { className: "bta-setup-detail" }, `${fmt(c.missing_cached_embeddings)} eligible captions need current vectors. Refresh suggestions to update them.`),
+        h("h4", null, "Ways to improve your results"),
+        h("p", { className: "bta-setup-detail" }, "Add accurate tagged examples and answer suggestions in Review: keep correct matches with Yes and reject wrong ones with No. More good examples make a tag profile more representative. Tags you have not answered remain unknown; they are not treated as mistakes."),
+        h("div", { className: "bta-setup-do bta-semantic-actions" },
+          h(HealthAction, { a: { kind: "link", href: "/review?mode=tags_semantics", label: "Review caption tag suggestions" } }),
+          h("button", { type: "button", className: "btn btn-secondary btn-sm", onClick: openSemanticTagManager }, "Choose eligible tags"),
+          h(HealthAction, { a: { kind: "task", task: "Text Semantics: extract text from images", label: "Extract image text" } }),
+          h(HealthAction, { a: { kind: "task", task: "Text Semantics: evaluate image captions for tags", label: "Refresh suggestions" } }),
+          h("button", { type: "button", className: "btn btn-secondary btn-sm", onClick: () => goTo("/settings") }, "Adjust matching settings")),
+        h("p", { className: "bta-setup-detail" }, "Want more suggestions? Lower the Medium threshold. Want fewer? Raise it. If your captions are often short, you can lower the minimum length, though short text may be less informative. For captions in several languages, you can enable translation if your Ollama model is set up. Choose whether child-tag examples should also teach parent tags. Refresh suggestions after changing your data or settings."),
+        h("details", { className: "bta-setup-faq bta-hjobs" }, h("summary", null, "Technical report"),
+          h(SemanticTechnicalReport, { data }))));
+  }
+
   // The last check, kept while you're on other pages (a review, a tag): back on Healthy tags it shows at once, where you
   // were, and checks again in the background (fixes done meanwhile show up when that's back)
   const healthMemo = { res: null, at: 0, scroll: 0 };
@@ -6364,6 +6563,7 @@ const plainClick = (e) => {
         h("small", null, `${fmt(n.tagged)} of ${fmt(n.scenes + n.images)} items tagged · ${fmt(n.learn_items)} teach the look-alikes · `
           + `${fmt(n.used_tags)} tags in use · the AI model picks from ${fmt(n.vocab)}` + (n.skipped ? ` · ${fmt(n.skipped)} skipped` : ""))),
       res.state === "done" && h("div", null,
+        h(SemanticTagHealth, { data: res.semantic_diagnostics }),
         h("h3", null, "Worth a look"),
         res.issues.filter((i) => i.id !== "jobs").map((i) => h("div", { key: i.id, className: "bta-setup-check " + (i.level === "warn" ? "warn" : i.level === "ok" ? "ok" : "") },
           h("span", { className: "bta-setup-icon" }, STATUS[i.level === "ok" ? "ok" : i.level === "warn" ? "warn" : "info"][0]),

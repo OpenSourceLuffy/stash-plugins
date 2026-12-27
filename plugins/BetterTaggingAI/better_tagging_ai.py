@@ -217,6 +217,10 @@ def main():
                                                               int(args.get("limit") or 40), args.get("skip") or [],
                                                               order=args.get("order"),
                                                               refresh_background=bool(args.get("refresh_background")))}))
+        elif mode == "semantic_check_review":
+            print(json.dumps({"output": c.run_semantic_check_review(
+                stash, plugin_dir, int(args.get("limit") or 40), args.get("skip") or [],
+                order=args.get("order"), group=args.get("group"))}))
         elif mode == "semantic_refresh_request":
             print(json.dumps({"output": c.request_semantic_refresh(
                 stash, plugin_dir, force=bool(args.get("force")))}))
@@ -372,6 +376,9 @@ def main():
             print(json.dumps({"output": c.run_perf_pairs(stash, plugin_dir, int(args.get("limit") or 30), args.get("skip") or [])}))
         elif mode == "tag_pairs":
             print(json.dumps({"output": c.run_tag_pairs(stash, plugin_dir, int(args.get("limit") or 30), args.get("skip") or [])}))
+        elif mode == "semantic_tag_pairs":
+            print(json.dumps({"output": c.run_semantic_tag_pairs(
+                stash, plugin_dir, int(args.get("limit") or 30), args.get("skip") or [], order=args.get("order"))}))
         elif mode == "tag_tidy_apply":
             print(json.dumps({"output": c.run_tag_tidy_apply(stash, plugin_dir, args.get("action"), args.get("data"))}))
         elif mode == "tag_tidy_undo":
