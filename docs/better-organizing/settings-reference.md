@@ -127,6 +127,12 @@ Kept by the add-on's own pages (e.g. the nightly jobs page) - easier to change t
 | **Review: most pictures Batch view shows at once** | number | Batch view shows one tag's (or performer's) suggestions together; when there are more than this, it shows this many, then the next ones after you answer. Empty: 50 (5 to 400). |
 | **Tags: synonyms** | text | Words that mean the same, for Review → Tags → Similar. Separate with ; - "Oral = Blowjob" (the same), "Blowjob < Oral" (under it). Common ones are built in. |
 
+### AI add-on: Text Semantics
+
+| Setting | Kind | What it does |
+| --- | --- | --- |
+| **Text Semantics: child tags don't teach their parent tags** | on / off | Off (the default): a caption with a child tag also trains the semantic prototypes of its parent tags. On: each tag learns from images directly assigned to it. A parent still isn't suggested when the image has a child tag. |
+
 ### AI add-on: Faces
 
 | Setting | Kind | What it does |

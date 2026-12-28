@@ -37,6 +37,11 @@ def main():
         c._plugin_dir = c.base_dir(sys.argv[2])
         c.tag_review_job_main(sys.argv[2])
         return
+    if sys.argv[1:2] == ["--semantic-refresh"]:
+        c.PLUGIN_ID = c.AI_ID
+        c._plugin_dir = c.base_dir(sys.argv[2])
+        c.semantic_refresh_job_main(sys.argv[2])
+        return
     if sys.argv[1:2] == ["--store-move"]:  # 1.13: the scan records moved into the database, in the background
         c.PLUGIN_ID = c.AI_ID
         c._plugin_dir = c.base_dir(sys.argv[2])
@@ -52,13 +57,15 @@ def main():
     plugin_dir = conn.get("PluginDir") or os.path.dirname(os.path.abspath(__file__))
     c.PLUGIN_ID = c.AI_ID
     c._plugin_dir = c.base_dir(plugin_dir)  # titles made from file names: Better Organizing Tools' record
-    carry_over(plugin_dir)
     mode = args.get("mode")
+    read_only_preview = mode in ("text_semantics_preview", "text_semantics_preview_caption_translation")
+    if not read_only_preview:
+        carry_over(plugin_dir)
     # keep the night runner going when a night option is on (e.g. "Body tags
     # every night" was just turned on, or Stash restarted)
     try:
-        cfg = c.settings(stash, plugin_dir)
-        if c.night_wanted(cfg):
+        cfg = c.settings(stash, None if read_only_preview else plugin_dir)
+        if not read_only_preview and c.night_wanted(cfg):
             c.ensure_night_runner(stash, plugin_dir, cfg)
     except Exception:
         pass
@@ -68,6 +75,50 @@ def main():
             c.run_hook(stash, plugin_dir, hook)
         elif mode == "queued":
             c.run_queued(stash, plugin_dir)
+        elif mode == "text_semantics_extract":
+            import text_semantics as ts
+            # Fail before scanning if this Stash version cannot read and update image custom fields.
+            schema = stash.call('{ imageType: __type(name:"Image") { fields { name } } updateType: __type(name:"ImageUpdateInput") { inputFields { name } } }')
+            image_fields = {x["name"] for x in schema["imageType"]["fields"]}
+            input_fields = {x["name"] for x in schema["updateType"]["inputFields"]}
+            if "custom_fields" not in image_fields or "custom_fields" not in input_fields:
+                raise c.NotReady("this Stash version does not support Image.custom_fields and imageUpdateInput.custom_fields; upgrade Stash before extracting captions")
+            ts.extract_image_text(stash, cfg, plugin_dir, overwrite=cfg.get("overwrite_captions", False))
+        elif mode == "text_semantics_evaluate":
+            import text_semantics as ts
+            ts.evaluate_captions(stash, cfg, plugin_dir)
+        elif mode == "text_semantics_preview":
+            import text_semantics as ts
+            ts.evaluate_captions(stash, cfg, plugin_dir, preview=True, limit=10)
+        elif mode == "text_semantics_preview_caption_translation":
+            import text_semantics as ts
+            ts.preview_caption_translations(stash, cfg, plugin_dir, limit=10)
+        elif mode == "text_semantics_feedback":
+            import text_semantics as ts
+            decisions = args.get("decisions")
+            if decisions is None:
+                decisions = [{"image_id": args.get("image_id"), "tag_id": args.get("tag_id"),
+                              "action": args.get("action")}]
+            print(json.dumps({"output": ts.record_feedback(plugin_dir, decisions)}))
+        elif mode == "text_semantics_clear_history":
+            import text_semantics as ts
+            print(json.dumps({"output": ts.clear_feedback(stash, plugin_dir)}))
+        elif mode == "text_semantics_clear":
+            import text_semantics as ts
+            counts = ts.clear_cache(plugin_dir)
+            images = stash.call("{ findImages(filter: {per_page: -1}) { images { id custom_fields } } }")["findImages"]["images"]
+            cleared = 0
+            for image in images:
+                fields = image.get("custom_fields") or {}
+                if isinstance(fields, list):
+                    fields = {x.get("name"): x.get("value") for x in fields if isinstance(x, dict)}
+                remove = [k for k in ("caption", "caption_lang", "caption_translated", "text_extracted") if k in fields]
+                if remove:
+                    stash.call("mutation($input: ImageUpdateInput!) { imageUpdate(input: $input) { id } }",
+                        {"input": {"id": image["id"], "custom_fields": {"remove": remove}}})
+                    cleared += 1
+            c.log("info", "Text semantics cache and Stash caption fields cleared from %d image(s): " % cleared +
+                  ", ".join("%s=%d" % x for x in counts.items()))
         elif mode == "ai_untagged":
             c.run_ai(stash, plugin_dir, only_untagged=True)
         elif mode == "ai_all":
@@ -166,6 +217,23 @@ def main():
             print(json.dumps({"output": c.run_tag_review(stash, plugin_dir, args.get("tag"),
                                                          int(args.get("limit") or 40), args.get("skip") or [],
                                                          fresh=bool(args.get("fresh")), order=args.get("order"))}))
+        elif mode == "semantic_review":
+            print(json.dumps({"output": c.run_semantic_review(stash, plugin_dir, args.get("tag"),
+                                                              int(args.get("limit") or 40), args.get("skip") or [],
+                                                              order=args.get("order"),
+                                                              refresh_background=bool(args.get("refresh_background")))}))
+        elif mode == "semantic_check_review":
+            print(json.dumps({"output": c.run_semantic_check_review(
+                stash, plugin_dir, int(args.get("limit") or 40), args.get("skip") or [],
+                order=args.get("order"), group=args.get("group"))}))
+        elif mode == "semantic_refresh_request":
+            print(json.dumps({"output": c.request_semantic_refresh(
+                stash, plugin_dir, force=bool(args.get("force")))}))
+        elif mode == "semantic_tag_states":
+            print(json.dumps({"output": c.run_semantic_tag_states(stash, plugin_dir)}))
+        elif mode == "semantic_tag_state":
+            print(json.dumps({"output": c.run_semantic_tag_state(
+                plugin_dir, args.get("tag_id"), args.get("name"), args.get("choice"))}))
         elif mode == "video_scan":
             c.run_video_scan(stash, plugin_dir)
         elif mode == "video_markers":
@@ -306,10 +374,16 @@ def main():
         elif mode == "tag_groups":
             print(json.dumps({"output": c.run_tag_groups(stash, plugin_dir, int(args.get("limit") or 30), args.get("skip") or [],
                                                          fresh=bool(args.get("fresh")))}))
+        elif mode == "semantic_tag_groups":
+            print(json.dumps({"output": c.run_tag_groups(stash, plugin_dir, int(args.get("limit") or 30), args.get("skip") or [],
+                                                         fresh=bool(args.get("fresh")), semantic_only=True)}))
         elif mode == "perf_pairs":
             print(json.dumps({"output": c.run_perf_pairs(stash, plugin_dir, int(args.get("limit") or 30), args.get("skip") or [])}))
         elif mode == "tag_pairs":
             print(json.dumps({"output": c.run_tag_pairs(stash, plugin_dir, int(args.get("limit") or 30), args.get("skip") or [])}))
+        elif mode == "semantic_tag_pairs":
+            print(json.dumps({"output": c.run_semantic_tag_pairs(
+                stash, plugin_dir, int(args.get("limit") or 30), args.get("skip") or [], order=args.get("order"))}))
         elif mode == "tag_tidy_apply":
             print(json.dumps({"output": c.run_tag_tidy_apply(stash, plugin_dir, args.get("action"), args.get("data"))}))
         elif mode == "tag_tidy_undo":

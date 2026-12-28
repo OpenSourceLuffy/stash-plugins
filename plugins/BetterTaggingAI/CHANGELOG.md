@@ -4,6 +4,28 @@ Newest first. Versions are what Stash shows under Settings → Plugins. The add-
 (`btt_core.py`) with [Better Organizing Tools](../BetterTaggingTools), so some versions only bring
 that plugin's changes.
 
+## 1.13.5 (2026-12-27)
+
+- Caption matching previews no longer write embeddings, database state, cache files, settings cache, or Stash metadata; previews only report results to task logs.
+- Added a caption translation preview that requires 10 captions with a detected language different from the target.
+- Standardized translation targets and prompts on two-letter ISO 639-1 codes.
+- Shared core changes synchronized with Better Organizing Tools 2.7.3.
+
+## 1.13.4 (2026-12-27)
+
+- **Healthy tags:** Text Semantics now follows the look-alike findings and comes before the nightly jobs section.
+  Recommendations now come from measured caption coverage, held-out tag ranking, and sampled possible co-tags;
+  tag and image links take you to the examples to review.
+
+## 1.13.3 (2026-12-27)
+
+- **Text Semantics' scoring choice is settled:** assigned tags teach positive examples, and only explicit
+  Review No decisions teach negative examples. The explicit-No penalty stays gradually weighted until a tag
+  has enough examples. Unassigned tags remain unlabeled and are shown as possible additions.
+- Shared core cleanup and synchronization with Better Organizing Tools 2.7.2. Caption matching and its
+  existing embedding cache keep their current behavior; the text input layer now records source identity so
+  a later transcript feature can reuse the matching engine without adding transcription or scene controls now.
+
 ## 1.13.2 (2026-12-23)
 
 - **Fixed:** moving the scan records into the add-on's database stopped with "UnicodeEncodeError ... surrogates

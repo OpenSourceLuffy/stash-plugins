@@ -5,6 +5,14 @@ Newest first. Versions are what Stash shows under Settings → Plugins. Better O
 only bring the other plugin's changes.
 
 
+## 2.7.3 (2026-12-27)
+
+- Shared core synchronized with Better Organizing AI Add-on 1.13.5 for log-only caption preview handling.
+
+## 2.7.2 (2026-12-27)
+
+- Shared core cleanup and synchronization with the AI add-on 1.13.3. Nothing changes in Tools itself.
+
 ## 2.7.1 (2026-12-23)
 
 - Shared code update with the AI add-on 1.13.2 (a fix for file names with unreadable characters). Nothing
