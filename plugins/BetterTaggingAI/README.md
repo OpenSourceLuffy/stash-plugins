@@ -2,7 +2,7 @@
 
 Local AI for Stash: it tags scenes and images, writes titles and descriptions, recognises your performers' faces,
 reads studios from watermarks, finds markers, searches by description or picture, and keeps your tags healthy.
-Everything runs on your own computer (an [Ollama](https://ollama.com) model plus a small helper program), so no
+Everything runs on your own network (an [Ollama](https://ollama.com) model or an OpenAI-compatible endpoint, plus a small helper program), so no
 picture ever leaves it.
 
 It works best next to [Better Organizing Tools](../BetterTaggingTools), and works on its own too.
@@ -18,7 +18,7 @@ the right page.
 ## How it's different
 
 - **Runs on a Mac (and any ordinary computer)** - no special graphics card; about 5 s a picture on an Apple M4.
-- **Stays on your computer** - a small open model in Ollama and a tiny local helper; nothing uploaded, no account.
+- **Stays on your network** - an open model in Ollama or your existing OpenAI-compatible endpoint, plus a tiny local helper; nothing uploaded, no account.
 - **Learns your tags, not someone else's** - it only picks from your tag list and learns from what you've tagged,
   plus who's in the item, its gallery and the tags that usually go together.
 - **Suggests; you decide** - the [Review](../../docs/better-organizing/review.md) page shows suggestions to accept
@@ -40,7 +40,7 @@ the right page.
 ## Install
 
 1. Install the plugin from this repository's source (see the [main README](../../README.md)).
-2. Install [Ollama](https://ollama.com) and run `ollama pull gemma3:4b`.
+2. Choose an AI provider: install [Ollama](https://ollama.com) and run `ollama pull gemma3:4b`, **or** point the plugin at an existing OpenAI-compatible `/v1` endpoint and model.
 3. Install the face helper: `sh face-helper/setup.sh` from this plugin's folder (Windows: `setup.ps1`).
 4. Open **AI setup & troubleshooting** (`/ai-setup`) and follow it.
 

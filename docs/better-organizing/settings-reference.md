@@ -72,8 +72,10 @@ Kept by the add-on's own pages (e.g. the nightly jobs page) - easier to change t
 
 | Setting | Kind | What it does |
 | --- | --- | --- |
-| **Setup: Ollama address** | text | Where Ollama runs. Empty: found by itself (host.docker.internal:11434 with Stash in Docker, else 127.0.0.1:11434). |
-| **Setup: AI model (in Ollama)** | text | An Ollama vision model. Default gemma3:4b (about 5 s a picture on an Apple M4); bigger ones are slower. |
+| **Setup: AI endpoint address** | text | AI endpoint base URL, with or without `/v1`. For Ollama, empty finds it by itself (host.docker.internal:11434 with Stash in Docker, else 127.0.0.1:11434). |
+| **Setup: AI model name** | text | Vision-capable model name. Ollama defaults to gemma3:4b; for an OpenAI-compatible endpoint, use the name reported by its `/v1/models` API. |
+| **Setup: use an OpenAI-compatible endpoint (no Ollama)** | on / off | Off uses Ollama's `/api` routes. On uses OpenAI `/v1/models` and `/v1/chat/completions`, including `image_url` vision messages and JSON object responses. |
+| **Setup: API key for the endpoint (if it needs one)** | text | Optional Bearer token for the OpenAI-compatible endpoint. Leave empty for a local endpoint that does not require authentication. |
 | **Setup: face helper address** | text | Where the face helper runs. Empty: found by itself (host.docker.internal:11535 with Stash in Docker, else 127.0.0.1:11535). |
 | **Setup: hide the welcome and tour** | on / off | Hide the welcome and tour. The tour is also on the setup page. |
 
