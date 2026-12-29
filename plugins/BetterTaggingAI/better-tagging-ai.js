@@ -1543,7 +1543,7 @@
   // elements aren't moved) under headings; the night time and job lists are
   // set on the jobs page, so they're replaced by a link to it.
   const SETTING_SECTIONS = [
-    ["Setup", ["aiOllamaUrl", "aiModel", "faceHelperUrl", "welcomeOff"]],
+    ["Setup", ["aiOllamaUrl", "aiModel", "aiOpenAICompatible", "aiApiKey", "faceHelperUrl", "welcomeOff"]],
     ["Top bar", ["hideNavReview", "hideNavSearch"]],
     ["New items", ["aiAuto", "aiNewAll", "aiTitleKinds", "aiNewDetails", "aiNewPhotoStudios", "aiNightly"]],
     ["Tags", ["aiTagKinds", "aiTagCount", "aiMaxTags", "aiSkipTagged", "aiIncludeOrganized", "aiNoAutoTag", "aiLookSuggest", "aiLookAim", "tagSkipTags", "tagChildNoTeach", "tagNoContext", "aiPickSupport", "tagWeightLook", "tagWeightPerformer", "tagWeightGallery", "tagWeightTogether", "tagWeightStudio", "tagContextLookMin", "tagParentOnly", "tagStrict", "tagNeedsPerformer", "tagNeedsGallery", "tagNeedsContext", "tagNeedsContextFrom", "reviewTagOrder", "reviewBatchMax", "tagSynonyms"]],
@@ -4500,12 +4500,12 @@ const plainClick = (e) => {
         h("span", { className: "bta-setup-icon" }, t.ok ? "✓" : "✕"),
         h("div", null,
           h("div", { className: "bta-setup-title" }, t.url, t.current ? "  (your setting)" : ""),
-          h("div", { className: "bta-setup-detail" }, t.ok ? `Ollama ${t.version || ""} answers here · ${t.models.length} model(s): ${t.models.join(", ") || "none"}` : t.error),
+          h("div", { className: "bta-setup-detail" }, t.ok ? `${r.openai ? "OpenAI-compatible endpoint" : "Ollama"}${t.version ? " " + t.version : ""} answers here · ${t.models.length} model(s): ${t.models.join(", ") || "none"}` : t.error),
           t.ok && !t.current && h("div", { className: "bta-setup-do" },
             h("button", { type: "button", className: "btn btn-sm btn-primary", disabled: saved === t.url, onClick: () => use(t.url) },
               saved === t.url ? "✓ Saved" : "Use this address"))))),
-      !ok.length && row("fail", "Ollama didn't answer at any of these", "", r.advice),
-      ok.length > 0 && !ok.some((t) => t.current) && row("warn", "Your setting is the one that doesn't work", `Setup: Ollama address is ${r.setting}.`, "Press \"Use this address\" on one that answers."));
+      !ok.length && row("fail", r.openai ? "The endpoint didn't answer" : "Ollama didn't answer at any of these", "", r.advice),
+      ok.length > 0 && !ok.some((t) => t.current) && row("warn", "Your setting is the one that doesn't work", `Setup: ${r.openai ? "AI endpoint address" : "Ollama address"} is ${r.setting}.`, "Press \"Use this address\" on one that answers."));
   }
 
   function FaqItem({ q, a }) {
@@ -4545,9 +4545,9 @@ const plainClick = (e) => {
         out.models.length ? out.models.map((m) => h(React.Fragment, { key: m.name },
           row(m.vision === false ? "warn" : m.chosen ? "ok" : "info", m.name + (m.chosen ? "  (the one in use)" : ""),
             `${m.size_gb} GB · ${m.vision === false ? "text only - can't see pictures" : m.vision ? "can see pictures" : "couldn't tell if it sees pictures"}`)))
-          : row("fail", "No models installed", `Ollama at ${out.url} has none.`, `Run: ollama pull ${out.setting}`),
-        !out.models.some((m) => m.chosen) && row("fail", `Setup: AI model (in Ollama) is "${out.setting}"`, "That one isn't installed.",
-          `Run ollama pull ${out.setting}, or set Setup: AI model (in Ollama) to one of the models above that can see pictures.`));
+          : row("fail", "No models available", `${out.openai ? "The endpoint" : "Ollama"} at ${out.url} has none.`, out.openai ? `Check Setup: AI endpoint address and API key.` : `Run: ollama pull ${out.setting}`),
+        !out.models.some((m) => m.chosen) && row("fail", `Setup: AI model ${out.openai ? "name" : "(in Ollama)"} is "${out.setting}"`, "That one isn't installed.",
+          out.openai ? `Choose a model listed by ${out.url}/v1/models.` : `Run ollama pull ${out.setting}, or set Setup: AI model (in Ollama) to one of the models above that can see pictures.`));
       else if (out.state === "files") res = h(React.Fragment, null,
         out.roots.map((r) => h(React.Fragment, { key: r.root },
           row(r.ok === r.checked ? "ok" : r.ok ? "warn" : "fail", r.root, `${r.ok} of ${r.checked} files checked could be opened.`,
@@ -4669,7 +4669,7 @@ const plainClick = (e) => {
     const warn = checks.filter((c) => c.status === "warn").length;
     const groups = [...new Set(checks.map((c) => c.group))];
     function report() {
-      const lines = [`Better Organizing AI setup check - model ${res.model}, Ollama ${res.ollama}, helper ${res.helper}${res.docker ? " (Stash in Docker)" : ""}`];
+      const lines = [`Better Organizing AI setup check - model ${res.model}, ${res.openai ? "endpoint" : "Ollama"} ${res.ollama}, helper ${res.helper}${res.docker ? " (Stash in Docker)" : ""}`];
       checks.forEach((c) => lines.push(`[${STATUS[c.status][1]}] ${c.group} - ${c.title}: ${c.detail}`));
       if (test.state === "done") lines.push(`AI test: ${test.seconds}s - "${test.answer}"`);
       (errs || []).forEach((l) => lines.push(`log ${l.time}: ${l.message}`));
@@ -4687,7 +4687,7 @@ const plainClick = (e) => {
       res.state === "error" && h("div", { className: "bta-setup-banner fail" }, "The checks couldn't run: " + res.message),
       res.state === "done" && h("div", { className: "bta-setup-banner " + (bad ? "fail" : warn ? "warn" : "ok") },
         bad ? `${bad} problem${bad > 1 ? "s" : ""} to fix` + (warn ? `, ${warn} to check` : "") : warn ? `All working - ${warn} thing${warn > 1 ? "s" : ""} worth a look` : "Everything's working",
-        h("small", null, `Model ${res.model} · Ollama ${res.ollama} · face helper ${res.helper}`)),
+        h("small", null, `Model ${res.model} · ${res.openai ? "endpoint" : "Ollama"} ${res.ollama} · face helper ${res.helper}`)),
       h("div", { className: "bta-setup-tools" },
         h("button", { type: "button", className: "btn btn-secondary", onClick: run, disabled: res.state === "loading" }, "↻ Check again"),
         h("button", { type: "button", className: "btn btn-secondary", disabled: test.state === "loading",

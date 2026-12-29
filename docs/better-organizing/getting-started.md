@@ -16,7 +16,7 @@ install only the AI add-on, its welcome offers an **Install it** button for Tool
 
 ```mermaid
 flowchart LR
-    S[Stash<br/>with the AI add-on] -- "port 11434" --> O[Ollama<br/>+ gemma3:4b]
+    S[Stash<br/>with the AI add-on] -- "OpenAI /v1 or Ollama /api" --> O[OpenAI-compatible endpoint<br/>or Ollama + gemma3:4b]
     S -- "port 11535" --> F[Face helper<br/>faces · looks · body · text]
     style O fill:#2b4a6b,color:#fff
     style F fill:#2b4a6b,color:#fff
@@ -24,10 +24,14 @@ flowchart LR
 
 | Part | Needed for | Size |
 | --- | --- | --- |
-| **Ollama** with the model **gemma3:4b** | Anything marked "(AI model)": AI tags, titles, details, reading watermarks, Ask AI | 3.3 GB |
+| **AI provider** | Anything marked "(AI model)": AI tags, titles, details, reading watermarks, Ask AI | Ollama model: 3.3 GB; endpoint: your existing server |
 | **The face helper** | Faces, look-alike tags, body tags, search, markers' pictures, Healthy tags | about 650 MB |
 
-### Ollama and the model
+### Ollama and OpenAI-compatible endpoints
+
+Ollama is still the default. To use an existing vLLM, LM Studio, or other OpenAI-compatible endpoint instead, enable **Setup: use an OpenAI-compatible endpoint (no Ollama)**, set **Setup: AI endpoint address** to the endpoint base URL (with or without `/v1`), and set **Setup: AI model name** to a vision-capable model. Add the endpoint's Bearer token under **Setup: API key for the endpoint (if it needs one)** if authentication is required. The plugin translates Ollama image and JSON requests to OpenAI `image_url` messages and `response_format` objects automatically.
+
+#### Ollama and the model
 
 1. Install [Ollama](https://ollama.com): on a Mac `brew install ollama` then `brew services start ollama`; on
    Linux `curl -fsSL https://ollama.com/install.sh | sh`; on Windows, the installer from ollama.com.

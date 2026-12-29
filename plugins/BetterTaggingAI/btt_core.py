@@ -7259,6 +7259,10 @@ def ai_settings(s):
     return {
         "url": (s.get("aiOllamaUrl") or f"http://{_default_host()}:11434").rstrip("/"),
         "model": (s.get("aiModel") or "gemma3:4b").strip(),
+        # "openai": talk to an OpenAI-compatible chat endpoint (vLLM, LM Studio,
+        # ...) instead of Ollama; "api_key" goes as a Bearer token when set
+        "openai": bool(s.get("aiOpenAICompatible")),
+        "api_key": (s.get("aiApiKey") or "").strip(),
         "vocab_size": num("aiTagCount", 250, 10),
         "max_tags": num("aiMaxTags", 6, 1),
         "include_organized": bool(s.get("aiIncludeOrganized")),
@@ -7592,7 +7596,7 @@ def ollama_tags(cfg, pictures, names):
             "required": ["tags"],
         },
     }
-    reply = ollama_chat(ai["url"], body)
+    reply = ollama_chat(ai, body)
     content = (reply.get("message") or {}).get("content") or "{}"
     try:
         picked = json.loads(content).get("tags") or []
@@ -7818,8 +7822,16 @@ def locked_ai_done(plugin_dir):
 
 
 def ai_check(cfg):
-    """Fail early with a clear message if Ollama or the model isn't there."""
+    """Fail early with a clear message if the AI endpoint or the model isn't there."""
     ai = cfg["ai"]
+    if ai.get("openai"):
+        try:
+            models = [m.get("id") for m in (_ai_get(ai, "/models").get("data") or [])]
+        except Exception as e:
+            raise RuntimeError(f"can't reach the OpenAI-compatible endpoint at {ai['url']} ({e}). Is it running?")
+        if ai["model"] not in models:
+            raise RuntimeError(f'The endpoint does not list the model "{ai["model"]}" - check "Setup: AI model".')
+        return
     try:
         with urllib.request.urlopen(ai["url"] + "/api/tags", timeout=10) as resp:
             models = [m.get("name") for m in json.loads(resp.read()).get("models", [])]
@@ -8025,7 +8037,7 @@ def ollama_new_tags(cfg, pictures):
         "messages": [{"role": "user", "content": prompt, "images": [base64.b64encode(p).decode() for p in pictures]}],
         "format": {"type": "object", "properties": {"tags": {"type": "array", "items": {"type": "string"}}}, "required": ["tags"]},
     }
-    reply = ollama_chat(ai["url"], body)
+    reply = ollama_chat(ai, body)
     try:
         tags = json.loads((reply.get("message") or {}).get("content") or "{}").get("tags") or []
     except ValueError:
@@ -11151,13 +11163,22 @@ def _task_needs(stash, plugin_dir, cfg, needs):
     for need in needs.split():
         if need == "ollama":
             ok, fix = False, f"Start Ollama (it should answer at {ai['url']})."
+            what = f"The AI model ({ai['model']} in Ollama)"
+            if ai.get("openai"):
+                what = f"The AI model ({ai['model']} at {ai['url']})"
+                fix = f"Start the OpenAI-compatible endpoint at {ai['url']}."
             with contextlib.suppress(Exception):
-                with urllib.request.urlopen(ai["url"] + "/api/tags", timeout=4) as resp:
-                    names = {m.get("name") for m in json.loads(resp.read()).get("models") or []}
-                want = ai["model"] if ":" in ai["model"] else ai["model"] + ":latest"
-                ok = want in names or ai["model"] in names
-                fix = "" if ok else f"Download the AI model: ollama pull {ai['model']}"
-            out.append({"what": f"The AI model ({ai['model']} in Ollama)", "ok": ok, "fix": fix})
+                if ai.get("openai"):
+                    names = {m.get("id") for m in (_ai_get(ai, "/models", timeout=4).get("data") or [])}
+                    ok = ai["model"] in names
+                    fix = "" if ok else f'The endpoint does not list "{ai["model"]}"'
+                else:
+                    with urllib.request.urlopen(ai["url"] + "/api/tags", timeout=4) as resp:
+                        names = {m.get("name") for m in json.loads(resp.read()).get("models") or []}
+                    want = ai["model"] if ":" in ai["model"] else ai["model"] + ":latest"
+                    ok = want in names or ai["model"] in names
+                    fix = "" if ok else f"Download the AI model: ollama pull {ai['model']}"
+            out.append({"what": what, "ok": ok, "fix": fix})
         elif need in ("helper", "apple"):
             health = {}
             with contextlib.suppress(Exception):
@@ -11469,11 +11490,82 @@ def title_ideas_from_data(stash, plugin_dir, kind, item):
 OLLAMA_RETRY_WAITS = (5, 15)   # seconds before the 2nd and 3rd try
 
 
-def ollama_chat(url, body):
-    """One /api/chat request to Ollama, tried up to 3 times. Ollama answers 500 now and then - mostly while it
+def _openai_base(ai):
+    """The {url}/v1 base of an OpenAI-compatible endpoint."""
+    url = ai["url"].rstrip("/")
+    return url if url.endswith("/v1") else url + "/v1"
+
+
+def _ai_get(ai, path, timeout=10):
+    """GET {ai url}/v1{path} on an OpenAI-compatible endpoint (adds the API key)."""
+    headers = {"Authorization": "Bearer " + ai["api_key"]} if ai.get("api_key") else {}
+    req = urllib.request.Request(_openai_base(ai) + path, headers=headers)
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return json.loads(resp.read())
+
+
+def _openai_chat(ai, body):
+    """Translate one Ollama /api/chat body to /v1/chat/completions and answer
+    back in Ollama's shape, so the rest of the plugin never notices. Pictures
+    become image_url data URLs (JPEG, which is what Stash hands us); Ollama's
+    JSON-schema "format" becomes a json_object response_format plus the schema
+    in the prompt, because not every engine does guided decoding. A 400 from
+    response_format is retried without it."""
+    messages = []
+    for m in body.get("messages") or []:
+        content = m.get("content") or ""
+        images = m.get("images") or []
+        if images:
+            parts = [{"type": "text", "text": content}]
+            parts += [{"type": "image_url", "image_url": {"url": "data:image/jpeg;base64," + i}} for i in images]
+            content = parts
+        messages.append({"role": m.get("role", "user"), "content": content})
+    fmt = body.get("format")
+    if fmt:
+        note = "\n\nReturn only JSON matching this schema: " + json.dumps(fmt)
+        last = messages[-1] if messages else None
+        if last is not None:
+            if isinstance(last["content"], str):
+                last["content"] += note
+            else:
+                last["content"].append({"type": "text", "text": note})
+    payload = {"model": ai["model"], "messages": messages, "stream": False}
+    if fmt:
+        payload["response_format"] = {"type": "json_object"}
+    temp = (body.get("options") or {}).get("temperature")
+    if temp is not None:
+        payload["temperature"] = temp
+    headers = {"Content-Type": "application/json"}
+    if ai.get("api_key"):
+        headers["Authorization"] = "Bearer " + ai["api_key"]
+    url = _openai_base(ai) + "/chat/completions"
+
+    def post(p):
+        req = urllib.request.Request(url, data=json.dumps(p).encode(), headers=headers)
+        with urllib.request.urlopen(req, timeout=300) as resp:
+            reply = json.loads(resp.read())
+        content = (((reply.get("choices") or [{}])[0].get("message") or {}).get("content") or "")
+        return {"model": ai["model"], "message": {"role": "assistant", "content": content}, "done": True}
+
+    try:
+        return post(payload)
+    except urllib.error.HTTPError as e:
+        if e.code != 400 or not fmt:
+            raise
+        e.read()
+    payload.pop("response_format")
+    return post(payload)
+
+
+def ollama_chat(ai, body):
+    """One chat request to the AI endpoint, tried up to 3 times. Ollama answers 500 now and then - mostly while it
     loads the model again after it was unloaded for being idle (keep_alive), when the first requests of a run
     failed: 3 of 11 AI titles on 2026-12-13, 9-14 s in, while the same ones then worked 12 times out of 12 in
-    2-6 s. 1 s between tries was too short for the model to load."""
+    2-6 s. 1 s between tries was too short for the model to load. With "Setup: use an OpenAI-compatible
+    endpoint" on, `ai` points at an OpenAI-compatible server instead and the body is translated there."""
+    if ai.get("openai"):
+        return _openai_chat(ai, body)
+    url = ai["url"]
     data = json.dumps(body).encode()
     for attempt, wait in enumerate((0,) + OLLAMA_RETRY_WAITS):
         if wait:
@@ -11512,7 +11604,7 @@ def ollama_titles(cfg, pictures, context):
         "format": {"type": "object", "properties": {"titles": {"type": "array", "items": {"type": "string"}}},
                    "required": ["titles"]},
     }
-    reply = ollama_chat(ai["url"], body)
+    reply = ollama_chat(ai, body)
     try:
         titles = json.loads((reply.get("message") or {}).get("content") or "{}").get("titles") or []
     except ValueError:
@@ -11706,7 +11798,7 @@ def ollama_details(cfg, pictures, context, count=1):
         "messages": [{"role": "user", "content": prompt,
                       "images": [base64.b64encode(p).decode() for p in pictures]}],
     }
-    reply = ollama_chat(ai["url"], body)
+    reply = ollama_chat(ai, body)
     text = (reply.get("message") or {}).get("content") or ""
     parts = re.split(r"(?m)^\s*(?:-{3,}|\*{3,}|_{3,})\s*$", text) if count > 1 else [text]
     out = []
@@ -11928,7 +12020,7 @@ def ollama_frame_text(cfg, picture):
             "exactly as written, one item per line. If there is no readable text at all, answer exactly: NONE"),
             "images": [base64.b64encode(picture).decode()]}],
     }
-    reply = ollama_chat(ai["url"], body)
+    reply = ollama_chat(ai, body)
     text = ((reply.get("message") or {}).get("content") or "").strip()
     return "" if text.upper().startswith("NONE") else text
 
@@ -15765,7 +15857,7 @@ def ollama_performer_details(cfg, pictures, name):
             "tattoos": {"type": "string"}, "piercings": {"type": "string"}},
             "required": ["hair_color", "eye_color", "tattoos", "piercings"]},
     }
-    reply = ollama_chat(ai["url"], body)
+    reply = ollama_chat(ai, body)
     try:
         out = json.loads((reply.get("message") or {}).get("content") or "{}")
     except ValueError:
@@ -17624,9 +17716,13 @@ def run_capabilities(stash, plugin_dir):
         for k in ("embed", "body", "apple", "ocr", "text"):
             out[k] = bool(h.get(k))
     with contextlib.suppress(Exception):
-        names = [m.get("name") for m in _get_json(ai["url"] + "/api/tags", timeout=3).get("models", [])]
-        want = ai["model"] if ":" in ai["model"] else ai["model"] + ":latest"
-        out["ollama"] = want in names
+        if ai.get("openai"):
+            names = [m.get("id") for m in (_ai_get(ai, "/models", timeout=3).get("data") or [])]
+            out["ollama"] = ai["model"] in names
+        else:
+            names = [m.get("name") for m in _get_json(ai["url"] + "/api/tags", timeout=3).get("models", [])]
+            want = ai["model"] if ":" in ai["model"] else ai["model"] + ":latest"
+            out["ollama"] = want in names
     with contextlib.suppress(Exception):
         out["auto_seek"] = _video_model_ready(video_model_dir(plugin_dir)) or bool(auto_seek_dir(plugin_dir))
     with contextlib.suppress(Exception):
@@ -17702,42 +17798,61 @@ def run_diagnose(stash, plugin_dir):
         out.append(_check("Stash", "Pictures can be fetched", "fail", str(e),
                           "Check that Stash is running and that the add-on can log in (Settings → Security → API key)."))
 
-    # --- Ollama
-    try:
-        tags = _get_json(ai["url"] + "/api/tags")
-        names = [m.get("name") for m in tags.get("models", [])]
-        out.append(_check("AI model (Ollama)", "Ollama is reachable", "ok", f"{ai['url']} answers; {len(names)} model(s) installed."))
-        want = ai["model"] if ":" in ai["model"] else ai["model"] + ":latest"
-        if want in names:
-            size = next((m.get("size") for m in tags["models"] if m.get("name") == want), 0) or 0
-            out.append(_check("AI model (Ollama)", f"Model {ai['model']} is installed", "ok", f"{size / 1e9:.1f} GB."))
+    # --- AI endpoint
+    if ai.get("openai"):
+        try:
+            data = _ai_get(ai, "/models", timeout=10)
+            names = [m.get("id") for m in data.get("data") or []]
+            out.append(_check("AI endpoint", "OpenAI-compatible endpoint is reachable", "ok",
+                              f"{ai['url']} answers; {len(names)} model(s) available."))
+            if ai["model"] in names:
+                out.append(_check("AI endpoint", f"Model {ai['model']} is available", "ok",
+                                  "The endpoint lists the configured model."))
+            else:
+                out.append(_check("AI endpoint", f"Model {ai['model']} is available", "fail",
+                                  "The endpoint does not list it.",
+                                  f'Set "Setup: AI model name" to a model listed by {ai["url"]}/v1/models.'))
+        except Exception as e:
+            out.append(_check("AI endpoint", "OpenAI-compatible endpoint is reachable", "fail",
+                              f"{ai['url']}: {e}",
+                              "Start the OpenAI-compatible endpoint and check Setup: AI endpoint address."))
+    else:
+        # --- Ollama
+        try:
+            tags = _get_json(ai["url"] + "/api/tags")
+            names = [m.get("name") for m in tags.get("models", [])]
+            out.append(_check("AI model (Ollama)", "Ollama is reachable", "ok", f"{ai['url']} answers; {len(names)} model(s) installed."))
+            want = ai["model"] if ":" in ai["model"] else ai["model"] + ":latest"
+            if want in names:
+                size = next((m.get("size") for m in tags["models"] if m.get("name") == want), 0) or 0
+                out.append(_check("AI model (Ollama)", f"Model {ai['model']} is installed", "ok", f"{size / 1e9:.1f} GB."))
+                try:
+                    info = _get_json(ai["url"] + "/api/show", body={"model": ai["model"]})
+                    caps = info.get("capabilities") or []
+                    vision = "vision" in caps or "clip" in json.dumps(info.get("model_info") or {}).lower() or "projector_info" in info
+                    out.append(_check("AI model (Ollama)", "Model can see pictures", "ok" if vision else "fail",
+                                      ("It can." if vision else f"{ai['model']} only reads text, so it can't tag pictures."),
+                                      "" if vision else "Use a vision model: set Setup: AI model (in Ollama) to gemma3:4b and run: ollama pull gemma3:4b"))
+                except Exception:
+                    pass
+            else:
+                out.append(_check("AI model (Ollama)", f"Model {ai['model']} is installed", "fail",
+                                  "Installed: " + (", ".join(n for n in names if n) or "none"),
+                                  f"On the computer running Ollama: ollama pull {ai['model']}  (or set Setup: AI model (in Ollama) to one of the installed vision models)"))
             try:
-                info = _get_json(ai["url"] + "/api/show", body={"model": ai["model"]})
-                caps = info.get("capabilities") or []
-                vision = "vision" in caps or "clip" in json.dumps(info.get("model_info") or {}).lower() or "projector_info" in info
-                out.append(_check("AI model (Ollama)", "Model can see pictures", "ok" if vision else "fail",
-                                  ("It can." if vision else f"{ai['model']} only reads text, so it can't tag pictures."),
-                                  "" if vision else "Use a vision model: set Setup: AI model (in Ollama) to gemma3:4b and run: ollama pull gemma3:4b"))
+                ps = _get_json(ai["url"] + "/api/ps")
+                loaded = [m.get("name") for m in ps.get("models", [])]
+                out.append(_check("AI model (Ollama)", "Model in memory", "ok" if want in loaded else "info",
+                                  "Loaded, so the next request is quick." if want in loaded else
+                                  "Not loaded right now: the first request takes a little longer (it loads by itself)."))
             except Exception:
                 pass
-        else:
-            out.append(_check("AI model (Ollama)", f"Model {ai['model']} is installed", "fail",
-                              "Installed: " + (", ".join(n for n in names if n) or "none"),
-                              f"On the computer running Ollama: ollama pull {ai['model']}  (or set Setup: AI model (in Ollama) to one of the installed vision models)"))
-        try:
-            ps = _get_json(ai["url"] + "/api/ps")
-            loaded = [m.get("name") for m in ps.get("models", [])]
-            out.append(_check("AI model (Ollama)", "Model in memory", "ok" if want in loaded else "info",
-                              "Loaded, so the next request is quick." if want in loaded else
-                              "Not loaded right now: the first request takes a little longer (it loads by itself)."))
-        except Exception:
-            pass
-    except Exception as e:
-        out.append(_check("AI model (Ollama)", "Ollama is reachable", "fail", f"{ai['url']}: {e}",
-                          remote_help("ollama") if other_computer(ai["url"], env0) else
-                          f"Start Ollama - {helpme['ollama']}." + (f" From Stash in Docker the address is http://{local_host}:11434"
-                          + ("; on Linux Docker, run Stash with network_mode: host and use http://127.0.0.1:11434" if host_os(env0) == "linux" else "")
-                          + "." if docker else "") + " Set it under Setup: Ollama address."))
+        except Exception as e:
+            out.append(_check("AI model (Ollama)", "Ollama is reachable", "fail", f"{ai['url']}: {e}",
+                              remote_help("ollama") if other_computer(ai["url"], env0) else
+                              f"Start Ollama - {helpme['ollama']}." + (f" From Stash in Docker the address is http://{local_host}:11434"
+                              + ("; on Linux Docker, run Stash with network_mode: host and use http://127.0.0.1:11434" if host_os(env0) == "linux" else "")
+                              + "." if docker else "") + " Set it under Setup: Ollama address."))
 
     # --- face helper
     try:
@@ -17845,7 +17960,7 @@ def run_diagnose(stash, plugin_dir):
     out.insert(0, _check("Stash", "Where Stash runs", "info",
                          env["where"][0].upper() + env["where"][1:] + (f" (inside the container: {env['os']})." if env["docker"] else ".")))
     return {"checks": out, "model": ai["model"], "ollama": ai["url"], "helper": ai["face_url"], "docker": docker, "where": env["where"],
-            "windows": os.name == "nt"}
+            "openai": bool(ai.get("openai")), "windows": os.name == "nt"}
 
 
 def run_diagnose_ai(stash, plugin_dir):
@@ -17861,16 +17976,21 @@ def run_diagnose_ai(stash, plugin_dir):
     body = {"model": cfg["ai"]["model"], "stream": False, "keep_alive": "15m", "options": {"temperature": 0},
             "messages": [{"role": "user", "content": "Describe this picture in at most 8 words.",
                           "images": [base64.b64encode(pic).decode()]}]}
-    reply = _get_json(cfg["ai"]["url"] + "/api/chat", timeout=300, body=body)
+    reply = ollama_chat(cfg["ai"], body)
     secs = time.time() - t0
     return {"id": img[0]["id"], "seconds": round(secs, 1), "answer": ((reply.get("message") or {}).get("content") or "").strip()[:200]}
 
 
 def run_diagnose_models(stash, plugin_dir):
-    """Every model Ollama has, and whether each can see pictures."""
+    """Every model the AI endpoint has, and whether each can see pictures."""
     forget_settings(plugin_dir)
     cfg = settings(stash, plugin_dir)
     ai = cfg["ai"]
+    if ai.get("openai"):
+        # OpenAI-compatible endpoints don't report sizes or vision capabilities
+        data = _ai_get(ai, "/models", timeout=10).get("data") or []
+        out = [{"name": m.get("id"), "size_gb": 0, "vision": None, "chosen": m.get("id") == ai["model"]} for m in data]
+        return {"models": out, "setting": ai["model"], "url": ai["url"], "openai": True}
     tags = _get_json(ai["url"] + "/api/tags")
     out = []
     for m in tags.get("models", []):
@@ -17882,7 +18002,7 @@ def run_diagnose_models(stash, plugin_dir):
             vision = "vision" in caps or "projector_info" in info
         out.append({"name": name, "size_gb": round((m.get("size") or 0) / 1e9, 1), "vision": vision,
                     "chosen": name == (ai["model"] if ":" in ai["model"] else ai["model"] + ":latest")})
-    return {"models": out, "setting": ai["model"], "url": ai["url"]}
+    return {"models": out, "setting": ai["model"], "url": ai["url"], "openai": False}
 
 
 def run_diagnose_files(stash, plugin_dir, n=24):
@@ -18039,6 +18159,18 @@ def run_find_ollama(stash, plugin_dir):
     """Every address Ollama is usually at, tried from where Stash runs."""
     forget_settings(plugin_dir)
     cfg = settings(stash, plugin_dir)
+    if cfg["ai"].get("openai"):
+        # "Find Ollama" only makes sense for Ollama; for an OpenAI-compatible
+        # endpoint just probe the configured address
+        ai = cfg["ai"]
+        try:
+            models = [m.get("id") for m in (_ai_get(ai, "/models", timeout=5).get("data") or [])]
+            tried = [{"url": ai["url"], "ok": True, "version": "OpenAI-compatible", "models": models, "current": True}]
+            advice = f"OpenAI-compatible endpoint answers at {ai['url']} (/v1/chat/completions)."
+        except Exception as e:
+            tried = [{"url": ai["url"], "ok": False, "error": str(getattr(e, "reason", e))[:120], "current": True}]
+            advice = f"Can't reach the OpenAI-compatible endpoint at {ai['url']}: {str(getattr(e, 'reason', e))[:120]}"
+        return {"env": _stash_environment(), "tried": tried, "advice": advice, "setting": ai["url"], "openai": True}
     env = _stash_environment()
     cands = [cfg["ai"]["url"], "http://host.docker.internal:11434", "http://localhost:11434", "http://127.0.0.1:11434"]
     if env["gateway"]:

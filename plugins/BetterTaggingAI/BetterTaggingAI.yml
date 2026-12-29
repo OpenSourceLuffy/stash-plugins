@@ -318,12 +318,20 @@ tasks:
 settings:
   # --- Setup ---
   aiOllamaUrl:
-    displayName: "Setup: Ollama address"
-    description: "Where Ollama runs. Empty: found by itself (host.docker.internal:11434 with Stash in Docker, else 127.0.0.1:11434)."
+    displayName: "Setup: AI endpoint address"
+    description: "Where the AI runs. Ollama: the usual Ollama address (empty: found by itself - host.docker.internal:11434 with Stash in Docker, else 127.0.0.1:11434). OpenAI-compatible: the server's base address, with or without /v1 (e.g. http://YOUR_SERVER:8000)."
     type: STRING
   aiModel:
-    displayName: "Setup: AI model (in Ollama)"
-    description: "An Ollama vision model. Default gemma3:4b (about 5 s a picture on an Apple M4); bigger ones are slower."
+    displayName: "Setup: AI model name"
+    description: "Ollama: a vision model, default gemma3:4b (about 5 s a picture on an Apple M4); bigger ones are slower. OpenAI-compatible: the model id the server serves (e.g. main)."
+    type: STRING
+  aiOpenAICompatible:
+    displayName: "Setup: use an OpenAI-compatible endpoint (no Ollama)"
+    description: "On: the AI address above is an OpenAI-compatible chat endpoint (vLLM, LM Studio, ...) and no Ollama is needed. Off: plain Ollama."
+    type: BOOLEAN
+  aiApiKey:
+    displayName: "Setup: API key for the endpoint (if it needs one)"
+    description: "Sent as a Bearer token to OpenAI-compatible endpoints. Leave empty when the endpoint needs no key (Ollama never needs one)."
     type: STRING
   faceHelperUrl:
     displayName: "Setup: face helper address"
